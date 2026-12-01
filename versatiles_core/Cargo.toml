@@ -61,8 +61,8 @@ versatiles_derive.workspace = true
 # it is also a dev-dependency, for this crate's own `cfg(test)` builds.
 getrandom = { version = "0.4", optional = true }
 
-# The CPU clock of a thread, which `stage` counts each stage's work with. There
-# is none on wasm32, where no work is counted.
+# The CPU clock of a thread, which `stage` counts each stage's work with. Only
+# unix gets it from here; elsewhere no work is counted.
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
@@ -80,8 +80,8 @@ serial_test = "4.0.1"
 tempfile.workspace = true
 # `net`/`io-util` are dev-only here: the HTTP reader's tests answer a request
 # from a throwaway TcpListener, which is the only way to give it a response
-# whose body disagrees with its headers. The library keeps them behind `sftp`
-# so the wasm32 build stays possible; a dev-dependency does not affect that.
+# whose body disagrees with its headers. The library needs them only for SFTP,
+# so it enables them through the `sftp` feature.
 tokio = { workspace = true, features = ["io-util", "macros", "net"] }
 wildmatch.workspace = true
 
@@ -95,13 +95,11 @@ moka.workspace = true
 # - cli: Enable CLI-specific dependencies (colored output, clap)
 # - sftp: Enable sftp:// sources and sinks (pure-Rust russh; no OpenSSL)
 # - test: Disable terminal output for testing
-# - no-terminal: Disable terminal progress output (for Node.js bindings, WASM, etc.)
 [features]
 default = []
 cli = ["dep:colored", "dep:clap"]
 # `tokio/net` and friends are enabled here rather than on the bare `tokio`
-# dependency: versatiles_core is also built for wasm32, where tokio's networking
-# does not compile. Tying them to `sftp` keeps that target buildable.
+# dependency, so a build without SFTP does not compile tokio's networking.
 sftp = [
 	"dep:russh",
 	"dep:russh-sftp",

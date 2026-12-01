@@ -6,16 +6,16 @@ Rust workspace behind the `versatiles` CLI, which converts, checks and serves ma
 
 Dependencies point upward: each crate uses only crates above it.
 
-| Crate                  | Role                                                                              |
-| ---------------------- | --------------------------------------------------------------------------------- |
-| `versatiles_derive`    | Proc macros, including the `VPLDecode` derive that generates the VPL docs         |
-| `versatiles_core`      | Tile types, I/O (file, HTTP, SFTP), compression, JSON. Must stay wasm32-buildable |
-| `versatiles_geometry`  | Vector tiles, GeoJSON and geometry. `mlt` feature for MapLibre Tiles              |
-| `versatiles_image`     | Raster formats and image traits                                                   |
-| `versatiles_container` | Container readers and writers, `TilesRuntime`, conversion                         |
-| `versatiles_pipeline`  | VPL parser and operations. `gdal` feature for GDAL-backed sources                 |
-| `versatiles`           | CLI and server (`cli`, `server`, `sftp`, `mlt` are its default features)          |
-| `versatiles_node`      | npm bindings, not published to crates.io                                          |
+| Crate                  | Role                                                                      |
+| ---------------------- | ------------------------------------------------------------------------- |
+| `versatiles_derive`    | Proc macros, including the `VPLDecode` derive that generates the VPL docs |
+| `versatiles_core`      | Tile types, I/O (file, HTTP, SFTP), compression, JSON                     |
+| `versatiles_geometry`  | Vector tiles, GeoJSON and geometry. `mlt` feature for MapLibre Tiles      |
+| `versatiles_image`     | Raster formats and image traits                                           |
+| `versatiles_container` | Container readers and writers, `TilesRuntime`, conversion                 |
+| `versatiles_pipeline`  | VPL parser and operations. `gdal` feature for GDAL-backed sources         |
+| `versatiles`           | CLI and server (`cli`, `server`, `sftp`, `mlt` are its default features)  |
+| `versatiles_node`      | npm bindings, not published to crates.io                                  |
 
 `fuzz/` is a separate workspace built on nightly: `cargo +nightly fuzz run <target>`.
 
@@ -104,7 +104,6 @@ UPDATE_METADATA_SNAPSHOT=1 cargo test -p versatiles_pipeline --features codegen,
 - `overflow-checks` stays on in release for `versatiles_core`, `versatiles_container` and `versatiles_geometry` on purpose, since they parse untrusted bytes. `Cargo.toml` has the reasoning.
 - A new published crate needs `LICENSE` as a symlink to the root file.
 - Checking the MSRV needs `RUSTUP_TOOLCHAIN`, because `rust-toolchain.toml` outranks `rustup default`.
-- `versatiles_core` builds for wasm32, but no CI job checks that. Keep networking behind the `sftp` feature, including tokio's.
 - Prettier and markdownlint cover this file too, like almost every `*.md` in the repo. `**.md` is in `paths-ignore`, so a Markdown-only push doesn't trigger CI.
 - `versatiles_node/index.*` and `vpl.*` are generated and gitignored. Run `npm run build:debug` after Rust changes before running Node tests. "Cannot find module '../index.js'" means no build yet.
 - `.gitignore` covers `*.txt` and `*.versatiles`. `testdata/berlin.versatiles` and `testdata/places.txt` may exist locally but aren't tracked, so committed tests can't rely on them.
