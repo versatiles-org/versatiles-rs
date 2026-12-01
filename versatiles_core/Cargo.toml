@@ -122,3 +122,7 @@ harness = false
 [[bench]]
 name = "cache_performance"
 harness = false
+
+[[bench]]
+name = "csv"
+harness = false
