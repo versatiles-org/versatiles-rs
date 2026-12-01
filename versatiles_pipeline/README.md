@@ -1093,6 +1093,8 @@ Joins tabular data onto vector features, matching on an id column.
 
 Each row of a CSV or TSV file is matched to the features whose `id_field_tiles` property equals the row's `id_field_data` column, and the row's remaining columns become properties on those features. This is how a published statistics table is attached to the geometry it refers to — see `from_grid` and `from_h3` for generating that geometry.
 
+Cells that look like numbers become numbers. A `decimal_separator` only changes cells that are numbers, so text such as `Berlin, Mitte` stays as it is.
+
 ### Parameters
 
 - **`data_source_path`: path or URL (required)** - Path or URL of the CSV or TSV file, which must have a header row.
@@ -1103,4 +1105,4 @@ Each row of a CSV or TSV file is matched to the features whose `id_field_tiles` 
 - _`remove_non_matching`: bool (optional)_ - Whether to drop features that match no row, or lack the id field. Defaults to `false`.
 - _`include_id`: bool (optional)_ - Whether to keep the id column among the written properties. Defaults to `false`.
 - _`field_separator`: char (optional)_ - Character separating a row's fields. Defaults to `,` for `.csv` and a tab for `.tsv`.
-- _`decimal_separator`: char (optional)_ - Decimal separator for parsing numbers, so `,` reads `1.234,56`. Defaults to `.`.
+- _`decimal_separator`: char (optional)_ - Decimal separator for parsing numbers, so `,` reads `1.234,56` as 1234.56. Defaults to `.`.

@@ -21,6 +21,9 @@ use crate::{
 /// row's remaining columns become properties on those features. This is how a
 /// published statistics table is attached to the geometry it refers to — see
 /// `from_grid` and `from_h3` for generating that geometry.
+///
+/// Cells that look like numbers become numbers. A `decimal_separator` only
+/// changes cells that are numbers, so text such as `Berlin, Mitte` stays as it is.
 struct Args {
 	/// Path or URL of the CSV or TSV file, which must have a header row.
 	#[vpl(accepts = "csv, tsv")]
@@ -53,7 +56,7 @@ struct Args {
 	/// Character separating a row's fields. Defaults to `,` for `.csv` and a tab for `.tsv`.
 	field_separator: Option<SeparatorChar>,
 
-	/// Decimal separator for parsing numbers, so `,` reads `1.234,56`. Defaults to `.`.
+	/// Decimal separator for parsing numbers, so `,` reads `1.234,56` as 1234.56. Defaults to `.`.
 	#[vpl(default = ".")]
 	decimal_separator: Option<SeparatorChar>,
 }
