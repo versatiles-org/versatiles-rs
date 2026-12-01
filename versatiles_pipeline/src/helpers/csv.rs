@@ -311,10 +311,10 @@ impl CsvReader {
 	///
 	/// # Errors
 	///
-	/// Returns an error if:
-	/// - The file cannot be opened
-	/// - The file has inconsistent column counts
-	/// - There are parsing errors
+	/// Returns an error if the file cannot be opened or read, if its header is
+	/// one column that holds another separator, or at the first row with a
+	/// different number of fields than the header or with text that is not
+	/// UTF-8. The error names that row.
 	///
 	/// # Example
 	///
@@ -342,44 +342,37 @@ impl CsvReader {
 
 		let reader = BufReader::new(file);
 
-		let mut errors = vec![];
 		let mut iter = read_csv_iter(reader, self.field_separator)?;
 		let header: Vec<String> = iter
 			.next()
 			.ok_or_else(|| anyhow::anyhow!("CSV file has no header row"))??
 			.0;
 		self.check_header_is_split(&header)?;
-		let data: Vec<GeoProperties> = iter
-			.filter_map(|e| {
-				e.map(|(fields, _line_pos, byte_pos)| {
-					progress.set_position(byte_pos as u64);
 
-					fields
-						.into_iter()
-						.enumerate()
-						.map(|(col, value)| {
-							let key = header[col].clone();
-							let value = if self.string_fields.contains(&key) {
-								GeoValue::String(value)
-							} else {
-								self.convert_value(&value)
-							};
-							(key, value)
-						})
-						.collect()
-				})
-				.map_err(|e| errors.push(e))
-				.ok()
-			})
-			.collect::<Vec<_>>();
-
-		progress.finish();
-
-		if !errors.is_empty() {
-			eprintln!("{errors:?}");
-			bail!("found {} error(s) while reading csv", errors.len());
+		// The first bad row ends the read, and its error, which names the row, is
+		// the error. Going on would only add errors that follow from it, and a
+		// join that silently lacks some rows is worse than none.
+		let mut data = Vec::new();
+		for record in iter {
+			let (fields, _row, byte_pos) = record?;
+			progress.set_position(byte_pos as u64);
+			data.push(
+				fields
+					.into_iter()
+					.zip(&header)
+					.map(|(value, key)| {
+						let value = if self.string_fields.contains(key) {
+							GeoValue::String(value)
+						} else {
+							self.convert_value(&value)
+						};
+						(key.clone(), value)
+					})
+					.collect(),
+			);
 		}
 
+		progress.finish();
 		Ok(data)
 	}
 }
@@ -516,6 +509,43 @@ mod tests {
 		// A real single-column file is fine.
 		let file_path = make_temp_csv("name\nBerlin")?;
 		assert_eq!(CsvReader::new(file_path.path(), runtime()).read().await?.len(), 1);
+		Ok(())
+	}
+
+	/// The error used to be "found 1 error(s) while reading csv", with the
+	/// cause printed to stderr in the middle of the progress bar.
+	#[tokio::test]
+	async fn a_short_row_is_the_error_and_names_its_row() -> Result<()> {
+		let file_path = make_temp_csv("id;name;value\r\n1;Berlin;1,5\r\n2;Hamburg\r\n3;Bremen;2\r\n")?;
+		let error = CsvReader::new(file_path.path(), runtime())
+			.with_field_separator(';')
+			.read()
+			.await
+			.unwrap_err();
+		let message = format!("{error:#}");
+		assert!(
+			message.ends_with("row 3 has 2 fields, but the first row has 3"),
+			"{message}"
+		);
+		Ok(())
+	}
+
+	/// German statistics exports are often Windows-1252, where `ü` is one byte
+	/// that is not UTF-8.
+	#[tokio::test]
+	async fn a_file_that_is_not_utf8_says_so() -> Result<()> {
+		let file_path = NamedTempFile::new("test.csv")?;
+		std::fs::write(&file_path, b"id;name\n1;M\xfcnchen\n")?;
+		let error = CsvReader::new(file_path.path(), runtime())
+			.with_field_separator(';')
+			.read()
+			.await
+			.unwrap_err();
+		let message = format!("{error:#}");
+		assert!(
+			message.ends_with("row 2, field 2: the text is not UTF-8; save the file as UTF-8"),
+			"{message}"
+		);
 		Ok(())
 	}
 
