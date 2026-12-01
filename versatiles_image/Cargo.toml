@@ -28,7 +28,7 @@ image = { version = "0.25.10", default-features = false, features = [
 	"png",
 ] }
 imageproc.workspace = true
-libwebp-sys = "0.14.4"
+libwebp-sys = "0.14.5"
 # AVIF decoding. No assembly, so building needs no assembler.
 rav1d = { version = "1.1.0", default-features = false, features = ["bitdepth_8"] }
 yuv = "0.8.21"
