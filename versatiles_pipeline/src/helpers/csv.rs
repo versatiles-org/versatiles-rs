@@ -58,7 +58,7 @@ use std::{collections::HashSet, io::BufReader, path::Path};
 
 use anyhow::{Result, bail};
 use versatiles_container::TilesRuntime;
-use versatiles_core::utils::{CsvHeader, read_csv_header, read_csv_iter};
+use versatiles_core::utils::{CSV_SEPARATOR_CANDIDATES, CsvHeader, read_csv_header, read_csv_iter};
 use versatiles_derive::context;
 use versatiles_geometry::{
 	feature_source::SourceInput,
@@ -278,6 +278,26 @@ impl CsvReader {
 		}
 	}
 
+	/// Refuses a header that is one column holding another separator, such as
+	/// `"Name";"Ort"` read with `,`: the file is almost certainly separated by
+	/// that one, and a join on a single column has nothing to add anyway.
+	fn check_header_is_split(&self, header: &[String]) -> Result<()> {
+		let [column] = header else {
+			return Ok(());
+		};
+		if let Some(&separator) = CSV_SEPARATOR_CANDIDATES
+			.iter()
+			.find(|&&candidate| candidate != self.field_separator && column.contains(char::from(candidate)))
+		{
+			bail!(
+				"read with the separator {:?}, the header is one column, {column:?}; the file looks separated by {:?}",
+				char::from(self.field_separator),
+				char::from(separator),
+			);
+		}
+		Ok(())
+	}
+
 	/// Reads the CSV/TSV file and returns all rows as [`GeoProperties`].
 	///
 	/// The first row is treated as the header and defines the property names.
@@ -328,6 +348,7 @@ impl CsvReader {
 			.next()
 			.ok_or_else(|| anyhow::anyhow!("CSV file has no header row"))??
 			.0;
+		self.check_header_is_split(&header)?;
 		let data: Vec<GeoProperties> = iter
 			.filter_map(|e| {
 				e.map(|(fields, _line_pos, byte_pos)| {
@@ -474,6 +495,40 @@ mod tests {
 			.with_field_separator(';')
 			.read_header()?;
 		assert_eq!(header.columns, vec!["name".to_string(), "price".to_string()]);
+		Ok(())
+	}
+
+	/// The ordinary German export, `;`-separated with quoted fields, read with
+	/// the `,` that `.csv` defaults to. The parser joins it into one column, so
+	/// the reader has to say what went wrong.
+	#[tokio::test]
+	async fn a_one_column_header_with_another_separator_names_it() -> Result<()> {
+		let file_path = make_temp_csv("\"Name\";\"Ort\"\n\"Doe, Jane\";Berlin")?;
+		let error = CsvReader::new(file_path.path(), runtime()).read().await.unwrap_err();
+		let message = format!("{error:#}");
+		assert!(
+			message.contains(
+				r#"read with the separator ',', the header is one column, "Name;\"Ort\""; the file looks separated by ';'"#
+			),
+			"{message}"
+		);
+
+		// A real single-column file is fine.
+		let file_path = make_temp_csv("name\nBerlin")?;
+		assert_eq!(CsvReader::new(file_path.path(), runtime()).read().await?.len(), 1);
+		Ok(())
+	}
+
+	/// Excel's "CSV UTF-8" starts with a byte order mark, which used to become
+	/// part of the first column's name, so a join on it found no key.
+	#[tokio::test]
+	async fn a_byte_order_mark_is_not_part_of_the_first_column() -> Result<()> {
+		let file_path = make_temp_csv("\u{feff}id;name\r\n1;Berlin\r\n")?;
+		let data = CsvReader::new(file_path.path(), runtime())
+			.with_field_separator(';')
+			.read()
+			.await?;
+		assert_eq!(data[0].get("id"), Some(&GeoValue::from(1)));
 		Ok(())
 	}
 
