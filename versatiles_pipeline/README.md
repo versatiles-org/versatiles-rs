@@ -137,6 +137,8 @@ Reads a CSV file with longitude and latitude columns and emits MVT point tiles.
 
 Left to itself, `max_zoom` picks the level at which the median feature spans roughly 4 tile-pixels, capped at 14. Points count as size zero, so a CSV of points always lands on the cap.
 
+Cells that look like numbers or booleans become numbers or booleans, so a filter such as `population > 2000000` works. A number with a leading zero, such as the postcode `01067`, stays text, and `string_columns` keeps a whole column as text. With a `decimal_separator`, only cells that are numbers change, and it applies to `lon_column` and `lat_column` as well.
+
 `properties_include` and `properties_exclude` act on what is left after the coordinate and id columns are consumed, so naming `lon_column`, `lat_column` or `id_column` in either has no effect.
 
 A tile over `max_tile_bytes` is dropped while streaming and an error when a single tile is requested. Raise the cap when a legitimate low-zoom tile exceeds it, or set `max_tile_bytes=none` to emit tiles at any size; the soft-cap warning threshold, 200 KB at the default, scales with it.
@@ -150,6 +152,8 @@ A tile over `max_tile_bytes` is dropped while streaming and an error when a sing
 - **`lat_column`: String (required)** - Column holding the latitude, in WGS84 degrees.
 - _`id_column`: String (optional)_ - Column to expose as the feature id. Defaults to emitting no id.
 - _`delimiter`: ASCII char (optional)_ - Character separating a row's fields. Defaults to `,`.
+- _`decimal_separator`: char (optional)_ - Decimal separator for parsing numbers, so `,` reads `1.234,56` as 1234.56. Defaults to `.`.
+- _`string_columns`: [String,...] (optional)_ - Columns to keep as text though they look like numbers, such as postcodes. Defaults to none.
 - _`has_header`: bool (optional)_ - Whether the first row holds column names; `false` is not supported yet. Defaults to `true`.
 - _`layer_name`: String (optional)_ - Name of the layer to write into. Defaults to the file's stem.
 - _`min_zoom`: 0-30 (optional)_ - Lowest zoom level to emit. Defaults to `0`.

@@ -53,6 +53,8 @@ from_csv.lon_column: String | required | names=field-of:filename
 from_csv.lat_column: String | required | names=field-of:filename
 from_csv.id_column: Option<String> | optional | names=field-of:filename
 from_csv.delimiter: Option<CsvDelimiter> | optional | default=,
+from_csv.decimal_separator: Option<SeparatorChar> | optional | default=.
+from_csv.string_columns: Option<Vec<String>> | optional | names=field-of:filename
 from_csv.has_header: Option<bool> | optional | default=true
 from_csv.layer_name: Option<String> | optional | names=new-layer
 from_csv.min_zoom: Option<ZoomLevel> | optional | default=0 | bounds=[0,30] int

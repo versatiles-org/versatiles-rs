@@ -2,7 +2,8 @@
 //!
 //! Reads a CSV file with explicit longitude/latitude columns and exposes
 //! it as a [`TileSource`] of MVT vector tiles. Each row becomes a `Point`
-//! feature whose properties are the remaining columns (as strings).
+//! feature whose properties are the remaining columns, as numbers where they
+//! look like numbers.
 //!
 //! ## Example
 //!
@@ -27,7 +28,7 @@ use super::PROGRESS_MIN_BYTES;
 use crate::{
 	PipelineFactory,
 	helpers::{
-		CsvDelimiter,
+		CsvDelimiter, SeparatorChar,
 		feature_tile_source::{BBoxClip, FeatureTileSource, FeatureTileSourceArgs, apply_property_filters},
 		location::FileLocation,
 		tile_size_monitor::MaxTileBytes,
@@ -41,6 +42,12 @@ use crate::{
 /// Left to itself, `max_zoom` picks the level at which the median feature spans
 /// roughly 4 tile-pixels, capped at 14. Points count as size zero, so a CSV of
 /// points always lands on the cap.
+///
+/// Cells that look like numbers or booleans become numbers or booleans, so a
+/// filter such as `population > 2000000` works. A number with a leading zero,
+/// such as the postcode `01067`, stays text, and `string_columns` keeps a whole
+/// column as text. With a `decimal_separator`, only cells that are numbers
+/// change, and it applies to `lon_column` and `lat_column` as well.
 ///
 /// `properties_include` and `properties_exclude` act on what is left after the
 /// coordinate and id columns are consumed, so naming `lon_column`,
@@ -72,6 +79,12 @@ struct Args {
 	/// Character separating a row's fields. Defaults to `,`.
 	#[vpl(default = ",")]
 	delimiter: Option<CsvDelimiter>,
+	/// Decimal separator for parsing numbers, so `,` reads `1.234,56` as 1234.56. Defaults to `.`.
+	#[vpl(default = ".")]
+	decimal_separator: Option<SeparatorChar>,
+	/// Columns to keep as text though they look like numbers, such as postcodes. Defaults to none.
+	#[vpl(field_of = "filename")]
+	string_columns: Option<Vec<String>>,
 	/// Whether the first row holds column names; `false` is not supported yet. Defaults to `true`.
 	#[vpl(default = "true")]
 	has_header: Option<bool>,
@@ -131,6 +144,12 @@ impl Operation {
 		}
 		if let Some(delim) = args.delimiter {
 			builder = builder.delimiter(delim.byte());
+		}
+		if let Some(separator) = args.decimal_separator {
+			builder = builder.decimal_separator(separator.char());
+		}
+		for column in args.string_columns.iter().flatten() {
+			builder = builder.string_column(column.clone());
 		}
 		if let Some(has_header) = args.has_header {
 			builder = builder.has_header(has_header);

@@ -261,21 +261,10 @@ impl CsvReader {
 		}
 	}
 
-	/// Converts a string value to a [`GeoValue`], applying decimal separator conversion if needed.
-	///
-	/// With a decimal separator set, `.` may group thousands (`1.234.567,89`), but
-	/// only in groups of three. The converted cell is used only if it is a number:
-	/// any other cell, such as `Berlin, Mitte`, is kept exactly as it was (#340).
+	/// Converts a string value to a [`GeoValue`], with the configured decimal
+	/// separator; see [`GeoValue::parse_str_with_decimal_separator`].
 	fn convert_value(&self, value: &str) -> GeoValue {
-		let Some(decimal_sep) = self.decimal_separator else {
-			return GeoValue::parse_str(value);
-		};
-		let ungrouped = strip_thousands_dots(value, decimal_sep);
-		let converted = ungrouped.as_deref().unwrap_or(value).replace(decimal_sep, ".");
-		match GeoValue::parse_str(&converted) {
-			number @ (GeoValue::Double(_) | GeoValue::Float(_) | GeoValue::Int(_) | GeoValue::UInt(_)) => number,
-			_ => GeoValue::parse_str(value),
-		}
+		GeoValue::parse_str_with_decimal_separator(value, self.decimal_separator.unwrap_or('.'))
 	}
 
 	/// Refuses a header that is one column holding another separator, such as
@@ -375,44 +364,6 @@ impl CsvReader {
 		progress.finish();
 		Ok(data)
 	}
-}
-
-/// Removes the `.` thousands separators from a number written like `-1.234.567,89`.
-///
-/// Returns `None` unless `value` is grouped correctly: a first group of one to
-/// three digits without a leading zero, then at least one `.` followed by
-/// exactly three digits, then optionally `decimal_sep` and digits. So `1.5` and
-/// `1.234.56` are not grouped numbers and stay as they are.
-fn strip_thousands_dots(value: &str, decimal_sep: char) -> Option<String> {
-	let (sign, unsigned) = match value.strip_prefix('-') {
-		Some(rest) => ("-", rest),
-		None => ("", value),
-	};
-	let (integer, fraction) = match unsigned.split_once(decimal_sep) {
-		Some((integer, fraction)) => (integer, Some(fraction)),
-		None => (unsigned, None),
-	};
-
-	let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-	let mut groups = integer.split('.');
-	let first = groups.next()?;
-	if !all_digits(first) || first.len() > 3 || first.starts_with('0') {
-		return None;
-	}
-	let rest: Vec<&str> = groups.collect();
-	if rest.is_empty() || !rest.iter().all(|group| group.len() == 3 && all_digits(group)) {
-		return None;
-	}
-	if fraction.is_some_and(|fraction| !all_digits(fraction)) {
-		return None;
-	}
-
-	let mut result = format!("{sign}{first}{}", rest.concat());
-	if let Some(fraction) = fraction {
-		result.push(decimal_sep);
-		result.push_str(fraction);
-	}
-	Some(result)
 }
 
 #[cfg(test)]
@@ -855,40 +806,6 @@ mod tests {
 		assert_eq!(data[0].get("value"), Some(&GeoValue::Double(1.5)));
 		assert_eq!(data[0].get("total"), Some(&GeoValue::Double(1234.56)));
 		Ok(())
-	}
-
-	#[test]
-	fn convert_value_with_decimal_comma_keeps_cells_that_are_not_numbers() {
-		let reader = CsvReader::new(Path::new("data.csv"), runtime()).with_decimal_separator(',');
-		for text in ["Berlin, Mitte", "a,b", "1,2,3", "1.234.56", ",", "1,", "true,", "01,5"] {
-			assert_eq!(reader.convert_value(text), GeoValue::from(text), "{text:?}");
-		}
-		assert_eq!(reader.convert_value("true"), GeoValue::Bool(true));
-		assert_eq!(reader.convert_value(""), GeoValue::from(""));
-	}
-
-	#[test]
-	fn convert_value_with_decimal_comma_reads_thousands_dots() {
-		let reader = CsvReader::new(Path::new("data.csv"), runtime()).with_decimal_separator(',');
-		assert_eq!(reader.convert_value("1.234,56"), GeoValue::Double(1234.56));
-		assert_eq!(reader.convert_value("-1.234.567,8"), GeoValue::Double(-1_234_567.8));
-		assert_eq!(reader.convert_value("1.234"), GeoValue::from(1234));
-		assert_eq!(reader.convert_value("-12.345"), GeoValue::from(-12345));
-		// Not grouped in threes, so the `.` is read as a decimal point, as before.
-		assert_eq!(reader.convert_value("1.5"), GeoValue::Double(1.5));
-		assert_eq!(reader.convert_value("0.123"), GeoValue::Double(0.123));
-	}
-
-	#[test]
-	fn strip_thousands_dots_accepts_only_groups_of_three() {
-		assert_eq!(strip_thousands_dots("1.234,56", ','), Some("1234,56".into()));
-		assert_eq!(strip_thousands_dots("-999.000", ','), Some("-999000".into()));
-		assert_eq!(strip_thousands_dots("12.345.678", ','), Some("12345678".into()));
-		for value in [
-			"1234", "1,5", "1.5", "1.2345", "1234.567", "0.123", ".123", "1..234", "1.234,", "1.234,5a", "a.234",
-		] {
-			assert_eq!(strip_thousands_dots(value, ','), None, "{value:?}");
-		}
 	}
 
 	#[test]

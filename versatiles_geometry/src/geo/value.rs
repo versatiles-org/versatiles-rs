@@ -265,6 +265,33 @@ impl GeoValue {
 		}
 	}
 
+	/// Parses a string like [`parse_str`](Self::parse_str), with `decimal_separator`
+	/// in place of `.` for numbers, as in a German CSV file.
+	///
+	/// With a separator other than `.`, a `.` may group thousands
+	/// (`1.234.567,89`), but only in groups of three, so `1.5` is still 1.5. A
+	/// cell that isn't a number after that, such as `Berlin, Mitte`, is parsed
+	/// exactly as written.
+	///
+	/// # Examples
+	/// ```
+	/// use versatiles_geometry::geo::GeoValue;
+	/// assert_eq!(GeoValue::parse_str_with_decimal_separator("1.234,56", ','), GeoValue::Double(1234.56));
+	/// assert_eq!(GeoValue::parse_str_with_decimal_separator("a,b", ','), GeoValue::from("a,b"));
+	/// ```
+	#[must_use]
+	pub fn parse_str_with_decimal_separator(value: &str, decimal_separator: char) -> Self {
+		if decimal_separator == '.' {
+			return Self::parse_str(value);
+		}
+		let ungrouped = strip_thousands_dots(value, decimal_separator);
+		let converted = ungrouped.as_deref().unwrap_or(value).replace(decimal_separator, ".");
+		match Self::parse_str(&converted) {
+			number @ (GeoValue::Double(_) | GeoValue::Float(_) | GeoValue::Int(_) | GeoValue::UInt(_)) => number,
+			_ => Self::parse_str(value),
+		}
+	}
+
 	/// Returns the value as `u64` if it is `Int` (non-negative) or `UInt`; otherwise returns an error.
 	pub fn as_u64(&self) -> Result<u64> {
 		match self {
@@ -290,11 +317,103 @@ impl GeoValue {
 	}
 }
 
+/// Removes the `.` thousands separators from a number written like `-1.234.567,89`.
+///
+/// Returns `None` unless `value` is grouped correctly: a first group of one to
+/// three digits without a leading zero, then at least one `.` followed by
+/// exactly three digits, then optionally `decimal_sep` and digits. So `1.5` and
+/// `1.234.56` are not grouped numbers and stay as they are.
+fn strip_thousands_dots(value: &str, decimal_sep: char) -> Option<String> {
+	let (sign, unsigned) = match value.strip_prefix('-') {
+		Some(rest) => ("-", rest),
+		None => ("", value),
+	};
+	let (integer, fraction) = match unsigned.split_once(decimal_sep) {
+		Some((integer, fraction)) => (integer, Some(fraction)),
+		None => (unsigned, None),
+	};
+
+	let all_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+	let mut groups = integer.split('.');
+	let first = groups.next()?;
+	if !all_digits(first) || first.len() > 3 || first.starts_with('0') {
+		return None;
+	}
+	let rest: Vec<&str> = groups.collect();
+	if rest.is_empty() || !rest.iter().all(|group| group.len() == 3 && all_digits(group)) {
+		return None;
+	}
+	if fraction.is_some_and(|fraction| !all_digits(fraction)) {
+		return None;
+	}
+
+	let mut result = format!("{sign}{first}{}", rest.concat());
+	if let Some(fraction) = fraction {
+		result.push(decimal_sep);
+		result.push_str(fraction);
+	}
+	Some(result)
+}
+
 #[cfg(test)]
 mod tests {
 	use rstest::rstest;
 
 	use super::*;
+
+	#[test]
+	fn parse_str_with_decimal_comma_keeps_cells_that_are_not_numbers() {
+		for text in ["Berlin, Mitte", "a,b", "1,2,3", "1.234.56", ",", "1,", "true,", "01,5"] {
+			assert_eq!(
+				GeoValue::parse_str_with_decimal_separator(text, ','),
+				GeoValue::from(text),
+				"{text:?}"
+			);
+		}
+		assert_eq!(
+			GeoValue::parse_str_with_decimal_separator("true", ','),
+			GeoValue::Bool(true)
+		);
+		assert_eq!(GeoValue::parse_str_with_decimal_separator("", ','), GeoValue::from(""));
+	}
+
+	#[test]
+	fn parse_str_with_decimal_comma_reads_numbers_and_thousands_dots() {
+		let parse = |value| GeoValue::parse_str_with_decimal_separator(value, ',');
+		assert_eq!(parse("1,618"), GeoValue::Double(1.618));
+		assert_eq!(parse("-2,5"), GeoValue::Double(-2.5));
+		assert_eq!(parse("42"), GeoValue::from(42));
+		assert_eq!(parse("1.234,56"), GeoValue::Double(1234.56));
+		assert_eq!(parse("-1.234.567,8"), GeoValue::Double(-1_234_567.8));
+		assert_eq!(parse("1.234"), GeoValue::from(1234));
+		assert_eq!(parse("-12.345"), GeoValue::from(-12345));
+		// Not grouped in threes, so the `.` is read as a decimal point.
+		assert_eq!(parse("1.5"), GeoValue::Double(1.5));
+		assert_eq!(parse("0.123"), GeoValue::Double(0.123));
+	}
+
+	#[test]
+	fn parse_str_with_decimal_dot_is_parse_str() {
+		for value in ["1.234,56", "1.5", "1,5", "abc", "01067"] {
+			assert_eq!(
+				GeoValue::parse_str_with_decimal_separator(value, '.'),
+				GeoValue::parse_str(value),
+				"{value:?}"
+			);
+		}
+	}
+
+	#[test]
+	fn strip_thousands_dots_accepts_only_groups_of_three() {
+		assert_eq!(strip_thousands_dots("1.234,56", ','), Some("1234,56".into()));
+		assert_eq!(strip_thousands_dots("-999.000", ','), Some("-999000".into()));
+		assert_eq!(strip_thousands_dots("12.345.678", ','), Some("12345678".into()));
+		for value in [
+			"1234", "1,5", "1.5", "1.2345", "1234.567", "0.123", ".123", "1..234", "1.234,", "1.234,5a", "a.234",
+		] {
+			assert_eq!(strip_thousands_dots(value, ','), None, "{value:?}");
+		}
+	}
 
 	/// A numeric literal that does not fit its integer type is ordinary CSV data —
 	/// a long id, a hash — and used to panic here, taking down whatever was

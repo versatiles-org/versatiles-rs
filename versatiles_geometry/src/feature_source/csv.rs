@@ -2,13 +2,14 @@
 //!
 //! Reads a CSV file with explicit longitude/latitude columns. Each row
 //! becomes a [`GeoFeature`] with a `Point` geometry. Remaining columns
-//! become string properties. An optional `id_column` is exposed as the
-//! feature's `id`.
+//! become properties, as numbers where they look like numbers (see
+//! [`GeoValue::parse_str_with_decimal_separator`]) unless they are named as
+//! string columns. An optional `id_column` is exposed as the feature's `id`.
 //!
 //! v1 only supports the lon/lat path — WKT geometry columns are out of
 //! scope. The `lon_column` and `lat_column` fields are both required.
 
-use std::{io::BufReader, path::Path};
+use std::{collections::HashSet, io::BufReader, path::Path};
 
 use anyhow::{Context, Result, bail};
 use futures::stream::{self, BoxStream, StreamExt};
@@ -26,6 +27,8 @@ pub struct CsvSource {
 	lat_column: String,
 	id_column: Option<String>,
 	delimiter: u8,
+	decimal_separator: char,
+	string_columns: HashSet<String>,
 	has_header: bool,
 	progress: Option<ProgressCallback>,
 }
@@ -39,6 +42,8 @@ impl std::fmt::Debug for CsvSource {
 			.field("lat_column", &self.lat_column)
 			.field("id_column", &self.id_column)
 			.field("delimiter", &self.delimiter)
+			.field("decimal_separator", &self.decimal_separator)
+			.field("string_columns", &self.string_columns)
 			.field("has_header", &self.has_header)
 			.field("progress", &self.progress.as_ref().map(|_| "<callback>"))
 			.finish()
@@ -53,6 +58,8 @@ pub struct CsvSourceBuilder {
 	lat_column: String,
 	id_column: Option<String>,
 	delimiter: u8,
+	decimal_separator: char,
+	string_columns: HashSet<String>,
 	has_header: bool,
 	progress: Option<ProgressCallback>,
 }
@@ -74,6 +81,8 @@ impl CsvSourceBuilder {
 			lat_column: lat_column.into(),
 			id_column: None,
 			delimiter: b',',
+			decimal_separator: '.',
+			string_columns: HashSet::new(),
 			has_header: true,
 			progress: None,
 		}
@@ -100,6 +109,22 @@ impl CsvSourceBuilder {
 		self
 	}
 
+	/// Override the decimal separator of numbers (default `.`), in properties
+	/// and coordinates alike. With `,`, `1.234,56` reads as 1234.56.
+	#[must_use]
+	pub fn decimal_separator(mut self, decimal_separator: char) -> Self {
+		self.decimal_separator = decimal_separator;
+		self
+	}
+
+	/// Keep this column's values as text, though they look like numbers, as
+	/// postcodes and municipality keys do.
+	#[must_use]
+	pub fn string_column(mut self, name: impl Into<String>) -> Self {
+		self.string_columns.insert(name.into());
+		self
+	}
+
 	/// Whether the first row contains column names (default `true`). Header-less
 	/// CSVs aren't supported in v1; `false` is rejected at [`build`](Self::build).
 	#[must_use]
@@ -121,6 +146,8 @@ impl CsvSourceBuilder {
 			lat_column: self.lat_column,
 			id_column: self.id_column,
 			delimiter: self.delimiter,
+			decimal_separator: self.decimal_separator,
+			string_columns: self.string_columns,
 			has_header: self.has_header,
 			progress: self.progress,
 		})
@@ -169,7 +196,7 @@ impl FeatureSource for CsvSource {
 					continue;
 				}
 			};
-			match build_feature(&record, lon_idx, lat_idx, id_idx, &header_names) {
+			match self.build_feature(&record, lon_idx, lat_idx, id_idx, &header_names) {
 				Ok(feature) => features.push(Ok(feature)),
 				Err(e) => {
 					skipped += 1;
@@ -202,47 +229,64 @@ fn column_index(headers: &csv::StringRecord, name: &str) -> Result<usize> {
 		.ok_or_else(|| anyhow::anyhow!("CSV header is missing required column '{name}'"))
 }
 
-fn build_feature(
-	record: &csv::StringRecord,
-	lon_idx: usize,
-	lat_idx: usize,
-	id_idx: Option<usize>,
-	header_names: &[String],
-) -> Result<GeoFeature> {
-	let lon_str = record
-		.get(lon_idx)
-		.ok_or_else(|| anyhow::anyhow!("missing lon column value"))?;
-	let lat_str = record
-		.get(lat_idx)
-		.ok_or_else(|| anyhow::anyhow!("missing lat column value"))?;
-	let lon: f64 = lon_str
-		.parse()
-		.with_context(|| format!("parsing lon value '{lon_str}'"))?;
-	let lat: f64 = lat_str
-		.parse()
-		.with_context(|| format!("parsing lat value '{lat_str}'"))?;
+impl CsvSource {
+	/// Turns one row into a point feature.
+	fn build_feature(
+		&self,
+		record: &csv::StringRecord,
+		lon_idx: usize,
+		lat_idx: usize,
+		id_idx: Option<usize>,
+		header_names: &[String],
+	) -> Result<GeoFeature> {
+		let lon_str = record
+			.get(lon_idx)
+			.ok_or_else(|| anyhow::anyhow!("missing lon column value"))?;
+		let lat_str = record
+			.get(lat_idx)
+			.ok_or_else(|| anyhow::anyhow!("missing lat column value"))?;
+		let lon =
+			parse_coordinate(lon_str, self.decimal_separator).with_context(|| format!("parsing lon value '{lon_str}'"))?;
+		let lat =
+			parse_coordinate(lat_str, self.decimal_separator).with_context(|| format!("parsing lat value '{lat_str}'"))?;
 
-	let mut properties = GeoProperties::new();
-	for (idx, name) in header_names.iter().enumerate() {
-		// Skip the geometry columns; their values are encoded in the geometry.
-		if idx == lon_idx || idx == lat_idx {
-			continue;
+		let mut properties = GeoProperties::new();
+		for (idx, name) in header_names.iter().enumerate() {
+			// Skip the geometry columns; their values are encoded in the geometry.
+			if idx == lon_idx || idx == lat_idx {
+				continue;
+			}
+			// id_column is captured separately; don't duplicate it as a property.
+			if Some(idx) == id_idx {
+				continue;
+			}
+			let value = record.get(idx).unwrap_or("");
+			let value = if self.string_columns.contains(name) {
+				GeoValue::from(value)
+			} else {
+				GeoValue::parse_str_with_decimal_separator(value, self.decimal_separator)
+			};
+			properties.insert(name.clone(), value);
 		}
-		// id_column is captured separately; don't duplicate it as a property.
-		if Some(idx) == id_idx {
-			continue;
-		}
-		let value = record.get(idx).unwrap_or("");
-		properties.insert(name.clone(), GeoValue::from(value));
+
+		let id = id_idx.and_then(|i| record.get(i)).map(parse_id);
+
+		Ok(GeoFeature {
+			id,
+			geometry: Geometry::Point(Point::new(lon, lat)),
+			properties,
+		})
 	}
+}
 
-	let id = id_idx.and_then(|i| record.get(i)).map(parse_id);
-
-	Ok(GeoFeature {
-		id,
-		geometry: Geometry::Point(Point::new(lon, lat)),
-		properties,
-	})
+/// Parses a coordinate written with `decimal_separator`, such as `13,4`.
+fn parse_coordinate(raw: &str, decimal_separator: char) -> Result<f64> {
+	let value = if decimal_separator == '.' {
+		raw.parse()
+	} else {
+		raw.replace(decimal_separator, ".").parse()
+	};
+	Ok(value?)
 }
 
 /// Parse an id-column value as a `u64` if it parses cleanly; otherwise as a string.
@@ -278,7 +322,7 @@ mod tests {
 		assert_eq!(features.len(), 3);
 		assert_eq!(type_name(&features[0].geometry), "Point");
 		assert_eq!(features[0].id, Some(GeoValue::from(1u64)));
-		assert_eq!(features[0].properties.get("magnitude"), Some(&GeoValue::from("4.2")));
+		assert_eq!(features[0].properties.get("magnitude"), Some(&GeoValue::Double(4.2)));
 		// Geometry columns are NOT in the property map.
 		assert!(features[0].properties.get("longitude").is_none());
 		assert!(features[0].properties.get("latitude").is_none());
@@ -287,11 +331,10 @@ mod tests {
 		Ok(())
 	}
 
-	/// `from_csv` reads through the `csv` crate rather than the parser in
-	/// `versatiles_core`, so CRLF is handled somewhere else entirely. Pinned here
-	/// because "the other CSV reader handles it" is not something this crate
-	/// should have to take on trust — a `\r` surviving into a coordinate would
-	/// fail to parse, and one surviving into a property would be invisible.
+	/// `from_csv` builds its own `csv` reader rather than going through
+	/// `versatiles_core`'s, so CRLF is pinned here too: a `\r` surviving into a
+	/// coordinate would fail to parse, and one surviving into a property would be
+	/// invisible.
 	#[tokio::test]
 	async fn reads_a_file_with_crlf_line_endings() -> Result<()> {
 		let dir = tempfile::tempdir()?;
@@ -361,6 +404,74 @@ mod tests {
 			features.push(item?); // No bad row leaks as an Err item.
 		}
 		assert_eq!(features.len(), 2, "expected the two parseable rows");
+		Ok(())
+	}
+
+	async fn load(content: &str, builder: impl FnOnce(CsvSourceBuilder) -> CsvSourceBuilder) -> Result<Vec<GeoFeature>> {
+		let dir = tempfile::tempdir()?;
+		let path = dir.path().join("cities.csv");
+		std::fs::write(&path, content)?;
+		let source = builder(CsvSourceBuilder::new(&path, "lon", "lat")).build()?;
+		let mut stream = source.load()?;
+		let mut features = Vec::new();
+		while let Some(item) = stream.next().await {
+			features.push(item?);
+		}
+		Ok(features)
+	}
+
+	/// Properties used to be text whatever they held, so a filter such as
+	/// `population > 2000000` matched nothing.
+	#[tokio::test]
+	async fn cells_that_look_like_numbers_become_numbers() -> Result<()> {
+		let features = load(
+			"lon,lat,name,population,share,capital,plz\n13.4,52.5,Berlin,3700000,-0.5,true,10115\n11.6,48.1,Munich,1500000,,false,01067\n",
+			|b| b,
+		)
+		.await?;
+		let berlin = &features[0].properties;
+		assert_eq!(berlin.get("name"), Some(&GeoValue::from("Berlin")));
+		assert_eq!(berlin.get("population"), Some(&GeoValue::from(3_700_000)));
+		assert_eq!(berlin.get("share"), Some(&GeoValue::Double(-0.5)));
+		assert_eq!(berlin.get("capital"), Some(&GeoValue::Bool(true)));
+		assert_eq!(berlin.get("plz"), Some(&GeoValue::from(10115)));
+		let munich = &features[1].properties;
+		assert_eq!(munich.get("share"), Some(&GeoValue::from("")));
+		// A leading zero marks a code, not a number.
+		assert_eq!(munich.get("plz"), Some(&GeoValue::from("01067")));
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn a_string_column_stays_text() -> Result<()> {
+		let features = load("lon,lat,plz,population\n13.4,52.5,10115,3700000\n", |b| {
+			b.string_column("plz")
+		})
+		.await?;
+		assert_eq!(features[0].properties.get("plz"), Some(&GeoValue::from("10115")));
+		assert_eq!(
+			features[0].properties.get("population"),
+			Some(&GeoValue::from(3_700_000))
+		);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn a_decimal_comma_applies_to_coordinates_and_properties() -> Result<()> {
+		let features = load("lon;lat;name;area\n13,4;52,5;Berlin, Mitte;1.234,56\n", |b| {
+			b.delimiter(b';').decimal_separator(',')
+		})
+		.await?;
+		assert_eq!(features.len(), 1);
+		let Geometry::Point(point) = &features[0].geometry else {
+			panic!("expected a point");
+		};
+		assert_eq!((point.x(), point.y()), (13.4, 52.5));
+		assert_eq!(
+			features[0].properties.get("name"),
+			Some(&GeoValue::from("Berlin, Mitte"))
+		);
+		assert_eq!(features[0].properties.get("area"), Some(&GeoValue::Double(1234.56)));
 		Ok(())
 	}
 
