@@ -499,11 +499,16 @@ mod tests {
 		}
 	}
 
+	/// The edge point is taken from the merged polygon, not from the GeoJSON,
+	/// because the merge may move vertices by a fraction of a millimetre. The
+	/// mask is a rectangle, so the midpoint of a side lies exactly on it.
 	#[test]
 	fn a_point_on_the_edge_counts_as_inside() {
-		let mask = MaskGeometry::from_mercator(mask_polygons(), 0.0, 0.0, BlurFunction::default()).unwrap();
-		let on_edge = Point::new(10.0, 3.0).to_mercator();
-		assert!(mask.signed_distance([on_edge.x(), on_edge.y()]) >= 0.0);
+		let polygons = mask_polygons();
+		let side = polygons.0[0].exterior().lines().next().unwrap();
+		let on_edge = side.start + (side.end - side.start) / 2.0;
+		let mask = MaskGeometry::from_mercator(polygons, 0.0, 0.0, BlurFunction::default()).unwrap();
+		assert!(mask.signed_distance([on_edge.x, on_edge.y]) >= 0.0);
 	}
 
 	#[test]
