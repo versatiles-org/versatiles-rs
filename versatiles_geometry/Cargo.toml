@@ -19,7 +19,6 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 byteorder.workspace = true
-csv.workspace = true
 futures.workspace = true
 geo.workspace = true
 geo-types.workspace = true

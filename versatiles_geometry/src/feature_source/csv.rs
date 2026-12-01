@@ -14,6 +14,7 @@ use std::{collections::HashSet, io::BufReader, path::Path};
 use anyhow::{Context, Result, bail};
 use futures::stream::{self, BoxStream, StreamExt};
 use geo_types::{Geometry, Point};
+use versatiles_core::utils::read_csv_iter;
 
 use super::{FeatureSource, ProgressCallback, ProgressReader, SourceInput};
 use crate::geo::{GeoFeature, GeoProperties, GeoValue};
@@ -154,67 +155,25 @@ impl CsvSourceBuilder {
 	}
 }
 
+/// Rows a load skipped: how many, and why the first one was.
+#[derive(Debug, PartialEq)]
+struct Skipped {
+	count: u64,
+	first_error: String,
+}
+
 impl FeatureSource for CsvSource {
 	fn load(&self) -> Result<BoxStream<'static, Result<GeoFeature>>> {
-		let label = self.input.label();
-		let file = self.input.open().with_context(|| format!("opening CSV file {label}"))?;
-		let reader = BufReader::new(ProgressReader::maybe(file, self.progress.clone()));
-		let mut csv_reader = csv::ReaderBuilder::new()
-			.delimiter(self.delimiter)
-			.has_headers(self.has_header)
-			.from_reader(reader);
-
-		let headers = csv_reader
-			.headers()
-			.with_context(|| format!("reading CSV header from {label}"))?
-			.clone();
-
-		let lon_idx = column_index(&headers, &self.lon_column)?;
-		let lat_idx = column_index(&headers, &self.lat_column)?;
-		let id_idx = self
-			.id_column
-			.as_deref()
-			.map(|name| column_index(&headers, name))
-			.transpose()?;
-
-		let header_names: Vec<String> = headers.iter().map(str::to_string).collect();
-
-		// Per-row errors (malformed CSV record, unparseable lon/lat) are logged
-		// once per source and the row is skipped; one bad row never aborts the
-		// whole load. Mirrors the lossy-DBF behavior in `ShapefileSource`.
-		let mut features: Vec<Result<GeoFeature>> = Vec::new();
-		let mut skipped: u64 = 0;
-		let mut first_error: Option<String> = None;
-		for (row_idx, record) in csv_reader.records().enumerate() {
-			let record = match record {
-				Ok(r) => r,
-				Err(e) => {
-					skipped += 1;
-					if first_error.is_none() {
-						first_error = Some(format!("row {}: {e}", row_idx + 1));
-					}
-					continue;
-				}
-			};
-			match self.build_feature(&record, lon_idx, lat_idx, id_idx, &header_names) {
-				Ok(feature) => features.push(Ok(feature)),
-				Err(e) => {
-					skipped += 1;
-					if first_error.is_none() {
-						first_error = Some(format!("row {}: {e}", row_idx + 1));
-					}
-				}
-			}
-		}
-		if skipped > 0 {
+		let (features, skipped) = self.read_features()?;
+		if let Some(skipped) = skipped {
 			log::warn!(
-				"CSV {} had {skipped} unreadable row(s); first error: {}",
-				label,
-				first_error.as_deref().unwrap_or("(none recorded)"),
+				"CSV {} had {} unreadable row(s); first error: {}",
+				self.input.label(),
+				skipped.count,
+				skipped.first_error,
 			);
 		}
-
-		Ok(stream::iter(features).boxed())
+		Ok(stream::iter(features.into_iter().map(Ok)).boxed())
 	}
 
 	fn name(&self) -> &str {
@@ -222,7 +181,7 @@ impl FeatureSource for CsvSource {
 	}
 }
 
-fn column_index(headers: &csv::StringRecord, name: &str) -> Result<usize> {
+fn column_index(headers: &[String], name: &str) -> Result<usize> {
 	headers
 		.iter()
 		.position(|h| h == name)
@@ -230,10 +189,58 @@ fn column_index(headers: &csv::StringRecord, name: &str) -> Result<usize> {
 }
 
 impl CsvSource {
+	/// Reads every row into a feature.
+	///
+	/// A row that can't be read, or has no valid coordinates, is skipped and
+	/// counted; one bad row never aborts the whole load. This mirrors the lossy
+	/// DBF reading in `ShapefileSource`.
+	fn read_features(&self) -> Result<(Vec<GeoFeature>, Option<Skipped>)> {
+		let label = self.input.label();
+		let file = self.input.open().with_context(|| format!("opening CSV file {label}"))?;
+		let reader = BufReader::new(ProgressReader::maybe(file, self.progress.clone()));
+		let mut records = read_csv_iter(reader, self.delimiter)?;
+
+		let header_names = records
+			.next()
+			.ok_or_else(|| anyhow::anyhow!("CSV file {label} has no header row"))?
+			.with_context(|| format!("reading CSV header from {label}"))?
+			.0;
+		let lon_idx = column_index(&header_names, &self.lon_column)?;
+		let lat_idx = column_index(&header_names, &self.lat_column)?;
+		let id_idx = self
+			.id_column
+			.as_deref()
+			.map(|name| column_index(&header_names, name))
+			.transpose()?;
+
+		let mut features = Vec::new();
+		let mut skipped: Option<Skipped> = None;
+		for record in records {
+			// A record the reader rejects already names its row.
+			let feature = record.and_then(|(fields, row, _)| {
+				self
+					.build_feature(&fields, lon_idx, lat_idx, id_idx, &header_names)
+					.with_context(|| format!("row {row}"))
+			});
+			match feature {
+				Ok(feature) => features.push(feature),
+				Err(error) => {
+					skipped
+						.get_or_insert_with(|| Skipped {
+							count: 0,
+							first_error: format!("{error:#}"),
+						})
+						.count += 1;
+				}
+			}
+		}
+		Ok((features, skipped))
+	}
+
 	/// Turns one row into a point feature.
 	fn build_feature(
 		&self,
-		record: &csv::StringRecord,
+		record: &[String],
 		lon_idx: usize,
 		lat_idx: usize,
 		id_idx: Option<usize>,
@@ -241,9 +248,11 @@ impl CsvSource {
 	) -> Result<GeoFeature> {
 		let lon_str = record
 			.get(lon_idx)
+			.map(String::as_str)
 			.ok_or_else(|| anyhow::anyhow!("missing lon column value"))?;
 		let lat_str = record
 			.get(lat_idx)
+			.map(String::as_str)
 			.ok_or_else(|| anyhow::anyhow!("missing lat column value"))?;
 		let lon =
 			parse_coordinate(lon_str, self.decimal_separator).with_context(|| format!("parsing lon value '{lon_str}'"))?;
@@ -260,7 +269,7 @@ impl CsvSource {
 			if Some(idx) == id_idx {
 				continue;
 			}
-			let value = record.get(idx).unwrap_or("");
+			let value = record.get(idx).map_or("", String::as_str);
 			let value = if self.string_columns.contains(name) {
 				GeoValue::from(value)
 			} else {
@@ -269,7 +278,7 @@ impl CsvSource {
 			properties.insert(name.clone(), value);
 		}
 
-		let id = id_idx.and_then(|i| record.get(i)).map(parse_id);
+		let id = id_idx.and_then(|i| record.get(i)).map(String::as_str).map(parse_id);
 
 		Ok(GeoFeature {
 			id,
@@ -331,10 +340,9 @@ mod tests {
 		Ok(())
 	}
 
-	/// `from_csv` builds its own `csv` reader rather than going through
-	/// `versatiles_core`'s, so CRLF is pinned here too: a `\r` surviving into a
-	/// coordinate would fail to parse, and one surviving into a property would be
-	/// invisible.
+	/// `versatiles_core`'s reader tests CRLF itself. It is pinned here too,
+	/// because the damage would show up here: a `\r` surviving into a coordinate
+	/// would fail to parse, and one surviving into a property would be invisible.
 	#[tokio::test]
 	async fn reads_a_file_with_crlf_line_endings() -> Result<()> {
 		let dir = tempfile::tempdir()?;
@@ -404,6 +412,43 @@ mod tests {
 			features.push(item?); // No bad row leaks as an Err item.
 		}
 		assert_eq!(features.len(), 2, "expected the two parseable rows");
+		Ok(())
+	}
+
+	/// The warning used to number data rows from 1 and quote the `csv` crate's
+	/// line, which is wrong after a blank line and in every CRLF file. Rows now
+	/// count as a spreadsheet does, with the header as row 1.
+	#[test]
+	fn the_first_skipped_row_is_named_by_its_spreadsheet_row() -> Result<()> {
+		let dir = tempfile::tempdir()?;
+		let skipped = |content: &str| -> Result<(usize, Option<Skipped>)> {
+			let path = dir.path().join("bad.csv");
+			std::fs::write(&path, content)?;
+			let (features, skipped) = CsvSourceBuilder::new(&path, "lon", "lat").build()?.read_features()?;
+			Ok((features.len(), skipped))
+		};
+
+		assert_eq!(
+			skipped("lon,lat,name\r\n1.0,2.0,A\r\n\r\nnot_a_number,3.0,B\r\n3.0,4.0\r\n5.0,6.0,C\r\n")?,
+			(
+				2,
+				Some(Skipped {
+					count: 2,
+					first_error: "row 3: parsing lon value 'not_a_number': invalid float literal".into(),
+				})
+			)
+		);
+		assert_eq!(
+			skipped("lon,lat,name\r\n1.0,2.0,A\r\n3.0,4.0\r\n")?,
+			(
+				1,
+				Some(Skipped {
+					count: 1,
+					first_error: "row 3 has 2 fields, but the first row has 3".into(),
+				})
+			)
+		);
+		assert_eq!(skipped("\u{feff}lon,lat\r\n1.0,2.0\r\n")?, (1, None));
 		Ok(())
 	}
 

@@ -6237,7 +6237,6 @@ dependencies = [
  "anyhow",
  "approx",
  "byteorder",
- "csv",
  "futures",
  "geo 0.34.0",
  "geo-types",
