@@ -14,7 +14,7 @@ versatiles serve pipeline.vpl
 
 **Read:** [`from_color`](#from_color) · [`from_container`](#from_container) · [`from_csv`](#from_csv) · [`from_debug`](#from_debug) · [`from_gdal_dem`](#from_gdal_dem) · [`from_gdal_raster`](#from_gdal_raster) · [`from_geo`](#from_geo) · [`from_grid`](#from_grid) · [`from_h3`](#from_h3) · [`from_merged_vector`](#from_merged_vector) · [`from_stacked`](#from_stacked) · [`from_stacked_raster`](#from_stacked_raster) · [`from_tile`](#from_tile) · [`from_tilejson`](#from_tilejson)
 
-**Transform:** [`dem_colorize`](#dem_colorize) · [`dem_hillshade`](#dem_hillshade) · [`dem_overscale`](#dem_overscale) · [`dem_overview`](#dem_overview) · [`dem_quantize`](#dem_quantize) · [`dem_tile_resize`](#dem_tile_resize) · [`filter`](#filter) · [`meta_update`](#meta_update) · [`raster_flatten`](#raster_flatten) · [`raster_format`](#raster_format) · [`raster_levels`](#raster_levels) · [`raster_mask`](#raster_mask) · [`raster_overscale`](#raster_overscale) · [`raster_overview`](#raster_overview) · [`raster_tile_resize`](#raster_tile_resize) · [`remap_coords`](#remap_coords) · [`vector_branch`](#vector_branch) · [`vector_filter_features`](#vector_filter_features) · [`vector_filter_layers`](#vector_filter_layers) · [`vector_filter_properties`](#vector_filter_properties) · [`vector_mask`](#vector_mask) · [`vector_overzoom`](#vector_overzoom) · [`vector_reduce_to_style`](#vector_reduce_to_style) · [`vector_repair`](#vector_repair) · [`vector_update_properties`](#vector_update_properties)
+**Transform:** [`dem_colorize`](#dem_colorize) · [`dem_hillshade`](#dem_hillshade) · [`dem_overscale`](#dem_overscale) · [`dem_overview`](#dem_overview) · [`dem_quantize`](#dem_quantize) · [`dem_slope`](#dem_slope) · [`dem_tile_resize`](#dem_tile_resize) · [`filter`](#filter) · [`meta_update`](#meta_update) · [`raster_flatten`](#raster_flatten) · [`raster_format`](#raster_format) · [`raster_levels`](#raster_levels) · [`raster_mask`](#raster_mask) · [`raster_overscale`](#raster_overscale) · [`raster_overview`](#raster_overview) · [`raster_tile_resize`](#raster_tile_resize) · [`remap_coords`](#remap_coords) · [`vector_branch`](#vector_branch) · [`vector_filter_features`](#vector_filter_features) · [`vector_filter_layers`](#vector_filter_layers) · [`vector_filter_properties`](#vector_filter_properties) · [`vector_mask`](#vector_mask) · [`vector_overzoom`](#vector_overzoom) · [`vector_reduce_to_style`](#vector_reduce_to_style) · [`vector_repair`](#vector_repair) · [`vector_update_properties`](#vector_update_properties)
 
 ## Defining a pipeline
 
@@ -550,6 +550,34 @@ Values are rounded to the nearest multiple of the step rather than truncated, wh
 
 - _`elevation_error`: f64 (optional)_ - Allowed elevation error as a fraction of the pixel's ground size. Defaults to `0.1`.
 - _`slope_error`: f64 (optional)_ - Largest slope change in degrees, as MapLibre shades it, quantization may add. Defaults to `1.0`.
+- _`encoding`: DemEncoding (optional)_ - Values: `mapbox`, `terrarium`. DEM encoding of the source. Defaults to the encoding its tile schema implies.
+
+---
+
+## dem_slope
+
+Colours DEM tiles by how steep the terrain is.
+
+Each pixel takes the colour of its slope, the angle between the ground and the horizontal, whichever way the slope faces. The slope is measured over the pixel and its eight neighbours, as Horn's method does, with the size of a pixel on the ground corrected for latitude. Unlike `dem_hillshade`, it is not exaggerated at low zoom, so a slope of 30° is 30°. At low zoom a pixel spans kilometers, though, and averages a mountainside with the valley below it, so steep terrain only shows as steep at a zoom where a pixel is a few tens of meters across.
+
+The ramp is a list of stops, `slope:colour`, ascending by slope in `unit`: degrees from 0 to 90, or percent, where 100 % is 45° and a cliff is unbounded. Between two stops the colour is interpolated linearly, and outside the ramp it is the colour of the nearest end. A colour is `RRGGBB` or, translucent, `RRGGBBAA`; a ramp with a translucent stop gives RGBA tiles, and one without gives RGB tiles. A JPEG source becomes PNG when the ramp is translucent.
+
+Instead of stops, `ramp` takes the name of a ready-made ramp. Its stops are in degrees whatever `unit` says, so a name gives the same picture in either unit:
+
+- `default`, the default: matplotlib's `magma`, a heat gradient from black on flat ground over purple, pink and peach to cream at 90°. The stops follow a square root, so gentle slopes get more of the ramp and cliffs still stand out: `0:000004,1.4:1c1044,5.6:4f127b,12.7:812581,22.5:b5367a,35.2:e55064,50.6:fb8761,68.9:fec287,90:fcfdbf`.
+
+To lay slope classes over a map, leave the gentle slopes transparent, as in this ramp for steepness classes from 30°:
+
+```vpl
+dem_slope ramp="0:00000000,29.9:00000000,30:ffff00,35:ff8000,40:ff0000,45:800080"
+```
+
+The slopes at a tile's edge are computed with the pixels of the adjacent tiles, so there are no seams. The tiles are read in chunks, as by `dem_hillshade`. Where there is no neighbour, at the poles or the edge of the data, the edge pixels are repeated, which makes the outermost pixels flatter.
+
+### Parameters
+
+- _`unit`: SlopeUnit (optional)_ - Values: `degree`, `percent`. Unit the stops of `ramp` are in, which a ramp name ignores. Defaults to `degree`.
+- _`ramp`: slope:RRGGBB,... (optional)_ - Colour stops, as `slope:colour,…`, or a ramp name. Defaults to `default`.
 - _`encoding`: DemEncoding (optional)_ - Values: `mapbox`, `terrarium`. DEM encoding of the source. Defaults to the encoding its tile schema implies.
 
 ---

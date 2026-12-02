@@ -54,5 +54,5 @@ pub use helpers::{
 	quality::{QualityByZoom, QualityMap, TileQuality},
 	register_pipeline_readers,
 };
-pub use operations::named_ramps;
+pub use operations::{named_ramps, named_slope_ramps};
 pub use vpl::{VPLNode, VPLPipeline};

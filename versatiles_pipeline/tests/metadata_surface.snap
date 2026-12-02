@@ -27,6 +27,11 @@ dem_quantize.elevation_error: Option<f64> | optional | default=0.1 | bounds=(-in
 dem_quantize.slope_error: Option<f64> | optional | default=1.0 | bounds=(-inf,inf) float | step=0.1
 dem_quantize.encoding: Option<DemEncoding> | optional | values=[mapbox,terrarium]
 
+dem_slope [transform]
+dem_slope.unit: Option<SlopeUnit> | optional | default=degree | values=[degree,percent]
+dem_slope.ramp: Option<SlopeRamp> | optional | default=default
+dem_slope.encoding: Option<DemEncoding> | optional | values=[mapbox,terrarium]
+
 dem_tile_resize [transform]
 dem_tile_resize.tile_size: TileSize | required | values=[256,512]
 dem_tile_resize.encoding: Option<DemEncoding> | optional | values=[mapbox,terrarium]

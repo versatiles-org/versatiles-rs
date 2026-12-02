@@ -821,6 +821,19 @@ const TYPE_MAPPINGS: &[TypeMapping] = &[
 		has_bounds: false,
 		parsed_from: ParsedFrom::Str,
 	},
+	// `ColorRamp` for slopes, a type of its own so that an editor does not
+	// offer elevation ramps for it.
+	TypeMapping {
+		pattern: "Option<SlopeRamp>",
+		display_name: "slope:RRGGBB,...",
+		method_name: "property_enum_option",
+		is_required: false,
+		generic_param: Some("SlopeRamp"),
+		generic_param2: None,
+		is_enum: false,
+		has_bounds: false,
+		parsed_from: ParsedFrom::Str,
+	},
 	TypeMapping {
 		pattern: "Option<CsvDelimiter>",
 		display_name: "ASCII char",
@@ -902,6 +915,17 @@ const TYPE_MAPPINGS: &[TypeMapping] = &[
 		method_name: "property_enum_option",
 		is_required: false,
 		generic_param: Some("DemEncoding"),
+		generic_param2: None,
+		is_enum: true,
+		has_bounds: false,
+		parsed_from: ParsedFrom::Str,
+	},
+	TypeMapping {
+		pattern: "Option<SlopeUnit>",
+		display_name: "SlopeUnit",
+		method_name: "property_enum_option",
+		is_required: false,
+		generic_param: Some("SlopeUnit"),
 		generic_param2: None,
 		is_enum: true,
 		has_bounds: false,

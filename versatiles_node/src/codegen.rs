@@ -79,6 +79,7 @@ fn rust_type_to_ts(field: &VPLFieldMeta) -> String {
 		| "Option<SeparatorChar>"
 		| "Option<QualityByZoom>"
 		| "Option<ColorRamp>"
+		| "Option<SlopeRamp>"
 		| "Option<CrsExtent>"
 		| "Option<RasterTransform>"
 		| "Option<BandIndices>"

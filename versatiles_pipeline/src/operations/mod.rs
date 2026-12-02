@@ -14,7 +14,7 @@ pub(crate) mod removed;
 pub(crate) mod transform;
 pub(crate) mod vector;
 
-pub use dem::named_ramps;
+pub use dem::{named_ramps, named_slope_ramps};
 
 use crate::factory::{ReadOperationFactoryTrait, TileTransformFactoryTrait, TransformOperationFactoryTrait};
 
@@ -55,6 +55,7 @@ fn transform_operations() -> Vec<Registered> {
 		plain(dem::dem_overscale::Factory {}),
 		plain(dem::dem_overview::Factory {}),
 		per_tile(dem::dem_quantize::Factory {}),
+		plain(dem::dem_slope::Factory {}),
 		plain(dem::dem_tile_resize::Factory {}),
 		per_tile(raster::raster_flatten::Factory {}),
 		per_tile(raster::raster_format::Factory {}),

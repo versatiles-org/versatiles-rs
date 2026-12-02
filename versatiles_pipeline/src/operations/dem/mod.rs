@@ -1,10 +1,11 @@
 mod color_ramp;
-pub use color_ramp::named_ramps;
+pub use color_ramp::{named_ramps, named_slope_ramps};
 pub mod dem_colorize;
 pub mod dem_hillshade;
 pub mod dem_overscale;
 pub mod dem_overview;
 pub mod dem_quantize;
+pub mod dem_slope;
 pub mod dem_tile_resize;
 pub mod encoding;
 mod neighbourhood;
