@@ -1,6 +1,6 @@
 {
   "name": "@versatiles/versatiles-rs",
-  "version": "5.17.0",
+  "version": "5.17.1",
   "description": "Node.js bindings for VersaTiles - convert, serve, and process map tiles",
   "main": "index.js",
   "types": "index.d.ts",
@@ -112,14 +112,14 @@
     "vitest": "^5.1.2"
   },
   "optionalDependencies": {
-    "@versatiles/versatiles-rs-darwin-arm64": "5.17.0",
-    "@versatiles/versatiles-rs-darwin-x64": "5.17.0",
-    "@versatiles/versatiles-rs-linux-arm64-gnu": "5.17.0",
-    "@versatiles/versatiles-rs-linux-arm64-musl": "5.17.0",
-    "@versatiles/versatiles-rs-linux-x64-gnu": "5.17.0",
-    "@versatiles/versatiles-rs-linux-x64-musl": "5.17.0",
-    "@versatiles/versatiles-rs-win32-arm64-msvc": "5.17.0",
-    "@versatiles/versatiles-rs-win32-x64-msvc": "5.17.0"
+    "@versatiles/versatiles-rs-darwin-arm64": "5.17.1",
+    "@versatiles/versatiles-rs-darwin-x64": "5.17.1",
+    "@versatiles/versatiles-rs-linux-arm64-gnu": "5.17.1",
+    "@versatiles/versatiles-rs-linux-arm64-musl": "5.17.1",
+    "@versatiles/versatiles-rs-linux-x64-gnu": "5.17.1",
+    "@versatiles/versatiles-rs-linux-x64-musl": "5.17.1",
+    "@versatiles/versatiles-rs-win32-arm64-msvc": "5.17.1",
+    "@versatiles/versatiles-rs-win32-x64-msvc": "5.17.1"
   },
   "allowScripts": {
     "esbuild": true,
