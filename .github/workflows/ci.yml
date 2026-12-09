@@ -604,6 +604,46 @@ jobs:
         run: cargo test --workspace
 
   # ============================================================================
+  # Linux: Nix
+  # ============================================================================
+  # Builds with nixpkgs' own recipe in the Nix build sandbox, which has no
+  # network and no CA certificates (see nix/nixpkgs-build.nix). Too slow for
+  # every push, so not on pull requests, and on `dev` only while the version in
+  # Cargo.toml is untagged: from the release commit until the release, the
+  # commits whose CI run the release script waits for, including a fix for a
+  # failed one. A release that nixpkgs can't build stops there. It also runs
+  # weekly, because a change in nixpkgs can break it too.
+  linux-nix:
+    name: "Linux: Nix"
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Decide whether to build
+        id: decide
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/heads/dev ]] &&
+            git ls-remote --exit-code --tags origin "refs/tags/v$version" > /dev/null; then
+            echo "v$version is released, so this waits for the next release commit."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install Nix
+        if: steps.decide.outputs.build == 'true'
+        uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+        with:
+          nix_path: nixpkgs=channel:nixpkgs-unstable
+
+      - name: Build with the nixpkgs recipe
+        if: steps.decide.outputs.build == 'true'
+        run: nix-build nix/nixpkgs-build.nix --no-out-link
+
+  # ============================================================================
   # Windows: Test
   # ============================================================================
   windows-test:
@@ -938,6 +978,7 @@ jobs:
       - linux-format
       - linux-msrv
       - linux-musl-test
+      - linux-nix
       - linux-nodejs
       - macos-gdal
       - markdown-lint
