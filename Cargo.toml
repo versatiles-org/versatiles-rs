@@ -9,6 +9,20 @@ members = [
 	"versatiles_node",
 	"versatiles_pipeline",
 ]
+# Everything but the Node bindings, which only `napi build` in versatiles_node/
+# and the release workflow need, and which they name. Without this, a plain
+# `cargo build` here also links them with full LTO, and packagers that build
+# the workspace, such as nixpkgs, ship them as a stray `.so` that Node can't
+# load. Commands that should cover them pass `--workspace`.
+default-members = [
+	"versatiles",
+	"versatiles_container",
+	"versatiles_core",
+	"versatiles_derive",
+	"versatiles_geometry",
+	"versatiles_image",
+	"versatiles_pipeline",
+]
 resolver = "3"
 
 [workspace.package]

@@ -118,7 +118,7 @@ fi
 
 echo "cargo test all features"
 cd $PROJECT_DIR
-result=$(cargo test --color=always --all-features 2>&1)
+result=$(cargo test --color=always --workspace --all-features 2>&1)
 if [ $? -ne 0 ]; then
    echo -e "$result\nERROR DURING: cargo test all features"
    exit 1
@@ -158,7 +158,7 @@ fi
 # is what buys the guarantee — see DOCSTYLE.md, "Link, do not paraphrase".
 echo "cargo doc"
 cd $PROJECT_DIR
-result=$(RUSTDOCFLAGS="-D warnings" cargo doc --color=always --no-deps --document-private-items --features gdal,versatiles_container/test 2>&1)
+result=$(RUSTDOCFLAGS="-D warnings" cargo doc --color=always --workspace --no-deps --document-private-items --features gdal,versatiles_container/test 2>&1)
 if [ $? -ne 0 ]; then
    echo -e "$result\nERROR DURING: cargo doc"
    exit 1

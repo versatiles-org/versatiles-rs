@@ -51,7 +51,7 @@ python3 scripts/check-release-profile.py
 ./scripts/check-crate-licenses.sh
 cargo deny check
 cargo check --workspace --lib --bins       # with RUSTUP_TOOLCHAIN set to the MSRV
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --features gdal,versatiles_container/test
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --features gdal,versatiles_container/test
 cargo hack clippy --workspace --each-feature --exclude-features gdal,bindgen --all-targets -- -D warnings
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace                     # also with --features gdal and with --all-features

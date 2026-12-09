@@ -8,10 +8,9 @@
 # such as having no network and no CA certificates.
 #
 # The recipe is taken from nixpkgs rather than copied, so its test flags and
-# skips stay current. Replaced are what has to come from this checkout (the
+# skips stay current. Only what has to come from this checkout is replaced: the
 # source, the version, and the Cargo dependencies, read from Cargo.lock instead
-# of a hash that would change with every dependency update) and which packages
-# are built.
+# of a hash that would change with every dependency update.
 #
 #   nix-build nix/nixpkgs-build.nix -I nixpkgs=channel:nixpkgs-unstable
 
@@ -45,13 +44,4 @@ pkgs.versatiles.overrideAttrs (_: {
     # written here.
     allowBuiltinFetchGit = true;
   };
-
-  # Only the CLI, which is all the package installs. The recipe builds the
-  # whole workspace, so it also links the Node bindings with full LTO, at the
-  # same time as the CLI; together they need more memory than a container with
-  # 8 GB has, and they double the build time without testing anything more.
-  cargoBuildFlags = [
-    "-p"
-    "versatiles"
-  ];
 })

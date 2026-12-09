@@ -229,7 +229,7 @@ jobs:
       # Keep these flags in step with `scripts/check-rust.sh`, or a link can
       # fail locally and pass here (or the reverse).
       - name: Build docs
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --features gdal,versatiles_container/test
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --features gdal,versatiles_container/test
 
   # ============================================================================
   # Linux: Node.js

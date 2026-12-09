@@ -45,12 +45,15 @@ cargo build --release --features gdal
 
 ### Testing
 
+Without `--workspace`, cargo skips the Node bindings in `versatiles_node`,
+which aren't in the workspace's `default-members`.
+
 ```bash
-# Run all tests
+# Run all tests except the Node bindings' Rust tests
 cargo test
 
-# Run all tests with all features
-cargo test --all-features
+# Run all tests with all features, as scripts/check.sh does
+cargo test --workspace --all-features
 
 # Run specific test
 cargo test test_name
@@ -66,7 +69,7 @@ cargo doc --no-deps
 cargo doc --no-deps --open
 
 # Check for documentation warnings, as CI does
-RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --document-private-items --features gdal,versatiles_container/test
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items --features gdal,versatiles_container/test
 ```
 
 ## Node.js Commands

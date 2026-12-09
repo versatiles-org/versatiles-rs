@@ -7,4 +7,4 @@
 cd "$(dirname "$0")/.."
 
 rm -rf doc
-cargo doc --no-deps
+cargo doc --workspace --no-deps
