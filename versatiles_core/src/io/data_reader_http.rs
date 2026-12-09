@@ -245,14 +245,15 @@ impl TryFrom<&Url> for DataReaderHttp {
 			other => bail!("unsupported URL scheme '{other}' in '{url}', expected 'http' or 'https'"),
 		}
 
-		let client = Client::builder()
-			.user_agent(crate::io::user_agent())
-			.connect_timeout(Duration::from_secs(30))
-			// No overall timeout — large range reads (100+ MB) can take minutes.
-			// Dead connections are caught by TCP keepalive and connect_timeout.
-			.tcp_keepalive(Duration::from_secs(60))
-			.use_rustls_tls()
-			.build()?;
+		let client = super::build_http_client(|| {
+			Client::builder()
+				.user_agent(crate::io::user_agent())
+				.connect_timeout(Duration::from_secs(30))
+				// No overall timeout — large range reads (100+ MB) can take minutes.
+				// Dead connections are caught by TCP keepalive and connect_timeout.
+				.tcp_keepalive(Duration::from_secs(60))
+				.use_rustls_tls()
+		})?;
 
 		let in_flight = host_semaphore(&url);
 		Ok(DataReaderHttp {
@@ -344,7 +345,7 @@ impl DataReaderHttp {
 }
 
 fn is_retryable_error(err: &reqwest::Error) -> bool {
-	err.is_connect() || err.is_timeout() || err.is_body()
+	(err.is_connect() && !super::is_certificate_error(err)) || err.is_timeout() || err.is_body()
 }
 
 /// Describe a response whose status is not `206`, marking it when splitting the
@@ -445,6 +446,12 @@ impl DataReaderHttp {
 						describe_error(&e)
 					);
 					continue;
+				}
+				// Marked: the certificate is refused again for each half.
+				Err(e) if super::is_certificate_error(&e) => {
+					return Err(
+						anyhow!("could not read {range} from '{url}': {}", describe_error(&e)).context(SmallerRangeWontHelp),
+					);
 				}
 				Err(e) => {
 					bail!(
@@ -584,6 +591,9 @@ impl DataReaderTrait for DataReaderHttp {
 						describe_error(&e)
 					);
 					continue;
+				}
+				Err(e) if super::is_certificate_error(&e) => {
+					bail!("could not read from '{url}': {}", describe_error(&e))
 				}
 				Err(e) => bail!(
 					"could not read from '{url}': {} — gave up after {total_attempts} attempts",

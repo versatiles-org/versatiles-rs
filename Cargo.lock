@@ -6208,6 +6208,7 @@ dependencies = [
  "rstest",
  "russh",
  "russh-sftp",
+ "rustls",
  "serial_test",
  "socket2",
  "ssh2-config",

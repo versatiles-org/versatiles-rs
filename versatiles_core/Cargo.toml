@@ -36,6 +36,7 @@ num_cpus.workspace = true
 percent-encoding = { workspace = true, features = ["std"] }
 regex.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
 # `aws-lc-rs` is the crypto backend reqwest's rustls already brings in, so
 # naming it here keeps the build on one crypto library rather than adding
 # `ring` for SFTP alone. It once was `ring`, because `aws-lc-sys` needed NASM

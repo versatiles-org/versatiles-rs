@@ -82,11 +82,12 @@ impl Operation {
 			"max_concurrent_requests must be at least 1"
 		);
 
-		let client = reqwest::Client::builder()
-			.user_agent(versatiles_core::io::user_agent())
-			.tcp_keepalive(Duration::from_secs(600))
-			.use_rustls_tls()
-			.build()?;
+		let client = versatiles_core::io::build_http_client(|| {
+			reqwest::Client::builder()
+				.user_agent(versatiles_core::io::user_agent())
+				.tcp_keepalive(Duration::from_secs(600))
+				.use_rustls_tls()
+		})?;
 
 		let tilejson = fetch_tilejson(&client, args.url.as_str()).await?;
 
@@ -300,7 +301,7 @@ fn build_tile_url(template: &str, coord: &TileCoord) -> String {
 }
 
 fn is_retryable_error(err: &reqwest::Error) -> bool {
-	err.is_connect() || err.is_timeout() || err.is_body()
+	(err.is_connect() && !versatiles_core::io::is_certificate_error(err)) || err.is_timeout() || err.is_body()
 }
 
 /// Exponential backoff unit for retry waits (seconds in prod, ms in tests).
