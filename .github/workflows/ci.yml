@@ -607,12 +607,12 @@ jobs:
   # Linux: Nix
   # ============================================================================
   # Builds with nixpkgs' own recipe in the Nix build sandbox, which has no
-  # network and no CA certificates (see nix/nixpkgs-build.nix). Too slow for
-  # every push, so not on pull requests, and on `dev` only while the version in
-  # Cargo.toml is untagged: from the release commit until the release, the
-  # commits whose CI run the release script waits for, including a fix for a
-  # failed one. A release that nixpkgs can't build stops there. It also runs
-  # weekly, because a change in nixpkgs can break it too.
+  # network and no CA certificates (see .github/nix/nixpkgs-check.nix). Too
+  # slow for every push, so not on pull requests, and on `dev` only while the
+  # version in Cargo.toml is untagged: from the release commit until the
+  # release, the commits whose CI run the release script waits for, including a
+  # fix for a failed one. A release that nixpkgs can't build stops there. It
+  # also runs weekly, because a change in nixpkgs can break it too.
   linux-nix:
     name: "Linux: Nix"
     runs-on: ubuntu-latest
@@ -641,7 +641,7 @@ jobs:
 
       - name: Build with the nixpkgs recipe
         if: steps.decide.outputs.build == 'true'
-        run: nix-build nix/nixpkgs-build.nix --no-out-link
+        run: nix-build .github/nix/nixpkgs-check.nix --no-out-link
 
   # ============================================================================
   # Windows: Test
