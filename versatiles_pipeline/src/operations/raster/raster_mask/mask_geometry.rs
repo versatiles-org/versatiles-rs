@@ -17,7 +17,7 @@ use versatiles_core::{EARTH_RADIUS, GeoBBox};
 use versatiles_derive::context;
 use versatiles_geometry::{
 	ext::{MercatorExt, ensure_wgs84_degrees},
-	geojson::read_geojson,
+	geojson::parse_geojson_any,
 };
 
 use super::blur_function::BlurFunction;
@@ -264,7 +264,9 @@ impl MaskGeometry {
 /// Returns an error if the document cannot be parsed, holds no polygon with an
 /// area, or its coordinates are not lon/lat degrees.
 pub fn read_mask_polygons(geojson: &[u8]) -> Result<MultiPolygon<f64>> {
-	let collection = read_geojson(geojson)?;
+	// A single outline is often saved as one Feature or a bare geometry rather
+	// than a FeatureCollection, so accept all three.
+	let collection = parse_geojson_any(std::str::from_utf8(geojson)?)?;
 
 	// Collect all polygons from the GeoJSON
 	let mut polygons_wgs84: Vec<Polygon<f64>> = Vec::new();
@@ -842,6 +844,30 @@ mod tests {
 	/// coordinates used to collapse to a degenerate box at the corner of the world
 	/// and fail four layers on, in the pyramid clip, with "x (180.0000000001) must
 	/// be <= 180" — a message that says nothing about the actual mistake.
+	/// A mask saved as a single Feature or as a bare Polygon / MultiPolygon is
+	/// read like the same outline wrapped in a FeatureCollection.
+	#[test]
+	fn a_mask_can_be_a_single_feature_or_a_bare_geometry() {
+		let ring = "[[13.0,52.0],[14.0,52.0],[14.0,53.0],[13.0,53.0],[13.0,52.0]]";
+		let polygon = format!(r#"{{"type":"Polygon","coordinates":[{ring}]}}"#);
+		let expected = read_mask_polygons(
+			format!(
+				r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{{}},"geometry":{polygon}}}]}}"#
+			)
+			.as_bytes(),
+		)
+		.unwrap();
+
+		for json in [
+			format!(r#"{{"type":"Feature","properties":{{}},"geometry":{polygon}}}"#),
+			polygon.clone(),
+			format!(r#"{{"type":"MultiPolygon","coordinates":[[{ring}]]}}"#),
+		] {
+			let got = read_mask_polygons(json.as_bytes()).unwrap_or_else(|e| panic!("{json}: {e:#}"));
+			assert_eq!(got, expected, "{json}");
+		}
+	}
+
 	#[test]
 	fn a_mask_in_the_wrong_crs_is_refused_by_name() {
 		let file = assert_fs::NamedTempFile::new("utm.geojson").unwrap();
