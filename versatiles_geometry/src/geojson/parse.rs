@@ -14,7 +14,7 @@ use versatiles_core::{
 		ByteIterator, parse_array_entries, parse_number_as, parse_number_as_string, parse_object_entries,
 		parse_quoted_json_string, parse_tag,
 	},
-	json::parse_json_iter,
+	json::{JsonValue, parse_json_iter, parse_json_str},
 };
 use versatiles_derive::context;
 
@@ -29,6 +29,39 @@ use crate::geo::{GeoCollection, GeoFeature, GeoProperties, GeoValue};
 pub fn parse_geojson(json: &str) -> Result<GeoCollection> {
 	let mut iter = ByteIterator::from_reader(Cursor::new(json), true);
 	parse_geojson_collection(&mut iter)
+}
+
+/// Parses a GeoJSON document whose root is a `FeatureCollection`, a single
+/// `Feature`, or a bare geometry, and returns its features as a [`GeoCollection`].
+///
+/// [`parse_geojson`] only accepts a `FeatureCollection`. A single outline is
+/// often saved as one `Feature` (geojson.io, QGIS "save selected features") or
+/// as a bare geometry, so readers that only need the geometries can use this
+/// instead. A `Feature` becomes a one-feature collection; a bare geometry
+/// becomes one feature without `id` or properties.
+#[context("parsing GeoJSON root")]
+pub fn parse_geojson_any(json: &str) -> Result<GeoCollection> {
+	let root_type = match parse_json_str(json)? {
+		JsonValue::Object(object) => object.string("type")?,
+		_ => None,
+	};
+
+	let mut iter = ByteIterator::from_reader(Cursor::new(json), true);
+	match root_type.as_deref() {
+		Some("Feature") => Ok(GeoCollection {
+			features: vec![parse_geojson_feature(&mut iter)?],
+		}),
+		Some("Point" | "LineString" | "Polygon" | "MultiPoint" | "MultiLineString" | "MultiPolygon") => {
+			Ok(GeoCollection {
+				features: vec![GeoFeature {
+					id: None,
+					geometry: parse_geojson_geometry(&mut iter)?,
+					properties: GeoProperties::default(),
+				}],
+			})
+		}
+		_ => parse_geojson_collection(&mut iter),
+	}
 }
 
 /// Parses a GeoJSON `FeatureCollection` object from the current iterator position.
@@ -448,6 +481,38 @@ mod tests {
 
 	use super::*;
 	use crate::ext::type_name;
+
+	/// `parse_geojson_any` accepts a FeatureCollection, a single Feature and a bare geometry.
+	#[test]
+	fn parse_geojson_any_accepts_feature_and_bare_geometry() {
+		let polygon = r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}"#;
+		let feature = format!(r#"{{"type":"Feature","properties":{{"name":"a"}},"geometry":{polygon}}}"#);
+		let collection = format!(r#"{{"type":"FeatureCollection","features":[{feature},{feature}]}}"#);
+		let multi = r#"{"coordinates":[[[[0,0],[1,0],[1,1],[0,0]]]],"type":"MultiPolygon"}"#;
+
+		assert_eq!(parse_geojson_any(&collection).unwrap().features.len(), 2);
+
+		let features = parse_geojson_any(&feature).unwrap().features;
+		assert_eq!(features.len(), 1);
+		assert_eq!(type_name(&features[0].geometry), "Polygon");
+		assert_eq!(features[0].properties.iter().count(), 1);
+
+		let features = parse_geojson_any(polygon).unwrap().features;
+		assert_eq!(features.len(), 1);
+		assert_eq!(type_name(&features[0].geometry), "Polygon");
+		assert!(features[0].id.is_none());
+
+		// `type` after `coordinates` still works.
+		let features = parse_geojson_any(multi).unwrap().features;
+		assert_eq!(type_name(&features[0].geometry), "MultiPolygon");
+
+		// Anything else still gets the FeatureCollection error.
+		let Err(err) = parse_geojson_any(r#"{"type":"Topology"}"#) else {
+			panic!("a Topology root should be refused");
+		};
+		let msg = format!("{err:#}");
+		assert!(msg.contains("type must be 'FeatureCollection'"), "{msg}");
+	}
 
 	/// A `crs` member naming a projection other than WGS84 is refused.
 	///
