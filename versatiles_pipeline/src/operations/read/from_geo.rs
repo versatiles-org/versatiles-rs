@@ -457,7 +457,7 @@ mod tests {
 		std::fs::write(&path, json)?;
 
 		let op = PipelineFactory::new_dummy()
-			.operation_from_vpl(&format!("from_geo filename=\"{}\" max_zoom=2", path.display()))
+			.operation_from_vpl(&format!("from_geo filename='{}' max_zoom=2", path.display()))
 			.await?;
 		let tile = op.tile(&TileCoord::new(0, 0, 0)?).await?.expect("world tile present");
 		let vt = versatiles_geometry::vector_tile::VectorTile::from_blob(&tile.into_blob(&Uncompressed)?)?;
