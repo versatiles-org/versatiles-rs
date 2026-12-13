@@ -2,7 +2,7 @@ use std::fmt::Debug;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use gdal::{
-	Dataset, GeoTransform,
+	Dataset, GeoTransform, GeoTransformEx,
 	spatial_ref::{CoordTransform, SpatialRef},
 	vector::Geometry,
 };
@@ -72,8 +72,6 @@ impl Instance {
 
 		log::trace!("geo transform: {gt:?}");
 
-		ensure!(gt[2] == 0.0 || gt[4] == 0.0, "GDAL dataset must not be rotated");
-
 		let width = self.dataset.raster_size().0;
 		let height = self.dataset.raster_size().1;
 		let spatial_ref = self.spatial_ref()?;
@@ -84,14 +82,21 @@ impl Instance {
 		let coord_transform = CoordTransform::new(&spatial_ref, &get_spatial_ref(4326)?)
 			.context("Failed to create coordinate transform to EPSG:4326")?;
 
-		// Compute corner coordinates from the GeoTransform
-		let x0 = gt[0];
-		let y0 = gt[3];
-		let x1 = gt[0] + gt[1] * width as f64;
-		let y1 = gt[3] + gt[5] * height as f64;
-
+		// The envelope of all four corners, since any of them can be the outermost
+		// one when the raster is rotated or skewed.
 		// transform_bounds expects [min_x, min_y, max_x, max_y]
-		let bounds = coord_transform.transform_bounds(&[x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)], 21)?;
+		let (width, height) = (width as f64, height as f64);
+		let mut envelope = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+		for (column, row) in [(0.0, 0.0), (width, 0.0), (0.0, height), (width, height)] {
+			let (x, y) = gt.apply(column, row);
+			envelope = [
+				envelope[0].min(x),
+				envelope[1].min(y),
+				envelope[2].max(x),
+				envelope[3].max(y),
+			];
+		}
+		let bounds = coord_transform.transform_bounds(&envelope, 21)?;
 
 		// Coordinates seem to be flipped in OGREnvelope
 		let mut bbox = GeoBBox::new_normalized(bounds[0], bounds[1], bounds[2], bounds[3]);
@@ -104,24 +109,24 @@ impl Instance {
 	/// Estimate the dataset's native pixel size **in meters/pixel (EPSG:3857)**.
 	///
 	/// Implementation details:
-	/// * Requires an unrotated GeoTransform.
-	/// * Samples the center pixel and its right/down neighbors, transforms those
-	///   three points to 3857, and takes the max of the two neighbor distances.
+	/// * Samples nine pixels spread over the raster. For each, transforms the pixel
+	///   and its right/down neighbors to 3857 and takes the smaller of the two
+	///   neighbor distances, which also holds for a rotated or skewed raster.
+	/// * Takes the smallest of the nine.
 	/// * Returns a strictly positive finite value or an error.
 	#[context("Failed to compute pixel size for GDAL dataset")]
 	pub fn pixel_size(&self) -> Result<f64> {
 		log::trace!("Computing dataset_pixel_size()");
 		let gt = self.geo_transform()?;
 
-		// We assume no rotation (consistent with `dataset_bbox`).
-		ensure!(gt[2] == 0.0 && gt[4] == 0.0, "GDAL dataset must not be rotated");
-
 		let srs = self.spatial_ref()?;
 
 		// Helper to map pixel (col,row) to georeferenced coordinates
 		let pixel_to_size = |col: f64, row: f64| -> Result<f64> {
-			let point =
-				|x: f64, y: f64| -> (f64, f64, f64) { (gt[0] + x * gt[1] + y * gt[2], gt[3] + x * gt[4] + y * gt[5], 0.0) };
+			let point = |column: f64, row: f64| -> (f64, f64, f64) {
+				let (x, y) = gt.apply(column, row);
+				(x, y, 0.0)
+			};
 
 			let mut geom = Geometry::empty(gdal_sys::OGRwkbGeometryType::wkbLineString)?;
 			geom.add_point(point(col, row));
@@ -189,6 +194,40 @@ mod tests {
 		assert_eq!(inst.age(), 1);
 		inst.cleanup().unwrap();
 		assert_eq!(inst.age(), 2);
+	}
+
+	/// A rotated or skewed raster reaches as far as its outermost corners (#344).
+	#[rstest]
+	#[case::north_up([10.0, 0.1, 0.0, 20.0, 0.0, -0.1], [10.0, 10.0, 20.0, 20.0])]
+	#[case::rotated_by_45_degrees([15.0, 0.05, -0.05, 20.0, -0.05, -0.05], [10.0, 10.0, 20.0, 20.0])]
+	#[case::quarter_turn([20.0, 0.0, -0.1, 20.0, -0.1, 0.0], [10.0, 10.0, 20.0, 20.0])]
+	#[case::rows_skewed([10.0, 0.1, 0.05, 20.0, 0.0, -0.1], [10.0, 10.0, 25.0, 20.0])]
+	#[case::columns_skewed([10.0, 0.1, 0.0, 20.0, 0.05, -0.1], [10.0, 10.0, 20.0, 25.0])]
+	fn bbox_covers_every_corner(#[case] transform: GeoTransform, #[case] expected: [f64; 4]) -> Result<()> {
+		let mut ds = mem_dataset(100, 100, 1);
+		ds.set_spatial_ref(&get_spatial_ref(4326)?)?;
+		ds.set_geo_transform(&transform)?;
+
+		let bbox = Instance::new(ds).bbox()?.as_array();
+		for (actual, expected) in bbox.into_iter().zip(expected) {
+			assert!((actual - expected).abs() < 1e-6, "{bbox:?}");
+		}
+		Ok(())
+	}
+
+	/// Turning a raster does not change how large its pixels are.
+	#[rstest]
+	#[case::north_up([0.0, 10.0, 0.0, 0.0, 0.0, -10.0])]
+	#[case::rotated([0.0, 8.0, 6.0, 0.0, 6.0, -8.0])]
+	#[case::quarter_turn([0.0, 0.0, -10.0, 0.0, -10.0, 0.0])]
+	fn pixel_size_is_independent_of_rotation(#[case] transform: GeoTransform) -> Result<()> {
+		let mut ds = mem_dataset(100, 100, 1);
+		ds.set_spatial_ref(&get_spatial_ref(3857)?)?;
+		ds.set_geo_transform(&transform)?;
+
+		let size = Instance::new(ds).pixel_size()?;
+		assert!((size - 10.0).abs() < 1e-6, "{size}");
+		Ok(())
 	}
 
 	/// Missing georeferencing is reported by what would supply it, as the last

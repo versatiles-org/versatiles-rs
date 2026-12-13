@@ -107,20 +107,28 @@ pub struct RasterTransform(GeoTransform);
 impl TryFrom<&str> for RasterTransform {
 	type Error = anyhow::Error;
 
-	/// Parses the six coefficients, rejecting a degenerate pixel size.
+	/// Parses the six coefficients, rejecting pixels without an area.
 	fn try_from(text: &str) -> Result<Self> {
 		let transform: GeoTransform = parse_numbers("geo_transform", text)?;
 
-		// GDAL accepts a zero pixel size and then renders nothing from it.
+		// GDAL accepts a zero pixel size and then renders nothing from it. The 2nd
+		// or 6th number alone may be zero, because a raster turned by 90° has its
+		// pixel size in the other two.
+		let [_, column_x, row_x, _, column_y, row_y] = transform;
 		ensure!(
-			transform[1] != 0.0,
-			"`geo_transform` needs a non-zero pixel width as its 2nd number, but got {}",
-			transform[1]
+			column_x != 0.0 || column_y != 0.0,
+			"`geo_transform` needs a non-zero pixel width, but its 2nd and 5th numbers are both 0"
 		);
 		ensure!(
-			transform[5] != 0.0,
-			"`geo_transform` needs a non-zero pixel height as its 6th number, but got {}",
-			transform[5]
+			row_x != 0.0 || row_y != 0.0,
+			"`geo_transform` needs a non-zero pixel height, but its 3rd and 6th numbers are both 0"
+		);
+		// The sine of the angle between the two axes. The margin allows for rounded
+		// coefficients and is far below any skew a raster really has.
+		let sine = (column_x * row_y - row_x * column_y) / (column_x.hypot(column_y) * row_x.hypot(row_y));
+		ensure!(
+			sine.abs() > 1e-9,
+			"`geo_transform` needs pixels with an area, but its rows and columns are parallel"
 		);
 
 		Ok(Self(transform))
@@ -144,7 +152,7 @@ impl GeoreferenceOverride {
 	///
 	/// Errors when `bounds` and `geo_transform` are both given, when either
 	/// holds the wrong count of numbers or something unparseable, when `bounds`
-	/// is inverted, or when `geo_transform` has a zero pixel size.
+	/// is inverted, or when `geo_transform` gives the pixels no area.
 	pub fn parse(crs: Option<u32>, bounds: Option<CrsExtent>, geo_transform: Option<RasterTransform>) -> Result<Self> {
 		let placement = match (bounds, geo_transform) {
 			(Some(_), Some(_)) => {
@@ -330,9 +338,16 @@ mod tests {
 	#[case::too_few("0,1,0,1,0", "needs 6 comma-separated numbers")]
 	#[case::zero_pixel_width("0,0,0,1,0,-1", "non-zero pixel width")]
 	#[case::zero_pixel_height("0,1,0,1,0,0", "non-zero pixel height")]
+	#[case::parallel_axes("0,1,2,1,1,2", "rows and columns are parallel")]
 	fn geo_transform_rejects(#[case] text: &str, #[case] expected: &str) {
 		let error = RasterTransform::try_from(text).expect_err("should be rejected");
 		assert!(error.to_string().contains(expected), "got: {error}");
+	}
+
+	/// A raster turned by 90° has its pixel size in the 3rd and 5th number (#344).
+	#[test]
+	fn geo_transform_accepts_a_quarter_turn() {
+		assert_eq!(transform("0,0,-1,0,-1,0").0, [0.0, 0.0, -1.0, 0.0, -1.0, 0.0]);
 	}
 
 	/// Applying an override must not touch the user's data directory.

@@ -5,6 +5,8 @@ mod georef;
 mod instance;
 pub mod raster;
 mod resample;
+#[cfg(test)]
+mod rotation_tests;
 pub(crate) mod spatial_ref;
 mod warp_cancel;
 

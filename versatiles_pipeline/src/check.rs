@@ -669,7 +669,7 @@ mod tests {
 			problems("from_gdal_dem filename=a.tif geo_transform=\"0,0,0,1,0,-1\""),
 			[
 				"'from_gdal_dem' does not accept 'geo_transform=0,0,0,1,0,-1': `geo_transform` needs a non-zero pixel \
-				 width as its 2nd number, but got 0"
+				 width, but its 2nd and 5th numbers are both 0"
 			]
 		);
 		assert_eq!(
