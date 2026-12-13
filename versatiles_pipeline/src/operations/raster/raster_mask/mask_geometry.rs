@@ -17,7 +17,7 @@ use versatiles_core::{EARTH_RADIUS, GeoBBox};
 use versatiles_derive::context;
 use versatiles_geometry::{
 	ext::{MercatorExt, ensure_wgs84_degrees},
-	geojson::parse_geojson_any,
+	geojson::read_geojson,
 };
 
 use super::blur_function::BlurFunction;
@@ -264,9 +264,7 @@ impl MaskGeometry {
 /// Returns an error if the document cannot be parsed, holds no polygon with an
 /// area, or its coordinates are not lon/lat degrees.
 pub fn read_mask_polygons(geojson: &[u8]) -> Result<MultiPolygon<f64>> {
-	// A single outline is often saved as one Feature or a bare geometry rather
-	// than a FeatureCollection, so accept all three.
-	let collection = parse_geojson_any(std::str::from_utf8(geojson)?)?;
+	let collection = read_geojson(geojson)?;
 
 	// Collect all polygons from the GeoJSON
 	let mut polygons_wgs84: Vec<Polygon<f64>> = Vec::new();
@@ -838,12 +836,6 @@ mod tests {
 		}
 	}
 
-	/// A mask in the wrong CRS is refused where the mistake is.
-	///
-	/// The mask is projected on load, and projection clamps: metre-scale
-	/// coordinates used to collapse to a degenerate box at the corner of the world
-	/// and fail four layers on, in the pyramid clip, with "x (180.0000000001) must
-	/// be <= 180" — a message that says nothing about the actual mistake.
 	/// A mask saved as a single Feature or as a bare Polygon / MultiPolygon is
 	/// read like the same outline wrapped in a FeatureCollection.
 	#[test]
@@ -868,6 +860,12 @@ mod tests {
 		}
 	}
 
+	/// A mask in the wrong CRS is refused where the mistake is.
+	///
+	/// The mask is projected on load, and projection clamps: metre-scale
+	/// coordinates used to collapse to a degenerate box at the corner of the world
+	/// and fail four layers on, in the pyramid clip, with "x (180.0000000001) must
+	/// be <= 180" — a message that says nothing about the actual mistake.
 	#[test]
 	fn a_mask_in_the_wrong_crs_is_refused_by_name() {
 		let file = assert_fs::NamedTempFile::new("utm.geojson").unwrap();

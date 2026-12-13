@@ -284,11 +284,11 @@ Reads a GeoJSON or Shapefile and emits MVT vector tiles.
 
 The input format is detected from the file extension:
 
-| Extension                                           | Format                                       |
-| --------------------------------------------------- | -------------------------------------------- |
-| `.geojson`, `.json`                                 | GeoJSON `FeatureCollection`                  |
-| `.ndjson`, `.geojsonl`, `.ndgeojson`, `.geojsonseq` | line-delimited GeoJSON, one feature per line |
-| `.shp`                                              | Esri Shapefile                               |
+| Extension                                           | Format                                             |
+| --------------------------------------------------- | -------------------------------------------------- |
+| `.geojson`, `.json`                                 | GeoJSON `FeatureCollection`, `Feature` or geometry |
+| `.ndjson`, `.geojsonl`, `.ndgeojson`, `.geojsonseq` | line-delimited GeoJSON, one feature per line       |
+| `.shp`                                              | Esri Shapefile                                     |
 
 A `.geojsonseq` file may prefix each record with the RFC 8142 record separator `U+001E`.
 

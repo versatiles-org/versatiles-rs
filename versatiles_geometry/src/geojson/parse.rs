@@ -14,54 +14,88 @@ use versatiles_core::{
 		ByteIterator, parse_array_entries, parse_number_as, parse_number_as_string, parse_object_entries,
 		parse_quoted_json_string, parse_tag,
 	},
-	json::{JsonValue, parse_json_iter, parse_json_str},
+	json::parse_json_iter,
 };
 use versatiles_derive::context;
 
 use crate::geo::{GeoCollection, GeoFeature, GeoProperties, GeoValue};
 
-/// Parses a GeoJSON FeatureCollection from a UTF‑8 string into a [`GeoCollection`].
+/// Parses a GeoJSON document from a UTF‑8 string into a [`GeoCollection`].
 ///
-/// This is the primary entry point. It creates a byte iterator and delegates to
-/// [`parse_geojson_collection`]. The parser is strict and returns detailed errors
-/// with context when the input does not conform to GeoJSON expectations.
+/// The root may be any of these:
+/// - a `FeatureCollection`
+/// - a single `Feature`, which becomes a collection of one
+/// - a bare geometry, which becomes one feature without `id` or properties
+///
+/// # Errors
+/// Returns an error if the document is malformed, its root has another type
+/// (`GeometryCollection` is not supported), or its root has a `crs` member
+/// naming a projection other than WGS84.
 #[context("parsing GeoJSON root")]
 pub fn parse_geojson(json: &str) -> Result<GeoCollection> {
+	let root_type = find_root_type(json)?;
 	let mut iter = ByteIterator::from_reader(Cursor::new(json), true);
-	parse_geojson_collection(&mut iter)
-}
 
-/// Parses a GeoJSON document whose root is a `FeatureCollection`, a single
-/// `Feature`, or a bare geometry, and returns its features as a [`GeoCollection`].
-///
-/// [`parse_geojson`] only accepts a `FeatureCollection`. A single outline is
-/// often saved as one `Feature` (geojson.io, QGIS "save selected features") or
-/// as a bare geometry, so readers that only need the geometries can use this
-/// instead. A `Feature` becomes a one-feature collection; a bare geometry
-/// becomes one feature without `id` or properties.
-#[context("parsing GeoJSON root")]
-pub fn parse_geojson_any(json: &str) -> Result<GeoCollection> {
-	let root_type = match parse_json_str(json)? {
-		JsonValue::Object(object) => object.string("type")?,
-		_ => None,
+	let feature = match root_type.as_str() {
+		"FeatureCollection" => return parse_geojson_collection(&mut iter),
+		"Feature" => {
+			check_root_crs(json)?;
+			parse_geojson_feature(&mut iter)?
+		}
+		"Point" | "LineString" | "Polygon" | "MultiPoint" | "MultiLineString" | "MultiPolygon" => {
+			check_root_crs(json)?;
+			GeoFeature::from(parse_geojson_geometry(&mut iter)?)
+		}
+		_ => bail!(
+			"unsupported type '{root_type}', expected 'FeatureCollection', 'Feature', 'Point', 'LineString', \
+			 'Polygon', 'MultiPoint', 'MultiLineString' or 'MultiPolygon'"
+		),
 	};
 
+	Ok(GeoCollection::from(vec![feature]))
+}
+
+/// Finds the `type` of a GeoJSON document's root object, reading no further than needed.
+///
+/// `type` usually comes first, so this rarely reads more than a few bytes. A
+/// writer that sorts its keys puts `features` before it. RFC 7946 §7.1 allows
+/// that member only in a `FeatureCollection`, so it settles the type too, and a
+/// large collection is never parsed twice.
+fn find_root_type(json: &str) -> Result<String> {
 	let mut iter = ByteIterator::from_reader(Cursor::new(json), true);
-	match root_type.as_deref() {
-		Some("Feature") => Ok(GeoCollection {
-			features: vec![parse_geojson_feature(&mut iter)?],
-		}),
-		Some("Point" | "LineString" | "Polygon" | "MultiPoint" | "MultiLineString" | "MultiPolygon") => {
-			Ok(GeoCollection {
-				features: vec![GeoFeature {
-					id: None,
-					geometry: parse_geojson_geometry(&mut iter)?,
-					properties: GeoProperties::default(),
-				}],
-			})
+	let mut root_type: Option<String> = None;
+
+	let result = parse_object_entries(&mut iter, |key, iter2| {
+		match key.as_str() {
+			"type" => root_type = Some(parse_quoted_json_string(iter2)?),
+			"features" => root_type = Some(String::from("FeatureCollection")),
+			_ => {
+				parse_json_iter(iter2)?;
+				return Ok(());
+			}
 		}
-		_ => parse_geojson_collection(&mut iter),
+		// An error is the only way to leave `parse_object_entries` early. It is
+		// dropped below, because `root_type` is set.
+		bail!("found the root type")
+	});
+
+	match root_type {
+		Some(root_type) => Ok(root_type),
+		None => result.and_then(|()| bail!("a GeoJSON document must have a 'type'")),
 	}
+}
+
+/// Applies [`check_crs_is_wgs84`] to the root of a document that is a single
+/// `Feature` or geometry. [`parse_geojson_collection`] checks its own `crs`.
+fn check_root_crs(json: &str) -> Result<()> {
+	let mut iter = ByteIterator::from_reader(Cursor::new(json), true);
+	parse_object_entries(&mut iter, |key, iter2| {
+		let value = parse_json_iter(iter2)?;
+		if key == "crs" {
+			check_crs_is_wgs84(&value)?;
+		}
+		Ok(())
+	})
 }
 
 /// Parses a GeoJSON `FeatureCollection` object from the current iterator position.
@@ -482,36 +516,94 @@ mod tests {
 	use super::*;
 	use crate::ext::type_name;
 
-	/// `parse_geojson_any` accepts a FeatureCollection, a single Feature and a bare geometry.
+	const POLYGON: &str = r#""type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]"#;
+
+	/// The root may be a FeatureCollection, a single Feature or a bare geometry.
 	#[test]
-	fn parse_geojson_any_accepts_feature_and_bare_geometry() {
-		let polygon = r#"{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}"#;
-		let feature = format!(r#"{{"type":"Feature","properties":{{"name":"a"}},"geometry":{polygon}}}"#);
-		let collection = format!(r#"{{"type":"FeatureCollection","features":[{feature},{feature}]}}"#);
-		let multi = r#"{"coordinates":[[[[0,0],[1,0],[1,1],[0,0]]]],"type":"MultiPolygon"}"#;
+	fn the_root_can_be_a_collection_a_feature_or_a_geometry() -> Result<()> {
+		let feature = format!(r#"{{"type":"Feature","id":7,"properties":{{"name":"a"}},"geometry":{{{POLYGON}}}}}"#);
 
-		assert_eq!(parse_geojson_any(&collection).unwrap().features.len(), 2);
+		let collection = parse_geojson(&format!(
+			r#"{{"type":"FeatureCollection","features":[{feature},{feature}]}}"#
+		))?;
+		assert_eq!(collection.features.len(), 2);
 
-		let features = parse_geojson_any(&feature).unwrap().features;
+		let features = parse_geojson(&feature)?.features;
 		assert_eq!(features.len(), 1);
 		assert_eq!(type_name(&features[0].geometry), "Polygon");
-		assert_eq!(features[0].properties.iter().count(), 1);
+		assert_eq!(features[0].id, Some(GeoValue::UInt(7)));
+		assert_eq!(features[0].properties.get("name"), Some(&GeoValue::from("a")));
 
-		let features = parse_geojson_any(polygon).unwrap().features;
-		assert_eq!(features.len(), 1);
-		assert_eq!(type_name(&features[0].geometry), "Polygon");
-		assert!(features[0].id.is_none());
+		for (name, coordinates) in [
+			("Point", "[1,2]"),
+			("LineString", "[[1,2],[3,4]]"),
+			("Polygon", "[[[0,0],[1,0],[1,1],[0,0]]]"),
+			("MultiPoint", "[[1,2],[3,4]]"),
+			("MultiLineString", "[[[1,2],[3,4]]]"),
+			("MultiPolygon", "[[[[0,0],[1,0],[1,1],[0,0]]]]"),
+		] {
+			let features = parse_geojson(&format!(r#"{{"type":"{name}","coordinates":{coordinates}}}"#))?.features;
+			assert_eq!(features.len(), 1, "{name}");
+			assert_eq!(type_name(&features[0].geometry), name);
+			assert_eq!(features[0].id, None, "{name}");
+			assert_eq!(features[0].properties.iter().count(), 0, "{name}");
+		}
+		Ok(())
+	}
 
-		// `type` after `coordinates` still works.
-		let features = parse_geojson_any(multi).unwrap().features;
-		assert_eq!(type_name(&features[0].geometry), "MultiPolygon");
+	/// Writers that sort their keys put `type` last.
+	#[rstest::rstest]
+	#[case::collection(r#"{"crs":null,"features":[],"name":"a","type":"FeatureCollection"}"#, 0)]
+	#[case::feature(
+		r#"{"geometry":{"coordinates":[1,2],"type":"Point"},"properties":{},"type":"Feature"}"#,
+		1
+	)]
+	#[case::geometry(r#"{"coordinates":[1,2],"type":"Point"}"#, 1)]
+	fn the_root_type_can_come_last(#[case] json: &str, #[case] count: usize) -> Result<()> {
+		assert_eq!(parse_geojson(json)?.features.len(), count);
+		Ok(())
+	}
 
-		// Anything else still gets the FeatureCollection error.
-		let Err(err) = parse_geojson_any(r#"{"type":"Topology"}"#) else {
-			panic!("a Topology root should be refused");
+	#[rstest::rstest]
+	#[case::topology(r#"{"type":"Topology"}"#, "unsupported type 'Topology'")]
+	#[case::geometry_collection(
+		r#"{"type":"GeometryCollection","geometries":[]}"#,
+		"unsupported type 'GeometryCollection'"
+	)]
+	#[case::other_type_with_features(r#"{"features":[],"type":"Topology"}"#, "type must be 'FeatureCollection'")]
+	#[case::no_type(r#"{"name":"a"}"#, "must have a 'type'")]
+	#[case::no_object("[1]", "expected '{'")]
+	#[case::cut_short(r#"{"name":"a""#, "unexpected end")]
+	fn any_other_root_is_refused(#[case] json: &str, #[case] expected: &str) {
+		let Err(err) = parse_geojson(json) else {
+			panic!("{json} should be refused");
 		};
 		let msg = format!("{err:#}");
-		assert!(msg.contains("type must be 'FeatureCollection'"), "{msg}");
+		assert!(msg.contains(expected), "{msg}");
+	}
+
+	/// A single Feature or geometry is held to the same `crs` rule as a collection,
+	/// wherever the member stands.
+	#[test]
+	fn a_non_wgs84_crs_is_refused_on_every_root() -> Result<()> {
+		let feature = format!(r#""type":"Feature","properties":{{}},"geometry":{{{POLYGON}}}"#);
+		for root in [r#""type":"FeatureCollection","features":[]"#, &feature, POLYGON] {
+			let with_crs = |name: &str| {
+				let crs = format!(r#""crs":{{"type":"name","properties":{{"name":"{name}"}}}}"#);
+				[format!("{{{crs},{root}}}"), format!("{{{root},{crs}}}")]
+			};
+			for json in with_crs("EPSG:25832") {
+				let Err(err) = parse_geojson(&json) else {
+					panic!("{json} should be refused");
+				};
+				let msg = format!("{err:#}");
+				assert!(msg.contains("only WGS84 lon/lat is supported"), "{json}: {msg}");
+			}
+			for json in with_crs("EPSG:4326") {
+				parse_geojson(&json).map_err(|e| e.context(format!("{json} should be accepted")))?;
+			}
+		}
+		Ok(())
 	}
 
 	/// A `crs` member naming a projection other than WGS84 is refused.

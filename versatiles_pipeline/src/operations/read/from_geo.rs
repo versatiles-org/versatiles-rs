@@ -46,7 +46,7 @@ use crate::{
 ///
 /// | Extension                                          | Format                                |
 /// | -------------------------------------------------- | ------------------------------------- |
-/// | `.geojson`, `.json`                                | GeoJSON `FeatureCollection`           |
+/// | `.geojson`, `.json`                                | GeoJSON `FeatureCollection`, `Feature` or geometry |
 /// | `.ndjson`, `.geojsonl`, `.ndgeojson`, `.geojsonseq` | line-delimited GeoJSON, one feature per line |
 /// | `.shp`                                             | Esri Shapefile                        |
 ///
@@ -443,6 +443,25 @@ mod tests {
 			vt.layers[0].features.iter().all(|f| f.id.is_none()),
 			"ignore_id=true: every feature should have id=None"
 		);
+		Ok(())
+	}
+
+	/// A `.geojson` file need not be a FeatureCollection.
+	#[rstest::rstest]
+	#[case::feature(r#"{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[13.4,52.5]}}"#)]
+	#[case::geometry(r#"{"type":"Point","coordinates":[13.4,52.5]}"#)]
+	#[tokio::test]
+	async fn loads_a_single_feature_or_geometry(#[case] json: &str) -> Result<()> {
+		let tmp = assert_fs::TempDir::new()?;
+		let path = tmp.path().join("single.geojson");
+		std::fs::write(&path, json)?;
+
+		let op = PipelineFactory::new_dummy()
+			.operation_from_vpl(&format!("from_geo filename=\"{}\" max_zoom=2", path.display()))
+			.await?;
+		let tile = op.tile(&TileCoord::new(0, 0, 0)?).await?.expect("world tile present");
+		let vt = versatiles_geometry::vector_tile::VectorTile::from_blob(&tile.into_blob(&Uncompressed)?)?;
+		assert_eq!(vt.layers[0].features.len(), 1);
 		Ok(())
 	}
 

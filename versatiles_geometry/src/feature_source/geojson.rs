@@ -2,9 +2,9 @@
 //!
 //! Supports two on-disk shapes:
 //!
-//! - [`Format::FeatureCollection`] — a single JSON document containing a
-//!   GeoJSON `FeatureCollection`. Read in full with
-//!   [`crate::geojson::read_geojson`].
+//! - [`Format::FeatureCollection`] — a single GeoJSON document: a
+//!   `FeatureCollection`, a single `Feature` or a bare geometry. Read in full
+//!   with [`crate::geojson::read_geojson`].
 //! - [`Format::LineDelimited`] — line-delimited GeoJSON: NDGeoJSON / GeoJSONL
 //!   (one feature per physical line) or RFC 8142 GeoJSON Text Sequences
 //!   (records prefixed with `U+001E`, may span multiple physical lines).
@@ -25,7 +25,8 @@ use crate::{
 /// On-disk shape of a GeoJSON file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
-	/// A single JSON document holding a `FeatureCollection`.
+	/// A single JSON document, usually a `FeatureCollection`. A single `Feature`
+	/// or a bare geometry is read as a collection of one.
 	FeatureCollection,
 	/// One GeoJSON feature per line (NDGeoJSON / GeoJSONL).
 	LineDelimited,
@@ -52,7 +53,8 @@ impl std::fmt::Debug for GeoJsonSource {
 }
 
 impl GeoJsonSource {
-	/// Construct a new source for a `FeatureCollection` file.
+	/// Construct a new source for a file holding one GeoJSON document, in
+	/// [`Format::FeatureCollection`].
 	///
 	/// `name()` returns the filename stem of `path`.
 	#[must_use]
