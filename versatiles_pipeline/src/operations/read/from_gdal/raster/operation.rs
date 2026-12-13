@@ -587,6 +587,41 @@ mod tests {
 		Ok(())
 	}
 
+	/// End to end for #347: a plain image opens once `crs` and `bounds` are given,
+	/// and until then the error says which of them is missing.
+	#[rstest::rstest]
+	#[case::nothing("", Some("so it needs `crs` plus `bounds` or `geo_transform`"))]
+	#[case::only_crs("crs=4326", Some("so it needs `crs` plus `bounds` or `geo_transform`"))]
+	#[case::only_bounds("bounds='0,0,10,10'", Some("so it needs `crs`"))]
+	#[case::both("crs=4326 bounds='0,0,10,10'", None)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_unreferenced_raster_says_what_it_needs(
+		#[case] arguments: &str,
+		#[case] expected: Option<&str>,
+	) -> Result<()> {
+		// Copied without the sidecar and the world file that place it.
+		let tmp = tempfile::tempdir()?;
+		let plain = tmp.path().join("plain.png");
+		std::fs::copy("../testdata/sidecar_georeferenced.png", &plain)?;
+
+		// Single quotes, because VPL reads the backslashes of a Windows path as
+		// escapes inside double ones.
+		let result = PipelineFactory::new_dummy()
+			.operation_from_vpl(&format!("from_gdal_raster filename='{}' {arguments}", plain.display()))
+			.await;
+
+		match (result, expected) {
+			(Ok(_), None) => {}
+			(Err(error), Some(expected)) => {
+				let msg = format!("{error:#}");
+				assert!(msg.ends_with(expected), "{msg}");
+			}
+			(Ok(_), Some(expected)) => panic!("should fail with: {expected}"),
+			(Err(error), None) => return Err(error),
+		}
+		Ok(())
+	}
+
 	/// End to end: `bounds` relocates the raster, so the pyramid the operation
 	/// reports follows it. `gradient.tif` is a whole-world EPSG:4326 raster;
 	/// placing it in a 10°×10° box near the origin must move the tilejson bounds.

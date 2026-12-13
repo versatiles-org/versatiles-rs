@@ -1,7 +1,11 @@
 use std::fmt::Debug;
 
-use anyhow::{Context, Result, ensure};
-use gdal::{Dataset, spatial_ref::CoordTransform, vector::Geometry};
+use anyhow::{Context, Result, anyhow, ensure};
+use gdal::{
+	Dataset, GeoTransform,
+	spatial_ref::{CoordTransform, SpatialRef},
+	vector::Geometry,
+};
 use versatiles_core::GeoBBox;
 use versatiles_derive::context;
 
@@ -40,13 +44,31 @@ impl Instance {
 		&self.dataset
 	}
 
+	/// The dataset's geotransform, or an error naming the arguments that supply one.
+	///
+	/// GDAL's own error is only logged, not wrapped: it has an empty message, and
+	/// would end the error chain in place of the advice.
+	fn geo_transform(&self) -> Result<GeoTransform> {
+		self.dataset.geo_transform().map_err(|error| {
+			log::debug!("GDAL returned no geotransform: {error}");
+			anyhow!("the raster has no georeferencing, so it needs `crs` plus `bounds` or `geo_transform`")
+		})
+	}
+
+	/// The dataset's coordinate reference system, or an error naming the argument
+	/// that supplies one. GDAL's own error is only logged, as in
+	/// [`geo_transform`](Self::geo_transform).
+	fn spatial_ref(&self) -> Result<SpatialRef> {
+		self.dataset.spatial_ref().map_err(|error| {
+			log::debug!("GDAL returned no spatial reference: {error}");
+			anyhow!("the raster has no coordinate reference system, so it needs `crs`")
+		})
+	}
+
 	#[context("Failed to compute bounding box for GDAL dataset")]
 	pub fn bbox(&self) -> Result<GeoBBox> {
 		log::trace!("Computing dataset_bbox()");
-		let gt = self
-			.dataset
-			.geo_transform()
-			.context("Failed to get geo transform from GDAL dataset")?;
+		let gt = self.geo_transform()?;
 
 		log::trace!("geo transform: {gt:?}");
 
@@ -54,10 +76,7 @@ impl Instance {
 
 		let width = self.dataset.raster_size().0;
 		let height = self.dataset.raster_size().1;
-		let spatial_ref = self
-			.dataset
-			.spatial_ref()
-			.context("GDAL dataset must have a spatial reference (SRS) defined")?;
+		let spatial_ref = self.spatial_ref()?;
 
 		log::trace!("size: {width}x{height}");
 		log::trace!("spatial reference: {:?}", spatial_ref.to_pretty_wkt());
@@ -92,18 +111,12 @@ impl Instance {
 	#[context("Failed to compute pixel size for GDAL dataset")]
 	pub fn pixel_size(&self) -> Result<f64> {
 		log::trace!("Computing dataset_pixel_size()");
-		let gt = self
-			.dataset
-			.geo_transform()
-			.context("Failed to get geo transform from GDAL dataset")?;
+		let gt = self.geo_transform()?;
 
 		// We assume no rotation (consistent with `dataset_bbox`).
 		ensure!(gt[2] == 0.0 && gt[4] == 0.0, "GDAL dataset must not be rotated");
 
-		let srs = self
-			.dataset
-			.spatial_ref()
-			.context("GDAL dataset must have a spatial reference (SRS) defined")?;
+		let srs = self.spatial_ref()?;
 
 		// Helper to map pixel (col,row) to georeferenced coordinates
 		let pixel_to_size = |col: f64, row: f64| -> Result<f64> {
@@ -176,6 +189,33 @@ mod tests {
 		assert_eq!(inst.age(), 1);
 		inst.cleanup().unwrap();
 		assert_eq!(inst.age(), 2);
+	}
+
+	/// Missing georeferencing is reported by what would supply it, as the last
+	/// part of the error chain (#347).
+	#[rstest]
+	#[case::nothing(false, false, "so it needs `crs` plus `bounds` or `geo_transform`")]
+	#[case::only_a_crs(true, false, "so it needs `crs` plus `bounds` or `geo_transform`")]
+	#[case::only_a_position(false, true, "no coordinate reference system, so it needs `crs`")]
+	fn missing_georeferencing_names_the_arguments(
+		#[case] has_crs: bool,
+		#[case] has_position: bool,
+		#[case] expected: &str,
+	) -> Result<()> {
+		let mut ds = mem_dataset(10, 10, 1);
+		if has_crs {
+			ds.set_spatial_ref(&get_spatial_ref(4326)?)?;
+		}
+		if has_position {
+			ds.set_geo_transform(&[0.0, 1.0, 0.0, 10.0, 0.0, -1.0])?;
+		}
+		let inst = Instance::new(ds);
+
+		for error in [inst.bbox().unwrap_err(), inst.pixel_size().unwrap_err()] {
+			let msg = format!("{error:#}");
+			assert!(msg.ends_with(expected), "{msg}");
+		}
+		Ok(())
 	}
 
 	#[rstest]
