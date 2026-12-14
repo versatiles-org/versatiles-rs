@@ -44,11 +44,6 @@ struct Operation {
 }
 
 impl Operation {
-	#[expect(
-		clippy::unused_async,
-		clippy::unused_async_trait_impl,
-		reason = "the factory trait declares `build` async; this implementation has nothing to await"
-	)]
 	async fn build(vpl_node: VPLNode, source: Box<dyn TileSource>, factory: &PipelineFactory) -> Result<Operation>
 	where
 		Self: Sized + TileSource,
@@ -59,7 +54,8 @@ impl Operation {
 			args.level.map(u8::from),
 			Arc::new(|img| img.scaled_down(2)),
 			factory.runtime(),
-		)?;
+		)
+		.await?;
 
 		Ok(Self { core })
 	}
@@ -385,6 +381,32 @@ mod tests {
 		assert_stream_counts_agree(&op, TileBBox::new_full(3)?).await
 	}
 
+	/// A source need not declare its tile size. The overview has tiles of the
+	/// size measured, and declares it.
+	#[rstest::rstest]
+	#[case(256)]
+	#[case(512)]
+	#[tokio::test]
+	async fn an_undeclared_tile_size_is_measured(#[case] size: u16) -> Result<()> {
+		let pyramid = TilePyramid::from_geo_bbox(6, 6, &paris())?;
+		let mut source = DummyImageSource::from_color(&[255, 0, 0], u32::from(size), TileFormat::PNG, Some(pyramid))?;
+		source.tilejson_mut().tile_size = None;
+		let op = Operation::build(
+			VPLNode::try_from_str("raster_overview")?,
+			Box::new(source),
+			&PipelineFactory::new_dummy(),
+		)
+		.await?;
+
+		assert_eq!(op.tilejson().tile_size.map(|size| size.size()), Some(size));
+		let tile = op
+			.tile(&min_tile_at(&op, 5)?)
+			.await?
+			.expect("a tile above the source's");
+		assert_eq!(tile.into_image()?.width(), u32::from(size));
+		Ok(())
+	}
+
 	/// A source whose tiles are not the size it declares used to panic the
 	/// blocking worker on an `assert_eq!`; it is an error now.
 	#[tokio::test]
@@ -402,7 +424,7 @@ mod tests {
 		let coord = min_tile_at(&op, 5)?;
 		let error = op.tile(&coord).await.expect_err("a size mismatch must be an error");
 		assert!(
-			format!("{error:#}").contains("but the source declares 256 px"),
+			format!("{error:#}").contains("but the tile size of the source is 256 px"),
 			"{error:#}"
 		);
 		Ok(())

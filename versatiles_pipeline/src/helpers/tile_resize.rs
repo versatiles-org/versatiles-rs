@@ -7,6 +7,8 @@ use versatiles_container::{SharedTileSource, Tile, TileSource, TileSourceMetadat
 use versatiles_core::{MAX_ZOOM_LEVEL, TileBBox, TileCoord, TileJSON, TilePyramid, TileStream};
 use versatiles_image::GenericImage;
 
+use super::source_tile_size::source_tile_size;
+
 pub type ScaleDownFn = Arc<dyn Fn(&DynamicImage) -> Result<DynamicImage> + Send + Sync>;
 
 #[derive(Clone)]
@@ -56,17 +58,20 @@ impl Debug for TileResizeCore {
 }
 
 impl TileResizeCore {
-	pub fn new(source: Box<dyn TileSource>, tartile_size: u32, scale_down_fn: ScaleDownFn) -> Result<Self> {
-		let source_tile_size = source
-			.tilejson()
-			.tile_size
-			.map(|ts| u32::from(ts.size()))
-			.ok_or_else(|| anyhow!("source tile_size is not set"))?;
-
+	pub async fn new(source: Box<dyn TileSource>, tartile_size: u32, scale_down_fn: ScaleDownFn) -> Result<Self> {
 		ensure!(
 			tartile_size == 256 || tartile_size == 512,
 			"target tile_size must be 256 or 512"
 		);
+
+		let source_tile_size = source_tile_size(source.as_ref())
+			.await?
+			.map(|size| u32::from(size.size()))
+			.ok_or_else(|| {
+				anyhow!(
+					"the source declares no tile size, and none could be measured: resizing needs square tiles of 256 or 512 px"
+				)
+			})?;
 		ensure!(
 			source_tile_size != tartile_size,
 			"source tile_size ({source_tile_size}) must differ from target ({tartile_size})"
@@ -370,7 +375,9 @@ mod tests {
 		)?;
 		source.tilejson_mut().set_tile_size(512)?;
 		// Room for two rows of source tiles.
-		let core = TileResizeCore::new(Box::new(source), 256, scale_down_fn())?.with_cache_bytes(2 * 32 * 512 * 512 * 4);
+		let core = TileResizeCore::new(Box::new(source), 256, scale_down_fn())
+			.await?
+			.with_cache_bytes(2 * 32 * 512 * 512 * 4);
 
 		let tiles = core.tile_stream(source_bbox.leveled_up())?.to_vec().await;
 		assert_eq!(tiles.len() as u64, 4 * source_bbox.count_tiles());
@@ -378,52 +385,68 @@ mod tests {
 		Ok(())
 	}
 
-	#[test]
-	fn test_new_no_tile_size_errors() {
-		let image = DynamicImage::from_fn(256, 256, |_, _| [128u8, 0, 0]);
-		let source = DummyImageSource::from_image(image, TileFormat::PNG, None).unwrap();
-		let result = TileResizeCore::new(Box::new(source), 512, scale_down_fn());
-		assert!(result.is_err());
-		assert!(result.unwrap_err().to_string().contains("tile_size"));
+	/// A source need not declare its tile size.
+	#[tokio::test]
+	async fn an_undeclared_tile_size_is_measured() -> anyhow::Result<()> {
+		let source = |size| {
+			let image = DynamicImage::from_fn(size, size, |_, _| [128u8, 0, 0]);
+			let source =
+				DummyImageSource::from_image(image, TileFormat::PNG, Some(TilePyramid::new_full_up_to(2))).unwrap();
+			assert_eq!(source.tilejson().tile_size, None);
+			Box::new(source)
+		};
+		for (from, to) in [(256, 512), (512, 256)] {
+			let core = TileResizeCore::new(source(from), to, scale_down_fn()).await?;
+			assert_eq!(usize::try_from(core.source_tile_size)?, from);
+		}
+
+		let error = TileResizeCore::new(source(128), 512, scale_down_fn())
+			.await
+			.unwrap_err();
+		assert!(
+			error.to_string().contains("needs square tiles of 256 or 512 px"),
+			"{error}"
+		);
+		Ok(())
 	}
 
-	#[test]
-	fn test_new_split_source_must_be_512() {
+	#[tokio::test]
+	async fn test_new_split_source_must_be_512() {
 		let source = make_source_256();
-		let result = TileResizeCore::new(Box::new(source), 256, scale_down_fn());
+		let result = TileResizeCore::new(Box::new(source), 256, scale_down_fn()).await;
 		assert!(result.is_err());
 	}
 
-	#[test]
-	fn test_new_merge_source_must_be_256() {
+	#[tokio::test]
+	async fn test_new_merge_source_must_be_256() {
 		let source = make_source_512();
-		let result = TileResizeCore::new(Box::new(source), 512, scale_down_fn());
+		let result = TileResizeCore::new(Box::new(source), 512, scale_down_fn()).await;
 		assert!(result.is_err());
 	}
 
-	#[test]
-	fn test_new_merge_needs_at_least_level_1() {
+	#[tokio::test]
+	async fn test_new_merge_needs_at_least_level_1() {
 		let image = DynamicImage::from_fn(256, 256, |_, _| [0u8, 0, 0]);
 		let pyramid = TilePyramid::new_full_up_to(0);
 		let mut source = DummyImageSource::from_image(image, TileFormat::PNG, Some(pyramid)).unwrap();
 		source.tilejson_mut().set_tile_size(256).unwrap();
-		let result = TileResizeCore::new(Box::new(source), 512, scale_down_fn());
+		let result = TileResizeCore::new(Box::new(source), 512, scale_down_fn()).await;
 		assert!(result.is_err());
 	}
 
-	#[test]
-	fn test_new_empty_source_errors() {
+	#[tokio::test]
+	async fn test_new_empty_source_errors() {
 		let image = DynamicImage::from_fn(512, 512, |_, _| [0u8, 0, 0]);
 		let pyramid = TilePyramid::new_empty();
 		let mut source = DummyImageSource::from_image(image, TileFormat::PNG, Some(pyramid)).unwrap();
 		source.tilejson_mut().set_tile_size(512).unwrap();
-		let result = TileResizeCore::new(Box::new(source), 256, scale_down_fn());
+		let result = TileResizeCore::new(Box::new(source), 256, scale_down_fn()).await;
 		assert!(result.is_err());
 	}
 
 	#[tokio::test]
 	async fn test_tile_coord_stream_split_level0() -> anyhow::Result<()> {
-		let core = TileResizeCore::new(Box::new(make_source_512()), 256, scale_down_fn())?;
+		let core = TileResizeCore::new(Box::new(make_source_512()), 256, scale_down_fn()).await?;
 		let bbox = TileBBox::new_full(0)?;
 		let coords = core.tile_coord_stream(bbox).await?.to_vec().await;
 		assert_eq!(coords.len(), 1);
@@ -433,7 +456,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_tile_coord_stream_split_nonzero_level() -> anyhow::Result<()> {
-		let core = TileResizeCore::new(Box::new(make_source_512()), 256, scale_down_fn())?;
+		let core = TileResizeCore::new(Box::new(make_source_512()), 256, scale_down_fn()).await?;
 		let bbox = TileBBox::new_full(1)?;
 		let coords = core.tile_coord_stream(bbox).await?.to_vec().await;
 		assert_ne!(coords, []);
@@ -443,7 +466,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_tile_coord_stream_merge() -> anyhow::Result<()> {
-		let core = TileResizeCore::new(Box::new(make_source_256()), 512, scale_down_fn())?;
+		let core = TileResizeCore::new(Box::new(make_source_256()), 512, scale_down_fn()).await?;
 		let bbox = TileBBox::new_full(0)?;
 		let coords = core.tile_coord_stream(bbox).await?.to_vec().await;
 		assert_ne!(coords, []);
@@ -453,7 +476,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_tile_coord_stream_empty_bbox() -> anyhow::Result<()> {
-		let core = TileResizeCore::new(Box::new(make_source_512()), 256, scale_down_fn())?;
+		let core = TileResizeCore::new(Box::new(make_source_512()), 256, scale_down_fn()).await?;
 		let bbox = TileBBox::from_min_and_max(20, 1000, 1000, 1000, 1000)?;
 		let coords = core.tile_coord_stream(bbox).await?.to_vec().await;
 		assert_eq!(coords, []);

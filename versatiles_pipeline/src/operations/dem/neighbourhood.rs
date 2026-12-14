@@ -27,6 +27,7 @@ use versatiles_core::{CancelToken, ConcurrencyLimits, SharedWork, TileBBox, Tile
 use versatiles_derive::context;
 
 use super::encoding::{DemEncoding, decode_elevation};
+use crate::helpers::source_tile_size::source_tile_size;
 
 /// Decoded heights the cache may hold, in bytes: the chunks held, with room
 /// to spare.
@@ -341,10 +342,7 @@ impl Neighbourhood {
 		// need not declare. Mapterhorn's planet does not, and its tiles of
 		// 512 px were read in chunks meant for 256 px, four times as many bytes
 		// as the cache was sized for.
-		let tile_size = match source.tilejson().tile_size {
-			Some(size) => size,
-			None => source.measure_tile_size().await?.unwrap_or(TileSize::Size256),
-		};
+		let tile_size = source_tile_size(source.as_ref()).await?.unwrap_or(TileSize::Size256);
 
 		// Both caches are LRU, not moka's default TinyLFU: a tile just read has
 		// been used less often than the tiles of finished chunks, so TinyLFU

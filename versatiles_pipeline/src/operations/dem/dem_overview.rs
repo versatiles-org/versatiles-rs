@@ -110,11 +110,6 @@ fn raw_to_rgb(raw: u64) -> Rgb<u8> {
 }
 
 impl Operation {
-	#[expect(
-		clippy::unused_async,
-		clippy::unused_async_trait_impl,
-		reason = "the factory trait declares `build` async; this implementation has nothing to await"
-	)]
 	async fn build(vpl_node: VPLNode, source: Box<dyn TileSource>, factory: &PipelineFactory) -> Result<Operation>
 	where
 		Self: Sized + TileSource,
@@ -128,7 +123,8 @@ impl Operation {
 			args.level.map(u8::from),
 			Arc::new(dem_scale_down),
 			factory.runtime(),
-		)?;
+		)
+		.await?;
 
 		core.tilejson.tile_schema = Some(to_tile_schema(encoding));
 		core.lossless = true;

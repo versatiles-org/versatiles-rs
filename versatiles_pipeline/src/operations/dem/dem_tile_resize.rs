@@ -44,7 +44,7 @@ impl Operation {
 
 		let encoding = resolve_encoding(args.encoding, source.tilejson().tile_schema.as_ref())?;
 
-		let mut core = TileResizeCore::new(source, tile_size, Arc::new(super::dem_overview::dem_scale_down))?;
+		let mut core = TileResizeCore::new(source, tile_size, Arc::new(super::dem_overview::dem_scale_down)).await?;
 		core.tilejson.tile_schema = Some(to_tile_schema(encoding));
 		core.lossless = true;
 
@@ -114,7 +114,8 @@ mod tests {
 			Box::new(source),
 			256,
 			Arc::new(super::super::dem_overview::dem_scale_down),
-		);
+		)
+		.await;
 		assert!(result.is_err());
 	}
 
@@ -160,18 +161,19 @@ mod tests {
 		source
 	}
 
-	fn make_op(source: DummyImageSource, tartile_size: u32) -> Result<Operation> {
+	async fn make_op(source: DummyImageSource, tartile_size: u32) -> Result<Operation> {
 		let core = TileResizeCore::new(
 			Box::new(source),
 			tartile_size,
 			Arc::new(super::super::dem_overview::dem_scale_down),
-		)?;
+		)
+		.await?;
 		Ok(Operation { core })
 	}
 
 	#[tokio::test]
 	async fn test_split_metadata() -> Result<()> {
-		let mut op = make_op(make_dem_512_source(), 256)?;
+		let mut op = make_op(make_dem_512_source(), 256).await?;
 		op.core.tilejson.tile_schema = Some(TileSchema::RasterDEMMapbox);
 
 		assert_eq!(op.tilejson().tile_size.unwrap().size(), 256);
@@ -183,7 +185,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_split_level0_dem_downscale() -> Result<()> {
-		let op = make_op(make_dem_512_source(), 256)?;
+		let op = make_op(make_dem_512_source(), 256).await?;
 
 		let bbox = TileBBox::new_full(0)?;
 		let tiles: Vec<_> = op.tile_stream(bbox).await?.to_vec().await;
@@ -219,7 +221,7 @@ mod tests {
 		let mut source = DummyImageSource::from_image(image, TileFormat::PNG, Some(pyramid))?;
 		source.tilejson_mut().set_tile_size(512)?;
 
-		let op = make_op(source, 256)?;
+		let op = make_op(source, 256).await?;
 
 		let bbox = TileBBox::new_full(1)?;
 		let tiles: Vec<_> = op.tile_stream(bbox).await?.to_vec().await;
@@ -265,7 +267,7 @@ mod tests {
 		let mut source = DummyImageSource::new(tile_fn, TileFormat::PNG, Some(pyramid))?;
 		source.tilejson_mut().set_tile_size(256)?;
 
-		let op = make_op(source, 512)?;
+		let op = make_op(source, 512).await?;
 
 		let bbox = TileBBox::new_full(0)?;
 		let tiles: Vec<_> = op.tile_stream(bbox).await?.to_vec().await;
@@ -291,7 +293,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_source_type() -> Result<()> {
-		let op = make_op(make_dem_512_source(), 256)?;
+		let op = make_op(make_dem_512_source(), 256).await?;
 		assert!(op.source_type().to_string().contains("dem_tile_resize"));
 		Ok(())
 	}
@@ -312,7 +314,7 @@ mod tests {
 		let mut source = DummyImageSource::from_image(DynamicImage::ImageRgb8(img), TileFormat::WEBP, Some(pyramid))?;
 		source.tilejson_mut().set_tile_size(512)?;
 		source.tilejson_mut().tile_schema = Some(TileSchema::RasterDEMMapbox);
-		let op = make_op_lossless(source, 256)?;
+		let op = make_op_lossless(source, 256).await?;
 
 		let (coord, tile) = op.tile_stream(TileBBox::new_full(2)?).await?.to_vec().await.remove(0);
 		let image = tile.clone().into_image()?.to_rgb8();
@@ -323,8 +325,8 @@ mod tests {
 	}
 
 	/// What `build` sets up, for a source made by hand.
-	fn make_op_lossless(source: DummyImageSource, tartile_size: u32) -> Result<Operation> {
-		let mut op = make_op(source, tartile_size)?;
+	async fn make_op_lossless(source: DummyImageSource, tartile_size: u32) -> Result<Operation> {
+		let mut op = make_op(source, tartile_size).await?;
 		op.core.lossless = true;
 		Ok(op)
 	}

@@ -38,7 +38,7 @@ impl Operation {
 	{
 		let args = Args::from_vpl_node(&vpl_node)?;
 		let tile_size = u32::from(args.tile_size.size());
-		let core = TileResizeCore::new(source, tile_size, Arc::new(|img| img.scaled_down(2)))?;
+		let core = TileResizeCore::new(source, tile_size, Arc::new(|img| img.scaled_down(2))).await?;
 		Ok(Self { core })
 	}
 }
@@ -110,14 +110,14 @@ mod tests {
 	#[tokio::test]
 	async fn test_build_rejects_same_tile_size() {
 		let source = DummyImageSource::from_color(&[128, 128, 128], 256, TileFormat::PNG, None).unwrap();
-		let result = TileResizeCore::new(Box::new(source), 256, Arc::new(|img| img.scaled_down(2)));
+		let result = TileResizeCore::new(Box::new(source), 256, Arc::new(|img| img.scaled_down(2))).await;
 		assert!(result.is_err());
 	}
 
 	#[tokio::test]
 	async fn test_build_rejects_invalid_tile_size() {
 		let source = DummyImageSource::from_color(&[128, 128, 128], 256, TileFormat::PNG, None).unwrap();
-		let result = TileResizeCore::new(Box::new(source), 1024, Arc::new(|img| img.scaled_down(2)));
+		let result = TileResizeCore::new(Box::new(source), 1024, Arc::new(|img| img.scaled_down(2))).await;
 		assert!(result.is_err());
 	}
 
@@ -147,14 +147,14 @@ mod tests {
 		source
 	}
 
-	fn make_op(source: DummyImageSource, tartile_size: u32) -> Result<Operation> {
-		let core = TileResizeCore::new(Box::new(source), tartile_size, Arc::new(|img| img.scaled_down(2)))?;
+	async fn make_op(source: DummyImageSource, tartile_size: u32) -> Result<Operation> {
+		let core = TileResizeCore::new(Box::new(source), tartile_size, Arc::new(|img| img.scaled_down(2))).await?;
 		Ok(Operation { core })
 	}
 
 	#[tokio::test]
 	async fn test_split_metadata() -> Result<()> {
-		let op = make_op(make_512_gradient_source(), 256)?;
+		let op = make_op(make_512_gradient_source(), 256).await?;
 
 		assert_eq!(op.tilejson().tile_size.unwrap().size(), 256);
 		let pyramid = op.metadata().tile_pyramid().unwrap();
@@ -165,7 +165,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_merge_metadata() -> Result<()> {
-		let op = make_op(make_256_colored_source(), 512)?;
+		let op = make_op(make_256_colored_source(), 512).await?;
 
 		assert_eq!(op.tilejson().tile_size.unwrap().size(), 512);
 		let pyramid = op.metadata().tile_pyramid().unwrap();
@@ -175,7 +175,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_split_correctness() -> Result<()> {
-		let op = make_op(make_512_gradient_source(), 256)?;
+		let op = make_op(make_512_gradient_source(), 256).await?;
 
 		let bbox = TileBBox::new_full(1)?;
 		let tiles: Vec<_> = op.tile_stream(bbox).await?.to_vec().await;
@@ -200,7 +200,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_split_level0_downscale() -> Result<()> {
-		let op = make_op(make_512_gradient_source(), 256)?;
+		let op = make_op(make_512_gradient_source(), 256).await?;
 
 		let bbox = TileBBox::new_full(0)?;
 		let tiles: Vec<_> = op.tile_stream(bbox).await?.to_vec().await;
@@ -216,7 +216,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_merge_correctness() -> Result<()> {
-		let op = make_op(make_256_colored_source(), 512)?;
+		let op = make_op(make_256_colored_source(), 512).await?;
 
 		let bbox = TileBBox::new_full(0)?;
 		let tiles: Vec<_> = op.tile_stream(bbox).await?.to_vec().await;
@@ -263,7 +263,7 @@ mod tests {
 		let mut source = DummyImageSource::new(tile_fn, TileFormat::PNG, Some(pyramid)).unwrap();
 		source.tilejson_mut().set_tile_size(256).unwrap();
 
-		let op = make_op(source, 512)?;
+		let op = make_op(source, 512).await?;
 
 		let bbox = TileBBox::new_full(0)?;
 		let tiles: Vec<_> = op.tile_stream(bbox).await?.to_vec().await;
@@ -281,14 +281,14 @@ mod tests {
 
 	#[tokio::test]
 	async fn test_source_type() -> Result<()> {
-		let op = make_op(make_512_gradient_source(), 256)?;
+		let op = make_op(make_512_gradient_source(), 256).await?;
 		assert!(op.source_type().to_string().contains("raster_tile_resize"));
 		Ok(())
 	}
 
 	#[tokio::test]
 	async fn test_outside_bbox_returns_empty() -> Result<()> {
-		let op = make_op(make_512_gradient_source(), 256)?;
+		let op = make_op(make_512_gradient_source(), 256).await?;
 
 		let bbox = TileBBox::from_min_and_max(20, 1000, 1000, 1000, 1000)?;
 		let tiles: Vec<_> = op.tile_stream(bbox).await?.to_vec().await;

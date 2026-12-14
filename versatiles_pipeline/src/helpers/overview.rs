@@ -12,11 +12,11 @@ use versatiles_container::{
 use versatiles_core::{Blob, CancelToken, SharedWork, TileBBox, TileBBoxMap, TileCoord, TileJSON, TileStream};
 use versatiles_derive::context;
 
-use super::overview_cache::BlockCache;
+use super::{overview_cache::BlockCache, source_tile_size::source_tile_size};
 
 static BLOCK_TILE_COUNT: u32 = 16;
 
-/// Tile size assumed when a source declares none.
+/// Tile size assumed when a source declares none and none could be measured.
 const DEFAULT_TILE_SIZE: u32 = 512;
 
 /// Scaling function type used to downscale tiles by a factor of 2.
@@ -181,8 +181,9 @@ impl OverviewCore {
 	/// - `level`: zoom level to build the overview from (defaults to source max zoom)
 	/// - `scale_fn`: function that downscales an image by factor 2
 	///
-	/// The tile size is read from the source's TileJSON (defaults to 512 if not set).
-	pub fn new(
+	/// The tile size is the one the source declares, or else the one measured on
+	/// one of its tiles.
+	pub async fn new(
 		source: Box<dyn TileSource>,
 		level: Option<u8>,
 		scale_fn: ScaleDownFn,
@@ -230,19 +231,18 @@ impl OverviewCore {
 
 		metadata.update_tilejson(&mut tilejson);
 
-		// Guessing here is not harmless: the overview is rendered at this size, so
-		// a 256 px source silently assumed to be 512 produces wrong tiles. The
-		// fallback stays, because sources that never declared a size predate the
-		// field being filled in (issue #247), but it says so.
+		// Declared or measured, the overview has tiles of the same size, and says
+		// so. What can't be measured is guessed, which is safe, if not helpful:
+		// a tile of another size is an error.
+		tilejson.tile_size = source_tile_size(source.as_ref()).await?;
 		let tile_size = tilejson.tile_size.map_or_else(
 			|| {
 				log::warn!(
-					"source declares no tile_size; assuming {DEFAULT_TILE_SIZE} px for the overview. If its tiles are a \
-					 different size, the result will be wrong — set the size on the source, or insert `raster_tile_resize`."
+					"the source declares no tile size, and none could be measured; assuming {DEFAULT_TILE_SIZE} px for the overview"
 				);
 				DEFAULT_TILE_SIZE
 			},
-			|ts| u32::from(ts.size()),
+			|size| u32::from(size.size()),
 		);
 
 		let cache = BlockCache::new(level_base);
@@ -506,7 +506,7 @@ impl OverviewCore {
 						.map(|img| {
 							ensure!(
 								img.width() == full_size && img.height() == full_size,
-								"tile {coord:?} is {}x{} px, but the source declares {full_size} px",
+								"tile {coord:?} is {}x{} px, but the tile size of the source is {full_size} px",
 								img.width(),
 								img.height()
 							);
@@ -769,7 +769,7 @@ mod tests {
 	use super::*;
 	use crate::helpers::dummy_image_source::DummyImageSource;
 
-	fn make_core(level_base: u8) -> Result<OverviewCore> {
+	async fn make_core(level_base: u8) -> Result<OverviewCore> {
 		let pyramid = TilePyramid::from_geo_bbox(
 			level_base,
 			level_base,
@@ -778,12 +778,12 @@ mod tests {
 		let source =
 			Box::new(DummyImageSource::from_color(&[200u8, 100, 50], 256, TileFormat::PNG, Some(pyramid)).unwrap());
 		let scale_fn: ScaleDownFn = Arc::new(|img| img.scaled_down(2));
-		OverviewCore::new(source, Some(level_base), scale_fn, TilesRuntime::new_silent())
+		OverviewCore::new(source, Some(level_base), scale_fn, TilesRuntime::new_silent()).await
 	}
 
 	#[tokio::test]
 	async fn tile_coord_stream_at_base_level_delegates_to_source() -> Result<()> {
-		let core = make_core(5)?;
+		let core = make_core(5).await?;
 		let bbox = TileBBox::new_full(5)?;
 		let coords = core.tile_coord_stream(bbox).await?.to_vec().await;
 		assert_ne!(coords, []);
@@ -792,7 +792,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn tile_stream_above_base_level_delegates_to_source() -> Result<()> {
-		let core = make_core(4)?;
+		let core = make_core(4).await?;
 		let bbox = TileBBox::new_full(5)?;
 		// Source only has tiles at level 4; requesting level 5 passes through to source
 		let tiles = core.tile_stream(bbox).await?.to_vec().await;
@@ -803,7 +803,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn compose_from_children_rejects_level_gte_base() -> Result<()> {
-		let core = make_core(5)?;
+		let core = make_core(5).await?;
 		let bbox = TileBBox::new_full(5)?;
 		let result = core.compose_from_children(bbox, None).await;
 		assert!(result.is_err());
@@ -823,7 +823,7 @@ mod tests {
 		// Base level 8, so the level below spans 128 tiles and a 16-wide block can
 		// miss the data. At level 5 it could not: the whole level is one block
 		// wide, so rounding always covers Paris again and nothing is ever empty.
-		let core = make_core(8)?;
+		let core = make_core(8).await?;
 
 		// Paris sits near (64, 41) on level 7; this block covers (0..15, 0..15).
 		let far_away = TileBBox::from_min_and_max(7, 0, 0, 0, 0)?;
@@ -857,6 +857,7 @@ mod tests {
 		let scale_fn: ScaleDownFn = Arc::new(|img| img.scaled_down(2));
 
 		let error = OverviewCore::new(source, Some(3), scale_fn, TilesRuntime::new_silent())
+			.await
 			.expect_err("level 3 holds no tiles to build from");
 
 		assert!(
@@ -875,18 +876,18 @@ mod tests {
 	///
 	/// `make_core` covers a single city, which is one tile at zoom 8 — too
 	/// little to spend a budget on.
-	fn make_wide_core(level_base: u8) -> Result<OverviewCore> {
+	async fn make_wide_core(level_base: u8) -> Result<OverviewCore> {
 		let pyramid =
 			TilePyramid::from_geo_bbox(level_base, level_base, &GeoBBox::new(-30.0, 20.0, 30.0, 60.0).unwrap())?;
 		let source =
 			Box::new(DummyImageSource::from_color(&[200u8, 100, 50], 256, TileFormat::PNG, Some(pyramid)).unwrap());
 		let scale_fn: ScaleDownFn = Arc::new(|img| img.scaled_down(2));
-		OverviewCore::new(source, Some(level_base), scale_fn, TilesRuntime::new_silent())
+		OverviewCore::new(source, Some(level_base), scale_fn, TilesRuntime::new_silent()).await
 	}
 
 	#[tokio::test]
 	async fn a_request_that_would_build_too_much_is_refused() -> Result<()> {
-		let core = make_wide_core(8)?;
+		let core = make_wide_core(8).await?;
 		let coord = core
 			.metadata
 			.tile_pyramid()
@@ -926,7 +927,7 @@ mod tests {
 		let full = 4u64.pow(u32::from(level_base));
 		let coord = TileCoord::new(0, 0, 0)?;
 
-		let core = make_world_core(level_base)?;
+		let core = make_world_core(level_base).await?;
 		let error = core
 			.tile_within(&coord, Some(Arc::new(ReadBudget::new(full - 1))))
 			.await
@@ -938,20 +939,20 @@ mod tests {
 		assert_eq!(core.cache.stats().0, 0, "nothing should have been built");
 		assert_eq!(core.cache.entry_count().await, 0, "nothing should have been cached");
 
-		let core = make_world_core(level_base)?;
+		let core = make_world_core(level_base).await?;
 		let tile = core.tile_within(&coord, Some(Arc::new(ReadBudget::new(full)))).await?;
 		assert!(tile.is_some(), "the whole base level is exactly what zoom 0 costs");
 		Ok(())
 	}
 
 	/// A source covering the whole world at `level_base` and nothing else.
-	fn make_world_core(level_base: u8) -> Result<OverviewCore> {
+	async fn make_world_core(level_base: u8) -> Result<OverviewCore> {
 		let pyramid = TilePyramid::from_geo_bbox(level_base, level_base, &GeoBBox::new(-180.0, -85.0, 180.0, 85.0)?)?;
 		assert_eq!(pyramid.count_tiles(), 4u64.pow(u32::from(level_base)));
 		let source =
 			Box::new(DummyImageSource::from_color(&[200u8, 100, 50], 256, TileFormat::PNG, Some(pyramid)).unwrap());
 		let scale_fn: ScaleDownFn = Arc::new(|img| img.scaled_down(2));
-		OverviewCore::new(source, Some(level_base), scale_fn, TilesRuntime::new_silent())
+		OverviewCore::new(source, Some(level_base), scale_fn, TilesRuntime::new_silent()).await
 	}
 
 	/// A warm request is not refused, however expensive it would have been cold.
@@ -962,7 +963,7 @@ mod tests {
 	/// the neighbours a tile server asks for right after the first one.
 	#[tokio::test]
 	async fn a_warm_request_is_not_refused() -> Result<()> {
-		let core = make_core(8)?;
+		let core = make_core(8).await?;
 		let coord = core
 			.metadata
 			.tile_pyramid()
@@ -986,7 +987,7 @@ mod tests {
 	/// shares the blocks, still gets its tile (#265).
 	#[tokio::test]
 	async fn a_cancelled_request_stops_without_failing_its_neighbour() -> Result<()> {
-		let core = make_core(8)?;
+		let core = make_core(8).await?;
 		let coord = core
 			.metadata
 			.tile_pyramid()
@@ -1042,7 +1043,7 @@ mod tests {
 	/// An overview over a source whose four base tiles lie in four different
 	/// blocks, so that building zoom 0 takes four reads, one after another.
 	/// Returns the overview and a way to reach its source.
-	fn gated_core() -> Result<(Arc<OverviewCore>, Arc<GatedSource>)> {
+	async fn gated_core() -> Result<(Arc<OverviewCore>, Arc<GatedSource>)> {
 		let base = 5;
 		let pyramid = TilePyramid::from_geo_bbox(base, base, &GeoBBox::new(-1.0, -1.0, 1.0, 1.0)?)?;
 		assert_eq!(pyramid.count_tiles(), 4);
@@ -1058,7 +1059,7 @@ mod tests {
 		});
 		let scale_fn: ScaleDownFn = Arc::new(|img| img.scaled_down(2));
 		let shared: Arc<dyn TileSource> = source.clone();
-		let core = OverviewCore::new(Box::new(shared), Some(base), scale_fn, TilesRuntime::new_silent())?;
+		let core = OverviewCore::new(Box::new(shared), Some(base), scale_fn, TilesRuntime::new_silent()).await?;
 		Ok((Arc::new(core), source))
 	}
 
@@ -1099,7 +1100,7 @@ mod tests {
 	/// Without anyone cancelling, building zoom 0 reads all four base blocks.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn race_baseline_reads_every_block() -> Result<()> {
-		let (core, source) = gated_core()?;
+		let (core, source) = gated_core().await?;
 		let [request] = requests(&core, &[CancelToken::new()]).try_into().unwrap();
 		source.until_first_read().await;
 		source.open();
@@ -1112,7 +1113,7 @@ mod tests {
 	/// started the shared build must not fail the other one waiting for it.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn race_cancelling_the_starter_does_not_fail_the_other_waiter() -> Result<()> {
-		let (core, source) = gated_core()?;
+		let (core, source) = gated_core().await?;
 		let a = CancelToken::new();
 		let [first] = requests(&core, std::slice::from_ref(&a)).try_into().unwrap();
 		source.until_first_read().await;
@@ -1132,7 +1133,7 @@ mod tests {
 	/// at its next block instead of reading the rest of the source.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn race_shared_work_stops_once_everyone_cancelled() -> Result<()> {
-		let (core, source) = gated_core()?;
+		let (core, source) = gated_core().await?;
 		let tokens = [CancelToken::new(), CancelToken::new()];
 		let handles = requests(&core, &tokens);
 		source.until_first_read().await;
@@ -1158,7 +1159,7 @@ mod tests {
 	/// either it keeps the build going, or it starts it again.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn race_a_late_request_gets_its_tile() -> Result<()> {
-		let (core, source) = gated_core()?;
+		let (core, source) = gated_core().await?;
 		let tokens = [CancelToken::new(), CancelToken::new()];
 		let early = requests(&core, &tokens);
 		source.until_first_read().await;
@@ -1183,7 +1184,7 @@ mod tests {
 	/// that builds zoom 0 legitimately reads everything underneath it.
 	#[tokio::test]
 	async fn bulk_streaming_is_not_budgeted() -> Result<()> {
-		let core = make_core(8)?;
+		let core = make_core(8).await?;
 		let coord = core
 			.metadata
 			.tile_pyramid()
@@ -1217,7 +1218,7 @@ mod tests {
 
 	#[tokio::test]
 	async fn tile_coord_stream_below_base_level_returns_coords() -> Result<()> {
-		let core = make_core(5)?;
+		let core = make_core(5).await?;
 		let bbox = TileBBox::new_full(4)?;
 		let coords = core.tile_coord_stream(bbox).await?.to_vec().await;
 		assert_ne!(coords, []);
