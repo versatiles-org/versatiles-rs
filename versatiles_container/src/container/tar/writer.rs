@@ -255,6 +255,25 @@ mod tests {
 		Ok(())
 	}
 
+	/// What the tiles hold and how large they are is read back: without its
+	/// schema, an elevation tileset is only images.
+	#[tokio::test]
+	async fn the_schema_and_size_of_the_tiles_survive_a_round_trip() -> Result<()> {
+		let mut source = MockReader::new_mock(
+			TilePyramid::new_full_up_to(2),
+			TileSourceMetadata::new(TileFormat::PNG, TileCompression::Uncompressed, Traversal::ANY, None),
+		)?;
+		source.tilejson_mut().tile_schema = Some(TileSchema::RasterDEMTerrarium);
+		source.tilejson_mut().set_tile_size(512)?;
+
+		let path = NamedTempFile::new("elevation.tar")?;
+		TarTilesWriter::write_to_path(&source, &path, TilesRuntime::default()).await?;
+		let reader = TarTilesReader::open(&path, TilesRuntime::default()).await?;
+		assert_eq!(reader.tilejson().tile_schema, Some(TileSchema::RasterDEMTerrarium));
+		assert_eq!(reader.tilejson().tile_size.map(|size| size.size()), Some(512));
+		Ok(())
+	}
+
 	/// Every compression the writer can produce is read back, metadata included.
 	///
 	/// The metadata half is the part worth asserting: `tiles.json` is written

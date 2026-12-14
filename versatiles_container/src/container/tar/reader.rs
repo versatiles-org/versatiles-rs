@@ -49,7 +49,11 @@ use versatiles_derive::context;
 
 use crate::{
 	ProgressHandle, SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata, TilesReader, TilesRuntime,
-	Traversal, container::tile_path::parse_tile_component,
+	Traversal,
+	container::{
+		metadata_file::{add_metadata_file, is_metadata_file},
+		tile_path::parse_tile_component,
+	},
 };
 
 /// Reader for tiles stored inside a tar archive.
@@ -239,7 +243,7 @@ impl TarTilesReader {
 			let metadata_compression = if path_vec.len() == 1 {
 				let mut name = path_vec[0].to_owned();
 				let compression = TileCompression::from_filename(&mut name);
-				matches!(name.as_str(), "meta.json" | "tiles.json" | "metadata.json").then_some(compression)
+				is_metadata_file(&name).then_some(compression)
 			} else {
 				None
 			};
@@ -268,7 +272,7 @@ impl TarTilesReader {
 					.await
 					.with_context(|| format!("reading tar entry {path_tmp_string:?}"))?;
 				let blob = decompress(Blob::from(blob), &compression)?;
-				tilejson.merge(&TileJSON::try_from_blob_or_default(&blob))?;
+				add_metadata_file(&mut tilejson, &blob)?;
 				continue;
 			}
 

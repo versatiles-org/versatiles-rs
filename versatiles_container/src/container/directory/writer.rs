@@ -150,7 +150,7 @@ impl TilesWriter for DirectoryWriter {
 
 #[cfg(test)]
 mod tests {
-	use versatiles_core::{TileCompression, TileFormat, TilePyramid, compression::decompress_gzip};
+	use versatiles_core::{TileCompression, TileFormat, TilePyramid, TileSchema, compression::decompress_gzip};
 
 	use super::*;
 	use crate::{MOCK_BYTES_PBF, MockReader, TileSourceMetadata};
@@ -186,6 +186,27 @@ mod tests {
 		assert_eq!(load("0/0/0.pbf.gz").as_slice(), MOCK_BYTES_PBF);
 		assert_eq!(load("2/3/3.pbf.gz").as_slice(), MOCK_BYTES_PBF);
 
+		Ok(())
+	}
+
+	/// What the tiles hold and how large they are is read back: without its
+	/// schema, an elevation tileset is only images.
+	#[tokio::test]
+	async fn the_schema_and_size_of_the_tiles_survive_a_round_trip() -> Result<()> {
+		use crate::{DirectoryReader, TileSource};
+
+		let mut source = MockReader::new_mock(
+			TilePyramid::new_full_up_to(2),
+			TileSourceMetadata::new(TileFormat::PNG, TileCompression::Uncompressed, Traversal::ANY, None),
+		)?;
+		source.tilejson_mut().tile_schema = Some(TileSchema::RasterDEMTerrarium);
+		source.tilejson_mut().set_tile_size(512)?;
+
+		let dir = assert_fs::TempDir::new()?;
+		DirectoryWriter::write_to_path(&source, dir.path(), TilesRuntime::default()).await?;
+		let reader = DirectoryReader::open(dir.path(), TilesRuntime::default())?;
+		assert_eq!(reader.tilejson().tile_schema, Some(TileSchema::RasterDEMTerrarium));
+		assert_eq!(reader.tilejson().tile_size.map(|size| size.size()), Some(512));
 		Ok(())
 	}
 

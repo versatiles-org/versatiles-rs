@@ -36,6 +36,7 @@ pub use tar::{TarTileSink, TarTilesReader, TarTilesWriter};
 mod directory;
 pub use directory::{DirectoryReader, DirectoryTileSink, DirectoryWriter};
 
+mod metadata_file;
 mod tile_chunking;
 mod tile_path;
 

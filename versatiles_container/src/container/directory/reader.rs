@@ -58,7 +58,10 @@ use versatiles_derive::context;
 
 use crate::{
 	SourceType, Tile, TileSource, TileSourceMetadata, TilesRuntime, Traversal,
-	container::tile_path::parse_tile_component,
+	container::{
+		metadata_file::{add_metadata_file, is_metadata_file},
+		tile_path::parse_tile_component,
+	},
 };
 
 /// A reader for tiles stored in a directory structure.
@@ -196,9 +199,9 @@ impl DirectoryReader {
 				// silently default.
 				let mut name = name1;
 				let compression = TileCompression::from_filename(&mut name);
-				if matches!(name.as_str(), "meta.json" | "tiles.json" | "metadata.json") {
+				if is_metadata_file(&name) {
 					let blob = decompress(Self::read(&entry1.path())?, &compression)?;
-					tilejson.merge(&TileJSON::try_from_blob_or_default(&blob))?;
+					add_metadata_file(&mut tilejson, &blob)?;
 				}
 			}
 		}
