@@ -24,7 +24,8 @@ const BUFFER: u32 = 1;
 /// The heights around a tile its contour lines take: a corner is the average
 /// of the pixels on all sides of it.
 ///
-/// A missing neighbour stays missing. Standing in for it with the edge of the
+/// A missing neighbour stays missing, and so does a transparent pixel, which has
+/// no height. Standing in for it with the edge of the
 /// tile would give a corner different heights in the two tiles that share it
 /// along the edge of the data, and their lines would not meet there.
 pub const BORDER: Border = Border {

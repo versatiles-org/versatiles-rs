@@ -63,16 +63,18 @@ pub type Draw = dyn Fn(&[f32], u32, &TileCoord) -> Result<Option<Tile>> + Send +
 pub struct Border {
 	/// How many pixels wide it is.
 	pub width: u32,
-	/// What stands in for the heights of a neighbour that is missing.
+	/// What stands in for heights that are missing.
 	pub missing: Missing,
 }
 
 /// What stands in for the heights of a neighbour that is missing, or that is
-/// of another size and so does not fit.
+/// of another size and so does not fit, and for those of transparent pixels,
+/// which is how `from_gdal_dem` and `dem_overview` mark that there is none.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Missing {
-	/// The nearest height of the tile itself, as MapLibre does before it can
-	/// backfill.
+	/// For a neighbour the nearest height of the tile itself, as MapLibre does
+	/// before it can backfill. For a transparent pixel the height its colour
+	/// stands for: its alpha is ignored.
 	RepeatEdge,
 	/// `NaN`, for an operation that tells what is there from what is not.
 	Nan,
@@ -94,8 +96,9 @@ struct Heights {
 }
 
 impl Heights {
+	/// Transparent pixels get the height `missing` says.
 	#[context("decoding the heights of tile {coord:?}")]
-	fn decode(coord: TileCoord, tile: Tile, encoding: DemEncoding) -> Result<Heights> {
+	fn decode(coord: TileCoord, tile: Tile, encoding: DemEncoding, missing: Missing) -> Result<Heights> {
 		let image = tile.into_image()?;
 		let (width, height) = (image.width(), image.height());
 		ensure!(width == height, "a DEM tile must be square, not {width}x{height} px");
@@ -107,7 +110,10 @@ impl Heights {
 			DynamicImage::ImageRgb8(image) => image.pixels().map(|p| decode_elevation(encoding, p.0) as f32).collect(),
 			DynamicImage::ImageRgba8(image) => image
 				.pixels()
-				.map(|p| decode_elevation(encoding, [p.0[0], p.0[1], p.0[2]]) as f32)
+				.map(|p| match (p.0, missing) {
+					([_, _, _, 0], Missing::Nan) => f32::NAN,
+					([r, g, b, _], _) => decode_elevation(encoding, [r, g, b]) as f32,
+				})
 				.collect(),
 			_ => bail!("a DEM tile must be an RGB8 or RGBA8 image"),
 		};
@@ -396,10 +402,11 @@ impl Neighbourhood {
 					let Some(tile) = inner.source.tile(&coord).await? else {
 						return Ok(None);
 					};
-					let encoding = inner.encoding;
-					let heights = versatiles_core::stage::spawn_blocking(move || Heights::decode(coord, tile, encoding))
-						.await
-						.map_err(|e| anyhow!("decoding task failed: {e}"))??;
+					let (encoding, missing) = (inner.encoding, inner.border.missing);
+					let heights =
+						versatiles_core::stage::spawn_blocking(move || Heights::decode(coord, tile, encoding, missing))
+							.await
+							.map_err(|e| anyhow!("decoding task failed: {e}"))??;
 					Ok(Some(Arc::new(heights)))
 				})
 			})
@@ -525,12 +532,12 @@ impl Neighbourhood {
 		let _reading = reading;
 
 		if chunk.iter_coords().any(|coord| !inner.heights.contains_key(&coord)) {
-			let encoding = inner.encoding;
+			let (encoding, missing) = (inner.encoding, inner.border.missing);
 			let mut decoded = inner
 				.source
 				.tile_stream(chunk)
 				.await?
-				.map_parallel_try(move |coord, tile| Heights::decode(coord, tile, encoding));
+				.map_parallel_try(move |coord, tile| Heights::decode(coord, tile, encoding, missing));
 			let mut arrived = HashSet::new();
 			while let Some((coord, heights)) = decoded.next().await {
 				arrived.insert(coord);
@@ -601,7 +608,9 @@ impl Neighbourhood {
 				.source
 				.tile_stream(strip)
 				.await?
-				.map_parallel_try(move |coord, tile| Heights::decode(coord, tile, encoding).map(|h| Edges::of(&h, border)));
+				.map_parallel_try(move |coord, tile| {
+					Heights::decode(coord, tile, encoding, border.missing).map(|heights| Edges::of(&heights, border))
+				});
 			let mut arrived = HashSet::new();
 			while let Some((coord, edges)) = decoded.next().await {
 				arrived.insert(coord);
@@ -755,7 +764,7 @@ mod tests {
 
 	use async_trait::async_trait;
 	use futures::TryStreamExt;
-	use imageproc::image::{Rgb, RgbImage};
+	use imageproc::image::{Rgb, RgbImage, Rgba, RgbaImage};
 	use versatiles_container::{SourceType, TileSourceMetadata};
 	use versatiles_core::{TileFormat, TileJSON, TilePyramid};
 
@@ -1103,15 +1112,35 @@ mod tests {
 			DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 2, Rgb(terrarium(12.5)))),
 			TileFormat::PNG,
 		)?;
-		let heights = Heights::decode(TileCoord::new(0, 0, 0)?, rgb, DemEncoding::Terrarium)?;
+		let heights = Heights::decode(TileCoord::new(0, 0, 0)?, rgb, DemEncoding::Terrarium, Missing::Nan)?;
 		assert_eq!(heights.meters, [12.5; 4]);
 
 		let rgba = Tile::from_image(
 			DynamicImage::ImageRgba8(DynamicImage::ImageRgb8(RgbImage::from_pixel(2, 2, Rgb(terrarium(-3.0)))).to_rgba8()),
 			TileFormat::PNG,
 		)?;
-		let heights = Heights::decode(TileCoord::new(0, 0, 0)?, rgba, DemEncoding::Terrarium)?;
+		let heights = Heights::decode(TileCoord::new(0, 0, 0)?, rgba, DemEncoding::Terrarium, Missing::Nan)?;
 		assert_eq!(heights.meters, [-3.0; 4]);
+		Ok(())
+	}
+
+	/// A transparent pixel has a colour, but not necessarily a height. One that
+	/// is only partly transparent has both.
+	#[test]
+	fn transparent_pixels_can_be_left_missing() -> Result<()> {
+		let decode = |missing| -> Result<Vec<f32>> {
+			let mut image = RgbaImage::new(2, 2);
+			for (pixel, (meters, alpha)) in image.pixels_mut().zip([(1.0, 255), (2.0, 1), (3.0, 0), (4.0, 255)]) {
+				let [r, g, b] = terrarium(meters);
+				*pixel = Rgba([r, g, b, alpha]);
+			}
+			let tile = Tile::from_image(DynamicImage::ImageRgba8(image), TileFormat::PNG)?;
+			Ok(Heights::decode(TileCoord::new(0, 0, 0)?, tile, DemEncoding::Terrarium, missing)?.meters)
+		};
+		assert_eq!(decode(Missing::RepeatEdge)?, [1.0, 2.0, 3.0, 4.0]);
+		let meters = decode(Missing::Nan)?;
+		assert!(meters[2].is_nan(), "{meters:?}");
+		assert_eq!([meters[0], meters[1], meters[3]], [1.0, 2.0, 4.0]);
 		Ok(())
 	}
 }

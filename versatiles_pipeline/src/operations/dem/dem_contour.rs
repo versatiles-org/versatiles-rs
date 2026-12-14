@@ -74,8 +74,9 @@ bounded_number! {
 /// Lines meet exactly at the edges of the tiles, and run on for one pixel
 /// beyond them. A height equal to that of a line counts as above it, so where a
 /// DEM stores the sea as 0 m there is no line along the coast, only around land
-/// below sea level. A tile without any lines is left out. The tiles are read in
-/// chunks, as by `dem_hillshade`.
+/// below sea level. Transparent pixels have no height, as in the tiles of
+/// `from_gdal_dem`, so lines end where the data does. A tile without any lines
+/// is left out. The tiles are read in chunks, as by `dem_hillshade`.
 struct Args {
 	/// Spacing. Defaults to `4:1000/1000,9:500/1000,10:200/1000,12:100/500,13:50/250,14:20/100,15:10/50`.
 	#[vpl(default = "4:1000/1000,9:500/1000,10:200/1000,12:100/500,13:50/250,14:20/100,15:10/50")]
@@ -308,7 +309,7 @@ crate::operations::macros::define_transform_factory!("dem_contour", Args, Operat
 
 #[cfg(test)]
 mod tests {
-	use imageproc::image::{DynamicImage, RgbImage};
+	use imageproc::image::{DynamicImage, Rgba, RgbaImage};
 	use rstest::rstest;
 	use versatiles_container::testing::assert_stream_counts_agree;
 	use versatiles_core::{TilePyramid, TileSchema};
@@ -340,17 +341,21 @@ mod tests {
 
 	/// A source whose tiles together are one surface, `meters(x, y)` at the
 	/// global pixel `(x, y)` counted from the northwest corner of tile
-	/// `ORIGIN, ORIGIN`, over [`block`].
+	/// `ORIGIN, ORIGIN`, over [`block`]. A pixel with the height `NaN` is
+	/// transparent black, as `dem_overview` leaves it.
 	fn surface(encoding: DemEncoding, meters: fn(f64, f64) -> f64) -> Result<DummyImageSource> {
 		let mut source = DummyImageSource::new(
 			move |coord| {
-				let mut image = RgbImage::new(SIZE, SIZE);
+				let mut image = RgbaImage::new(SIZE, SIZE);
 				let offset = |tile: u32| (f64::from(tile) - f64::from(ORIGIN)) * f64::from(SIZE);
 				for (x, y, pixel) in image.enumerate_pixels_mut() {
 					let height = meters(offset(coord.x) + f64::from(x), offset(coord.y) + f64::from(y));
-					pixel.0 = encode(encoding, height);
+					if !height.is_nan() {
+						let [r, g, b] = encode(encoding, height);
+						*pixel = Rgba([r, g, b, 255]);
+					}
 				}
-				Tile::from_image(DynamicImage::ImageRgb8(image), TileFormat::PNG).ok()
+				Tile::from_image(DynamicImage::ImageRgba8(image), TileFormat::PNG).ok()
 			},
 			TileFormat::PNG,
 			Some(TilePyramid::from_tile_coords(block().iter_coords())),
@@ -459,6 +464,31 @@ mod tests {
 			assert_eq!(points.len(), 4, "its ends, and where it crosses the edges: {points:?}");
 			assert!(points.iter().all(|c| (c.x - x).abs() < 1.5), "{points:?} at {x}");
 		}
+		Ok(())
+	}
+
+	/// Transparent pixels have no height, whatever height their colour stands
+	/// for: the lines end there, and none run along the edge of the data.
+	#[rstest]
+	#[case(DemEncoding::Mapbox)]
+	#[case(DemEncoding::Terrarium)]
+	#[tokio::test]
+	async fn lines_end_where_the_data_does(#[case] encoding: DemEncoding) -> Result<()> {
+		let slope = |x: f64, y: f64| if y < 32.0 { 330.0 + 10.0 * (x + 0.5) } else { f64::NAN };
+		let op = contour(surface(encoding, slope), "dem_contour").await?;
+		let features = features(&op, ORIGIN, ORIGIN).await?;
+		assert_eq!(
+			heights(&features, ["ele", "level"]),
+			pairs(&[(400, 0), (500, 1), (600, 0), (700, 0), (800, 0), (900, 0)])
+		);
+		for feature in &features {
+			let end = points(feature).iter().map(|c| c.y).fold(f64::MIN, f64::max);
+			assert!((end - 32.0 * 64.0).abs() < 1.5, "a line ends at {end}");
+		}
+
+		// There is a tile to the south, but nothing in it.
+		let south = TileCoord::new(LEVEL, ORIGIN, ORIGIN + 1)?;
+		assert!(op.tile(&south).await?.is_none());
 		Ok(())
 	}
 
