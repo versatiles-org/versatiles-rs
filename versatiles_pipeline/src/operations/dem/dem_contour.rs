@@ -71,10 +71,14 @@ bounded_number! {
 /// tile-pixels of `from_geo`. A larger `simplify` gives smaller tiles, but can
 /// make lines cross where they lie close together.
 ///
+/// There is no line at a height of 0, unless `zero_line` asks for one. On land
+/// near sea level it would wind around every dike and road, and it isn't the
+/// coastline either: a height equal to that of a line counts as above it, so
+/// where a DEM stores the sea as 0 m, the line only surrounds land below sea
+/// level. The other lines below sea level are drawn as usual.
+///
 /// Lines meet exactly at the edges of the tiles, and run on for one pixel
-/// beyond them. A height equal to that of a line counts as above it, so where a
-/// DEM stores the sea as 0 m there is no line along the coast, only around land
-/// below sea level. Transparent pixels have no height, as in the tiles of
+/// beyond them. Transparent pixels have no height, as in the tiles of
 /// `from_gdal_dem`, so lines end where the data does. A tile without any lines
 /// is left out. The tiles are read in chunks, as by `dem_hillshade`.
 struct Args {
@@ -84,6 +88,9 @@ struct Args {
 	/// Unit of `intervals` and of the heights in the tiles. Defaults to `meters`.
 	#[vpl(default = "meters")]
 	unit: Option<HeightUnit>,
+	/// Whether to draw the line at a height of 0 too. Defaults to `false`.
+	#[vpl(default = "false")]
+	zero_line: Option<bool>,
 	/// Layer the lines are in. Defaults to `contours`.
 	#[vpl(default = "contours")]
 	layer: Option<String>,
@@ -108,6 +115,7 @@ struct Args {
 struct Style {
 	intervals: ContourIntervals,
 	unit: HeightUnit,
+	zero_line: bool,
 	layer: String,
 	elevation_key: String,
 	level_key: String,
@@ -135,6 +143,7 @@ impl Style {
 		Ok(Style {
 			intervals,
 			unit,
+			zero_line: args.zero_line.unwrap_or(false),
 			layer: args.layer.unwrap_or_else(|| String::from("contours")),
 			elevation_key,
 			level_key,
@@ -157,6 +166,9 @@ impl Style {
 		let mut features = Vec::new();
 		let mut visible = false;
 		for (multiple, lines) in grid.contours(minor)? {
+			if multiple == 0 && !self.zero_line {
+				continue;
+			}
 			let lines: Vec<_> = lines
 				.into_iter()
 				.filter_map(|line| grid.finish(line, self.cleanup, EXTENT))
@@ -412,6 +424,7 @@ mod tests {
 		for name in [
 			"intervals",
 			"unit",
+			"zero_line",
 			"layer",
 			"elevation_key",
 			"level_key",
@@ -435,6 +448,7 @@ mod tests {
 		assert_eq!(declared("intervals"), DEFAULT_INTERVALS);
 		assert_eq!(style.intervals, ContourIntervals::try_from(DEFAULT_INTERVALS)?);
 		assert_eq!(HeightUnit::try_from(declared("unit").as_str())?, style.unit);
+		assert_eq!(declared("zero_line"), style.zero_line.to_string());
 		assert_eq!(declared("layer"), style.layer);
 		assert_eq!(declared("elevation_key"), style.elevation_key);
 		assert_eq!(declared("level_key"), style.level_key);
@@ -509,6 +523,40 @@ mod tests {
 		let op = contour(source, &format!("dem_contour {args}")).await?;
 		let features = features(&op, ORIGIN, ORIGIN).await?;
 		assert_eq!(heights(&features, ["ele", "level"]), pairs(expected));
+		Ok(())
+	}
+
+	/// Only the line at 0 is left out by default, not those below sea level.
+	#[rstest]
+	#[case("intervals=\"100/200\"", &[(-300, 0), (-200, 1), (-100, 0), (100, 0), (200, 1), (300, 0)])]
+	#[case("intervals=\"100/200\" zero_line=true", &[(-300, 0), (-200, 1), (-100, 0), (0, 1), (100, 0), (200, 1), (300, 0)])]
+	#[case("intervals=\"500/1000\" unit=feet", &[(-1000, 1), (-500, 0), (500, 0), (1000, 1)])]
+	#[tokio::test]
+	async fn the_line_at_zero_is_optional(#[case] args: &str, #[case] expected: &[(i64, u8)]) -> Result<()> {
+		// From -320 to 320 m, which is 1050 ft.
+		let source = surface(DemEncoding::Terrarium, |x, _| 10.0 * (x + 0.5) - 320.0);
+		let op = contour(source, &format!("dem_contour {args}")).await?;
+		let features = features(&op, ORIGIN, ORIGIN).await?;
+		assert_eq!(heights(&features, ["ele", "level"]), pairs(expected));
+		Ok(())
+	}
+
+	/// Where the line at 0 is the only one there is no tile, and neither stream
+	/// mentions one.
+	#[tokio::test]
+	async fn the_line_at_zero_alone_makes_no_tile() -> Result<()> {
+		let polder = || {
+			surface(DemEncoding::Mapbox, |x, y| {
+				if (x - 32.0).hypot(y - 32.0) < 20.0 { -3.0 } else { 2.0 }
+			})
+		};
+		let op = contour(polder(), "dem_contour").await?;
+		assert!(op.tile(&TileCoord::new(LEVEL, ORIGIN, ORIGIN)?).await?.is_none());
+		assert_eq!(op.tile_stream(block()).await?.to_vec().await.len(), 0);
+		assert_stream_counts_agree(&op, block()).await?;
+
+		let op = contour(polder(), "dem_contour zero_line=true").await?;
+		assert_eq!(op.tile_stream(block()).await?.to_vec().await.len(), 1);
 		Ok(())
 	}
 

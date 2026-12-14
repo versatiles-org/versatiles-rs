@@ -502,12 +502,15 @@ With one interval, as in `12:100`, all lines have `level` 0. With more than two,
 
 The heights are averaged over 2 × 2 pixels first, which softens the steps in rounded heights, such as those of `dem_quantize`. The lines are then simplified to within `simplify` pixels, which about halves the size of a tile, and rings shorter than `min_length` are left out, since on flat land they are mostly noise. Both are in pixels of the DEM tile, unlike the tile-pixels of `from_geo`. A larger `simplify` gives smaller tiles, but can make lines cross where they lie close together.
 
-Lines meet exactly at the edges of the tiles, and run on for one pixel beyond them. A height equal to that of a line counts as above it, so where a DEM stores the sea as 0 m there is no line along the coast, only around land below sea level. Transparent pixels have no height, as in the tiles of `from_gdal_dem`, so lines end where the data does. A tile without any lines is left out. The tiles are read in chunks, as by `dem_hillshade`.
+There is no line at a height of 0, unless `zero_line` asks for one. On land near sea level it would wind around every dike and road, and it isn't the coastline either: a height equal to that of a line counts as above it, so where a DEM stores the sea as 0 m, the line only surrounds land below sea level. The other lines below sea level are drawn as usual.
+
+Lines meet exactly at the edges of the tiles, and run on for one pixel beyond them. Transparent pixels have no height, as in the tiles of `from_gdal_dem`, so lines end where the data does. A tile without any lines is left out. The tiles are read in chunks, as by `dem_hillshade`.
 
 ### Parameters
 
 - _`intervals`: zoom:minor/major,... (optional)_ - Spacing. Defaults to `4:1000/1000,9:500/1000,10:200/1000,12:100/500,13:50/250,14:20/100,15:10/50`.
 - _`unit`: HeightUnit (optional)_ - Values: `meters`, `feet`. Unit of `intervals` and of the heights in the tiles. Defaults to `meters`.
+- _`zero_line`: bool (optional)_ - Whether to draw the line at a height of 0 too. Defaults to `false`.
 - _`layer`: String (optional)_ - Layer the lines are in. Defaults to `contours`.
 - _`elevation_key`: String (optional)_ - Property that holds the height of a line. Defaults to `ele`.
 - _`level_key`: String (optional)_ - Property that tells major lines from minor ones. Defaults to `level`.

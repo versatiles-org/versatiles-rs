@@ -8,6 +8,7 @@ dem_colorize.encoding: Option<DemEncoding> | optional | values=[mapbox,terrarium
 dem_contour [transform]
 dem_contour.intervals: Option<ContourIntervals> | optional | default=4:1000/1000,9:500/1000,10:200/1000,12:100/500,13:50/250,14:20/100,15:10/50
 dem_contour.unit: Option<HeightUnit> | optional | default=meters | values=[meters,feet]
+dem_contour.zero_line: Option<bool> | optional | default=false
 dem_contour.layer: Option<String> | optional | default=contours
 dem_contour.elevation_key: Option<String> | optional | default=ele
 dem_contour.level_key: Option<String> | optional | default=level
