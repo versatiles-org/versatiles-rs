@@ -290,7 +290,7 @@ The input format is detected from the file extension:
 | `.ndjson`, `.geojsonl`, `.ndgeojson`, `.geojsonseq` | line-delimited GeoJSON, one feature per line       |
 | `.shp`                                              | Esri Shapefile                                     |
 
-A `.geojsonseq` file may prefix each record with the RFC 8142 record separator `U+001E`.
+A `.geojsonseq` file may prefix each record with the RFC 8142 record separator `U+001E`. GeoJSON features whose `geometry` is `null` have no location and are skipped with a warning.
 
 Input must be **EPSG:4326 lon/lat in degrees, longitude first** — reprojection is not performed. Coordinates outside that range are refused, as is a GeoJSON `crs` member naming another projection, but lat/lon input with the axes swapped is in range and cannot be detected: it produces valid tiles of the wrong place. Reproject first if needed, e.g. `ogr2ogr -t_srs EPSG:4326 out.geojson in.geojson`. A shapefile without a `.prj` is read as WGS84 with a warning, since it carries no CRS of its own.
 

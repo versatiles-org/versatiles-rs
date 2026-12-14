@@ -175,7 +175,8 @@ impl FeatureImport {
 			bail!("min_zoom ({}) > max_zoom ({resolved_max_zoom})", config.min_zoom);
 		}
 
-		let bounds_mercator = features_bbox(&flattened).ok_or_else(|| anyhow::anyhow!("failed to compute bounds"))?;
+		let bounds_mercator =
+			features_bbox(&flattened).ok_or_else(|| anyhow::anyhow!("there are no features with a location"))?;
 
 		// Build the arc graph once. Per-zoom simplification simplifies each
 		// arc and reassembles features so shared boundaries stay aligned.

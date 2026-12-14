@@ -2,18 +2,21 @@
 //! It supports full-file parsing, line-by-line iteration, and asynchronous streaming via `futures`.
 //! It integrates with the crate’s custom `ByteIterator` and the `#[context]` macro for detailed error handling.
 
-use std::io::{BufRead, Cursor, Read};
+use std::{
+	io::{BufRead, Cursor, Read},
+	sync::Arc,
+};
 
 use anyhow::{Error, Result, anyhow};
 use futures::{Stream, StreamExt, future::ready, stream};
 use versatiles_core::byte_iterator::ByteIterator;
 use versatiles_derive::context;
 
-use super::parse_geojson;
-use crate::{
-	geo::{GeoCollection, GeoFeature},
-	geojson::parse_geojson_feature,
+use super::{
+	parse::{Unlocated, parse_feature},
+	parse_geojson,
 };
+use crate::geo::{GeoCollection, GeoFeature};
 
 /// Reads an entire GeoJSON document from any `Read` source and parses it into a [`GeoCollection`].
 ///
@@ -28,13 +31,14 @@ pub fn read_geojson(mut reader: impl Read) -> Result<GeoCollection> {
 
 /// Internal helper that processes a single NDGeoJSON line.
 ///
-/// Skips empty lines, parses valid GeoJSON features, and wraps errors with line number context.
+/// Skips empty lines and features without a location, parses valid GeoJSON features, and wraps
+/// errors with line number context.
 #[context("processing GeoJSON line {}", index + 1)]
-fn process_line(line: std::io::Result<String>, index: usize) -> Result<Option<GeoFeature>> {
+fn process_line(line: std::io::Result<String>, index: usize, unlocated: &Unlocated) -> Result<Option<GeoFeature>> {
 	match line {
 		Ok(line) if line.trim().is_empty() => Ok(None), // Skip empty or whitespace-only lines
-		Ok(line) => parse_geojson_feature(&mut ByteIterator::from_reader(Cursor::new(line), true))
-			.map(Some)
+		Ok(line) => parse_feature(&mut ByteIterator::from_reader(Cursor::new(line), true))
+			.map(|feature| unlocated.count(feature))
 			.map_err(|e| anyhow!("line {}: {}", index + 1, e)),
 		Err(e) => Err(anyhow!("line {}: {}", index + 1, e)),
 	}
@@ -44,11 +48,13 @@ fn process_line(line: std::io::Result<String>, index: usize) -> Result<Option<Ge
 ///
 /// Each line of input is expected to be a valid GeoJSON feature.
 /// Empty lines are ignored, and parsing errors include the offending line number.
+/// Features whose `geometry` is `null` are skipped with a warning.
 pub fn read_ndgeojson_iter(reader: impl BufRead) -> impl Iterator<Item = Result<GeoFeature>> {
+	let unlocated = Unlocated::default();
 	reader
 		.lines()
 		.enumerate()
-		.filter_map(|(index, line)| process_line(line, index).transpose())
+		.filter_map(move |(index, line)| process_line(line, index, &unlocated).transpose())
 }
 
 /// Returns an iterator over [`GeoFeature`] values parsed from a GeoJSON Text
@@ -56,6 +62,8 @@ pub fn read_ndgeojson_iter(reader: impl BufRead) -> impl Iterator<Item = Result<
 /// `U+001E` and each record holds one JSON-encoded feature. Unlike NDJSON the
 /// JSON inside a record may span multiple physical lines, so we split on the
 /// RS byte rather than on newlines.
+///
+/// Features whose `geometry` is `null` are skipped with a warning.
 pub fn read_geojson_seq_iter(mut reader: impl BufRead) -> impl Iterator<Item = Result<GeoFeature>> {
 	// Skip everything before the first RS so leading garbage / a stray BOM
 	// doesn't confuse the first record.
@@ -63,6 +71,7 @@ pub fn read_geojson_seq_iter(mut reader: impl BufRead) -> impl Iterator<Item = R
 	let _ = reader.read_until(0x1E, &mut prelude);
 
 	let mut index = 0_usize;
+	let unlocated = Unlocated::default();
 	std::iter::from_fn(move || {
 		loop {
 			let mut buf = Vec::new();
@@ -82,10 +91,14 @@ pub fn read_geojson_seq_iter(mut reader: impl BufRead) -> impl Iterator<Item = R
 					if text.trim().is_empty() {
 						continue;
 					}
-					return Some(
-						parse_geojson_feature(&mut ByteIterator::from_reader(Cursor::new(text.to_string()), true))
-							.map_err(|e| anyhow!("record {index}: parsing GeoJSON Feature: {e}")),
-					);
+					match parse_feature(&mut ByteIterator::from_reader(Cursor::new(text.to_string()), true)) {
+						Ok(feature) => {
+							if let Some(feature) = unlocated.count(feature) {
+								return Some(Ok(feature));
+							}
+						}
+						Err(e) => return Some(Err(anyhow!("record {index}: parsing GeoJSON Feature: {e}"))),
+					}
 				}
 				Err(e) => return Some(Err(anyhow!("record {}: {e}", index + 1))),
 			}
@@ -116,9 +129,14 @@ pub fn read_line_delimited_geojson_iter(
 ///
 /// Uses `tokio::spawn` to parallelize parsing across CPU cores.
 /// Each item in the stream is a [`Result<GeoFeature>`], and errors contain contextual information.
+/// Features whose `geometry` is `null` are skipped with a warning.
 pub fn read_ndgeojson_stream(reader: impl BufRead) -> impl Stream<Item = Result<GeoFeature>> {
+	let unlocated = Arc::new(Unlocated::default());
 	stream::iter(reader.lines().enumerate())
-		.map(|(index, line)| tokio::spawn(async move { process_line(line, index).transpose() }))
+		.map(move |(index, line)| {
+			let unlocated = Arc::clone(&unlocated);
+			tokio::spawn(async move { process_line(line, index, &unlocated).transpose() })
+		})
 		.buffered(num_cpus::get())
 		.filter_map(|f| {
 			ready(match f {
@@ -157,6 +175,24 @@ mod tests {
 			let feature = res.unwrap();
 			assert_eq!(type_name(&feature.geometry), "Point");
 		}
+	}
+
+	/// A feature without a location is skipped, and what follows it is read.
+	#[tokio::test]
+	async fn features_without_a_location_are_skipped_by_every_reader() -> Result<()> {
+		let null = r#"{"type":"Feature","geometry":null,"properties":{}}"#;
+		let point = r#"{"type":"Feature","geometry":{"type":"Point","coordinates":[1,1]},"properties":null}"#;
+
+		let lines = format!("{null}\n{point}\n{null}\n{point}\n");
+		let reader = || BufReader::new(Cursor::new(lines.clone()));
+		assert_eq!(read_ndgeojson_iter(reader()).collect::<Result<Vec<_>>>()?.len(), 2);
+		let streamed: Vec<_> = read_ndgeojson_stream(reader()).collect().await;
+		assert_eq!(streamed.into_iter().collect::<Result<Vec<_>>>()?.len(), 2);
+
+		let records = format!("\u{1E}{null}\n\u{1E}{point}\n\u{1E}{null}\n\u{1E}{point}\n\u{1E}{null}\n");
+		let features = read_geojson_seq_iter(BufReader::new(Cursor::new(records))).collect::<Result<Vec<_>>>()?;
+		assert_eq!(features.len(), 2);
+		Ok(())
 	}
 
 	#[test]

@@ -51,7 +51,8 @@ use crate::{
 /// | `.shp`                                             | Esri Shapefile                        |
 ///
 /// A `.geojsonseq` file may prefix each record with the RFC 8142 record
-/// separator `U+001E`.
+/// separator `U+001E`. GeoJSON features whose `geometry` is `null` have no
+/// location and are skipped with a warning.
 ///
 /// Input must be **EPSG:4326 lon/lat in degrees, longitude first** —
 /// reprojection is not performed. Coordinates outside that range are refused,
@@ -761,7 +762,7 @@ mod tests {
 				.expect_err("a box over the Atlantic should be refused")
 		);
 		assert!(msg.contains("selects no features"), "{msg}");
-		assert!(!msg.contains("failed to compute bounds"), "{msg}");
+		assert!(!msg.contains("no features with a location"), "{msg}");
 	}
 
 	#[tokio::test]

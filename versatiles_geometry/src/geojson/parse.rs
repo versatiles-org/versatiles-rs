@@ -5,7 +5,11 @@
 //! It uses a streaming `ByteIterator` for zero-allocation-ish parsing with precise
 //! error contexts via the `#[context]` macro.
 
-use std::{io::Cursor, str};
+use std::{
+	io::Cursor,
+	str,
+	sync::atomic::{AtomicU64, Ordering},
+};
 
 use anyhow::{Result, anyhow, bail};
 use geo_types::{Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon};
@@ -20,12 +24,41 @@ use versatiles_derive::context;
 
 use crate::geo::{GeoCollection, GeoFeature, GeoProperties, GeoValue};
 
+/// Counts the features a reader leaves out because their `geometry` is `null`,
+/// and warns about them once, when the reader is dropped.
+///
+/// RFC 7946 §3.2 allows such a feature, for something without a location. It is
+/// nothing to draw, and no reason to refuse the rest of the file.
+#[derive(Default)]
+pub(super) struct Unlocated(AtomicU64);
+
+impl Unlocated {
+	/// Passes `feature` on, and counts it if there is none.
+	pub(super) fn count(&self, feature: Option<GeoFeature>) -> Option<GeoFeature> {
+		if feature.is_none() {
+			self.0.fetch_add(1, Ordering::Relaxed);
+		}
+		feature
+	}
+}
+
+impl Drop for Unlocated {
+	fn drop(&mut self) {
+		let count = *self.0.get_mut();
+		if count > 0 {
+			log::warn!("skipped {count} GeoJSON feature(s) without a location: their 'geometry' is null");
+		}
+	}
+}
+
 /// Parses a GeoJSON document from a UTF‑8 string into a [`GeoCollection`].
 ///
 /// The root may be any of these:
 /// - a `FeatureCollection`
 /// - a single `Feature`, which becomes a collection of one
 /// - a bare geometry, which becomes one feature without `id` or properties
+///
+/// Features whose `geometry` is `null` are skipped with a warning.
 ///
 /// # Errors
 /// Returns an error if the document is malformed, its root has another type
@@ -40,7 +73,8 @@ pub fn parse_geojson(json: &str) -> Result<GeoCollection> {
 		"FeatureCollection" => return parse_geojson_collection(&mut iter),
 		"Feature" => {
 			check_root_crs(json)?;
-			parse_geojson_feature(&mut iter)?
+			let feature = Unlocated::default().count(parse_feature(&mut iter)?);
+			return Ok(GeoCollection::from(feature.into_iter().collect::<Vec<_>>()));
 		}
 		"Point" | "LineString" | "Polygon" | "MultiPoint" | "MultiLineString" | "MultiPolygon" => {
 			check_root_crs(json)?;
@@ -101,16 +135,21 @@ fn check_root_crs(json: &str) -> Result<()> {
 /// Parses a GeoJSON `FeatureCollection` object from the current iterator position.
 ///
 /// Expects an object with `type: "FeatureCollection"` and a `features` array of
-/// Feature objects. Unknown members are parsed and ignored.
+/// Feature objects. Unknown members are parsed and ignored, and features whose
+/// `geometry` is `null` are skipped with a warning.
 #[context("parsing GeoJSON FeatureCollection")]
 pub fn parse_geojson_collection(iter: &mut ByteIterator) -> Result<GeoCollection> {
 	let mut features = Vec::new();
 	let mut object_type: Option<String> = None;
+	let unlocated = Unlocated::default();
 
 	parse_object_entries(iter, |key, iter2| {
 		match key.as_str() {
 			"type" => object_type = Some(parse_quoted_json_string(iter2)?),
-			"features" => features = parse_array_entries(iter2, parse_geojson_feature)?,
+			"features" => {
+				let parsed = parse_array_entries(iter2, |iter3| Ok(unlocated.count(parse_feature(iter3)?)))?;
+				features = parsed.into_iter().flatten().collect();
+			}
 			// RFC 7946 dropped `crs` and fixed the CRS at WGS84, but ogr2ogr's
 			// older output and ArcGIS exports still carry it — and when it names
 			// something else, the file really is in another projection.
@@ -208,21 +247,29 @@ fn check_type(object_type: Option<String>, name: &str) -> Result<()> {
 
 /// Parses a GeoJSON `Feature` object.
 ///
-/// Reads optional `id`, required `geometry`, and optional `properties`. Unknown
-/// members are parsed and ignored. Returns an error if `geometry` is missing.
-#[context("parsing GeoJSON Feature")]
+/// Reads optional `id`, required `geometry`, and optional `properties`, which
+/// may be `null`. Unknown members are parsed and ignored. Returns an error if
+/// `geometry` is missing or `null`.
 pub fn parse_geojson_feature(iter: &mut ByteIterator) -> Result<GeoFeature> {
+	parse_feature(iter)?.ok_or_else(|| anyhow!("the feature has no location: its 'geometry' is null"))
+}
+
+/// Parses a GeoJSON `Feature` object like [`parse_geojson_feature`], but returns
+/// `None` if its `geometry` is `null`.
+#[context("parsing GeoJSON Feature")]
+pub(super) fn parse_feature(iter: &mut ByteIterator) -> Result<Option<GeoFeature>> {
 	let mut object_type: Option<String> = None;
 	let mut id: Option<GeoValue> = None;
-	let mut geometry: Option<Geometry<f64>> = None;
+	// The outer `None` is a missing member, the inner one a `null`.
+	let mut geometry: Option<Option<Geometry<f64>>> = None;
 	let mut properties: Option<GeoProperties> = None;
 
 	parse_object_entries(iter, |key, iter2| {
 		match key.as_str() {
 			"type" => object_type = Some(parse_quoted_json_string(iter2)?),
 			"id" => id = Some(parse_geojson_id(iter2)?),
-			"geometry" => geometry = Some(parse_geojson_geometry(iter2)?),
-			"properties" => properties = Some(parse_geojson_properties(iter2)?),
+			"geometry" => geometry = Some(parse_unless_null(iter2, parse_geojson_geometry)?),
+			"properties" => properties = parse_unless_null(iter2, parse_geojson_properties)?,
 			_ => _ = parse_json_iter(iter2)?,
 		}
 		Ok(())
@@ -230,11 +277,25 @@ pub fn parse_geojson_feature(iter: &mut ByteIterator) -> Result<GeoFeature> {
 
 	check_type(object_type, "Feature")?;
 
-	Ok(GeoFeature {
+	let geometry = geometry.ok_or_else(|| anyhow!("feature is missing 'geometry'"))?;
+	Ok(geometry.map(|geometry| GeoFeature {
 		id,
-		geometry: geometry.ok_or(anyhow!("feature is missing 'geometry'"))?,
+		geometry,
 		properties: properties.unwrap_or_default(),
-	})
+	}))
+}
+
+/// Parses a value with `parse`, or returns `None` if it is `null`.
+fn parse_unless_null<T>(
+	iter: &mut ByteIterator,
+	parse: impl FnOnce(&mut ByteIterator) -> Result<T>,
+) -> Result<Option<T>> {
+	iter.skip_whitespace();
+	if iter.expect_peeked_byte()? == b'n' {
+		parse_tag(iter, "null")?;
+		return Ok(None);
+	}
+	parse(iter).map(Some)
 }
 
 /// Parses a GeoJSON `id` field: a string or any number, as RFC 7946 §3.2
@@ -549,6 +610,45 @@ mod tests {
 			assert_eq!(features[0].properties.iter().count(), 0, "{name}");
 		}
 		Ok(())
+	}
+
+	/// RFC 7946 §3.2 allows `null` for `properties`, which means none, and for
+	/// `geometry`, which means there is no location: such a feature is skipped.
+	#[rstest::rstest]
+	#[case::null_properties(
+		r#"{"type":"Feature","properties":null,"geometry":{"type":"Point","coordinates":[1,2]}}"#,
+		1
+	)]
+	#[case::null_geometry(r#"{"type":"Feature","properties":{"a":1},"geometry":null}"#, 0)]
+	#[case::both(r#"{"type":"Feature","geometry" : null , "properties" : null }"#, 0)]
+	fn null_properties_and_geometries_are_valid(#[case] feature: &str, #[case] count: usize) -> Result<()> {
+		let located = r#"{"type":"Feature","properties":{"b":2},"geometry":{"type":"Point","coordinates":[3,4]}}"#;
+
+		assert_eq!(parse_geojson(feature)?.features.len(), count);
+
+		let json = format!(r#"{{"type":"FeatureCollection","features":[{feature},{located}]}}"#);
+		let features = parse_geojson(&json)?.features;
+		assert_eq!(features.len(), count + 1);
+		assert_eq!(features[count].properties.get("b"), Some(&GeoValue::from(2u64)));
+		if count == 1 {
+			assert_eq!(features[0].properties.iter().count(), 0);
+		}
+		Ok(())
+	}
+
+	/// A single feature has to have a geometry where nothing can be skipped, and
+	/// leaving the member out is still an error everywhere.
+	#[test]
+	fn a_feature_without_a_geometry_is_named_as_such() {
+		let parse = |json: &str| {
+			let mut iter = ByteIterator::from_reader(Cursor::new(json.to_string()), true);
+			format!("{:#}", parse_geojson_feature(&mut iter).unwrap_err())
+		};
+		let null = parse(r#"{"type":"Feature","properties":{},"geometry":null}"#);
+		assert!(null.contains("'geometry' is null"), "{null}");
+		let missing = parse(r#"{"type":"Feature","properties":{}}"#);
+		assert!(missing.contains("missing 'geometry'"), "{missing}");
+		assert!(parse_geojson(r#"{"type":"Feature","properties":{}}"#).is_err());
 	}
 
 	/// Writers that sort their keys put `type` last.
