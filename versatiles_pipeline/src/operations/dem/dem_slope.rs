@@ -10,7 +10,7 @@ use versatiles_derive::context;
 use super::{
 	color_ramp::{SlopeRamp, SlopeUnit},
 	encoding::{DemEncoding, resolve_encoding},
-	neighbourhood::Neighbourhood,
+	neighbourhood::{Border, Neighbourhood},
 };
 use crate::{PipelineFactory, vpl::VPLNode};
 
@@ -161,9 +161,17 @@ impl Operation {
 		let format = *metadata.tile_format();
 		let drawn = ramp.clone();
 		let draw = Box::new(move |grid: &[f32], size: u32, coord: &TileCoord| {
-			Tile::from_image(draw(grid, size, coord, &drawn, unit), format)
+			Tile::from_image(draw(grid, size, coord, &drawn, unit), format).map(Some)
 		});
-		let tiles = Neighbourhood::new("dem_slope", source, encoding, factory.runtime(), draw).await?;
+		let tiles = Neighbourhood::new(
+			"dem_slope",
+			source,
+			encoding,
+			Border::WINDOW_3X3,
+			factory.runtime(),
+			draw,
+		)
+		.await?;
 
 		Ok(Operation {
 			tiles,

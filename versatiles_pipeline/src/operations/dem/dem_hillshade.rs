@@ -11,7 +11,7 @@ use versatiles_image::color::HexColor;
 use super::{
 	color_ramp::ColorRamp,
 	encoding::{DemEncoding, resolve_encoding},
-	neighbourhood::Neighbourhood,
+	neighbourhood::{Border, Neighbourhood},
 	slope::maplibre_slope_exaggeration,
 };
 use crate::{PipelineFactory, vpl::VPLNode};
@@ -238,9 +238,17 @@ impl Operation {
 			} else {
 				image
 			};
-			Tile::from_image(image, format)
+			Tile::from_image(image, format).map(Some)
 		});
-		let tiles = Neighbourhood::new("dem_hillshade", source, encoding, factory.runtime(), draw).await?;
+		let tiles = Neighbourhood::new(
+			"dem_hillshade",
+			source,
+			encoding,
+			Border::WINDOW_3X3,
+			factory.runtime(),
+			draw,
+		)
+		.await?;
 
 		Ok(Operation {
 			tiles,
