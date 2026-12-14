@@ -6,7 +6,7 @@ VersaTiles Pipeline is a robust toolkit designed for efficiently generating and 
 # save the processed tiles in a container:
 versatiles convert pipeline.vpl result.versatiles
 
-# serve the tiles directy via the server:
+# serve the tiles directly via the server:
 versatiles serve pipeline.vpl
 ```
 
