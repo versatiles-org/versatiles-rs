@@ -80,6 +80,7 @@ fn rust_type_to_ts(field: &VPLFieldMeta) -> String {
 		| "Option<QualityByZoom>"
 		| "Option<ColorRamp>"
 		| "Option<SlopeRamp>"
+		| "Option<ContourIntervals>"
 		| "Option<CrsExtent>"
 		| "Option<RasterTransform>"
 		| "Option<BandIndices>"
@@ -120,6 +121,7 @@ fn rust_type_to_ts(field: &VPLFieldMeta) -> String {
 		| "Option<Gamma>"
 		| "Option<Saturation>"
 		| "Option<Exaggeration>"
+		| "Option<DemPixels>"
 		| "H3Resolution"
 		| "EpsgCode"
 		| "Option<EpsgCode>" => "number",
@@ -1021,6 +1023,8 @@ mod tests {
 		("raster_format", "format", &["avif", "jpg", "png", "webp"]),
 		("raster_mask", "blur_function", &["linear", "cosine"]),
 		("dem_colorize", "encoding", &["mapbox", "terrarium"]),
+		("dem_contour", "encoding", &["mapbox", "terrarium"]),
+		("dem_contour", "unit", &["meters", "feet"]),
 		("dem_hillshade", "encoding", &["mapbox", "terrarium"]),
 		("dem_overscale", "encoding", &["mapbox", "terrarium"]),
 		("dem_quantize", "encoding", &["mapbox", "terrarium"]),

@@ -496,7 +496,9 @@ fn every_parameter_named_like_a_zoom_level_is_typed_as_one() {
 			let name = field.name.as_str();
 			let names_a_zoom =
 				name == "level" || name.starts_with("level_") || name.ends_with("_zoom") || name.ends_with("zoom");
-			if !names_a_zoom {
+			// `dem_contour`'s `level_key` names a property, after maplibre-contour's `levelKey`.
+			let names_a_property = name.ends_with("_key");
+			if !names_a_zoom || names_a_property {
 				continue;
 			}
 			seen += 1;

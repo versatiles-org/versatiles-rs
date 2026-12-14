@@ -1,6 +1,9 @@
 mod color_ramp;
 pub use color_ramp::{named_ramps, named_slope_ramps};
+mod contour_intervals;
+mod contour_lines;
 pub mod dem_colorize;
+pub mod dem_contour;
 pub mod dem_hillshade;
 pub mod dem_overscale;
 pub mod dem_overview;

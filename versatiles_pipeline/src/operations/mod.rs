@@ -51,6 +51,7 @@ fn transform_operations() -> Vec<Registered> {
 		plain(general::meta_update::Factory {}),
 		plain(general::remap_coords::Factory {}),
 		per_tile(dem::dem_colorize::Factory {}),
+		plain(dem::dem_contour::Factory {}),
 		plain(dem::dem_hillshade::Factory {}),
 		plain(dem::dem_overscale::Factory {}),
 		plain(dem::dem_overview::Factory {}),

@@ -1,6 +1,6 @@
 //! Reading DEM tiles together with a border of heights from the tiles around
 //! them, for the operations that need the pixels around a pixel:
-//! `dem_hillshade` and `dem_slope`.
+//! `dem_contour`, `dem_hillshade` and `dem_slope`.
 //!
 //! What is drawn at a tile's edge needs the pixels of the adjacent tiles, or
 //! the result shows seams. Reading the eight tiles around each one would read
@@ -74,6 +74,8 @@ pub enum Missing {
 	/// The nearest height of the tile itself, as MapLibre does before it can
 	/// backfill.
 	RepeatEdge,
+	/// `NaN`, for an operation that tells what is there from what is not.
+	Nan,
 }
 
 impl Border {
@@ -152,6 +154,7 @@ impl Heights {
 					None if (tx, ty) == (1, 1) => self.at(x, y),
 					None => match border.missing {
 						Missing::RepeatEdge => self.at(nearest(gx), nearest(gy)),
+						Missing::Nan => f32::NAN,
 					},
 				});
 			}
@@ -1053,6 +1056,25 @@ mod tests {
 			.map(|i| surface(SIZE - width + i % side, SIZE - width + i / side))
 			.collect();
 		assert_eq!(grid, expected);
+	}
+
+	/// With [`Missing::Nan`], only the pixels of the neighbours there are have
+	/// a height.
+	#[test]
+	fn a_missing_neighbour_can_be_left_missing() {
+		let border = Border {
+			width: 1,
+			missing: Missing::Nan,
+		};
+		let pixel = |meters: f32| Heights {
+			size: 1,
+			meters: vec![meters],
+		};
+		let mut neighbours: [[Option<Arc<Edges>>; 3]; 3] = Default::default();
+		neighbours[1][2] = Some(Arc::new(Edges::of(&pixel(3.0), border)));
+		let grid = pixel(2.0).with_border(&neighbours, border);
+		assert_eq!(grid[4..6], [2.0, 3.0]);
+		assert_eq!(grid.iter().filter(|height| height.is_nan()).count(), 7);
 	}
 
 	/// A tile narrower than the border is no reason to panic: its outermost

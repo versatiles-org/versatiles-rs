@@ -5,6 +5,16 @@ dem_colorize [transform]
 dem_colorize.ramp: Option<ColorRamp> | optional | default=default
 dem_colorize.encoding: Option<DemEncoding> | optional | values=[mapbox,terrarium]
 
+dem_contour [transform]
+dem_contour.intervals: Option<ContourIntervals> | optional | default=4:1000/1000,9:500/1000,10:200/1000,12:100/500,13:50/250,14:20/100,15:10/50
+dem_contour.unit: Option<HeightUnit> | optional | default=meters | values=[meters,feet]
+dem_contour.layer: Option<String> | optional | default=contours
+dem_contour.elevation_key: Option<String> | optional | default=ele
+dem_contour.level_key: Option<String> | optional | default=level
+dem_contour.simplify: Option<DemPixels> | optional | default=0.25 | bounds=[0,inf) float | step=0.05
+dem_contour.min_length: Option<DemPixels> | optional | default=16 | bounds=[0,inf) float
+dem_contour.encoding: Option<DemEncoding> | optional | values=[mapbox,terrarium]
+
 dem_hillshade [transform]
 dem_hillshade.azimuth: Option<f64> | optional | default=335 | bounds=(-inf,inf) float
 dem_hillshade.exaggeration: Option<Exaggeration> | optional | default=0.5 | bounds=[0,1] float | step=0.05

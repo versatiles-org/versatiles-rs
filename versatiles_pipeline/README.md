@@ -14,7 +14,7 @@ versatiles serve pipeline.vpl
 
 **Read:** [`from_color`](#from_color) · [`from_container`](#from_container) · [`from_csv`](#from_csv) · [`from_debug`](#from_debug) · [`from_gdal_dem`](#from_gdal_dem) · [`from_gdal_raster`](#from_gdal_raster) · [`from_geo`](#from_geo) · [`from_grid`](#from_grid) · [`from_h3`](#from_h3) · [`from_merged_vector`](#from_merged_vector) · [`from_stacked`](#from_stacked) · [`from_stacked_raster`](#from_stacked_raster) · [`from_tile`](#from_tile) · [`from_tilejson`](#from_tilejson)
 
-**Transform:** [`dem_colorize`](#dem_colorize) · [`dem_hillshade`](#dem_hillshade) · [`dem_overscale`](#dem_overscale) · [`dem_overview`](#dem_overview) · [`dem_quantize`](#dem_quantize) · [`dem_slope`](#dem_slope) · [`dem_tile_resize`](#dem_tile_resize) · [`filter`](#filter) · [`meta_update`](#meta_update) · [`raster_flatten`](#raster_flatten) · [`raster_format`](#raster_format) · [`raster_levels`](#raster_levels) · [`raster_mask`](#raster_mask) · [`raster_overscale`](#raster_overscale) · [`raster_overview`](#raster_overview) · [`raster_tile_resize`](#raster_tile_resize) · [`remap_coords`](#remap_coords) · [`vector_branch`](#vector_branch) · [`vector_filter_features`](#vector_filter_features) · [`vector_filter_layers`](#vector_filter_layers) · [`vector_filter_properties`](#vector_filter_properties) · [`vector_mask`](#vector_mask) · [`vector_overzoom`](#vector_overzoom) · [`vector_reduce_to_style`](#vector_reduce_to_style) · [`vector_repair`](#vector_repair) · [`vector_update_properties`](#vector_update_properties)
+**Transform:** [`dem_colorize`](#dem_colorize) · [`dem_contour`](#dem_contour) · [`dem_hillshade`](#dem_hillshade) · [`dem_overscale`](#dem_overscale) · [`dem_overview`](#dem_overview) · [`dem_quantize`](#dem_quantize) · [`dem_slope`](#dem_slope) · [`dem_tile_resize`](#dem_tile_resize) · [`filter`](#filter) · [`meta_update`](#meta_update) · [`raster_flatten`](#raster_flatten) · [`raster_format`](#raster_format) · [`raster_levels`](#raster_levels) · [`raster_mask`](#raster_mask) · [`raster_overscale`](#raster_overscale) · [`raster_overview`](#raster_overview) · [`raster_tile_resize`](#raster_tile_resize) · [`remap_coords`](#remap_coords) · [`vector_branch`](#vector_branch) · [`vector_filter_features`](#vector_filter_features) · [`vector_filter_layers`](#vector_filter_layers) · [`vector_filter_properties`](#vector_filter_properties) · [`vector_mask`](#vector_mask) · [`vector_overzoom`](#vector_overzoom) · [`vector_reduce_to_style`](#vector_reduce_to_style) · [`vector_repair`](#vector_repair) · [`vector_update_properties`](#vector_update_properties)
 
 ## Defining a pipeline
 
@@ -478,6 +478,41 @@ For a coloured relief, give `dem_hillshade` a `ramp`, which reads and decodes th
 ### Parameters
 
 - _`ramp`: elevation:RRGGBB,... (optional)_ - Colour stops, as `elevation:colour,…`, or a ramp name such as `alpine`. Defaults to `default`.
+- _`encoding`: DemEncoding (optional)_ - Values: `mapbox`, `terrarium`. DEM encoding of the source. Defaults to the encoding its tile schema implies.
+
+---
+
+## dem_contour
+
+Draws contour lines from DEM tiles, as vector tiles.
+
+The tiles have one layer with one feature per height, which holds all the lines at that height. Its properties are the ones maplibre-contour gives its lines, so a style written for one works for the other: `ele` is the height in `unit`, and `level` is 1 for major lines and 0 for the minor ones between them.
+
+`intervals` says at which heights lines are drawn at each zoom level, as a list of `zoom:minor/major`. In `9:500/1000,12:100/500`, zoom 9 to 11 have a line every 500 m, of which every second is major, and from zoom 12 on there is one every 100 m, of which every fifth is major. Zoom levels below the first in the list get no tiles. The default was chosen on steep ground at global scale. On flat land its steps can be too large for any line at all, so a map of a flat region wants smaller ones:
+
+```vpl
+from_container filename="dem.versatiles" | dem_contour intervals="8:50/100,10:20/100,12:5/25"
+```
+
+Intervals far too small for a zoom level, such as 10 m at zoom 6 in the Himalaya, are an error rather than a tile of several megabytes.
+
+There are tiles up to the highest zoom level of the DEM. To go on from there with the finer intervals of higher levels, put `dem_overscale level_max=14` in front.
+
+With one interval, as in `12:100`, all lines have `level` 0. With more than two, `level` is the index of the last one that divides the height. With `unit=feet` the intervals are feet too, and have to be given, since the default is meant for meters.
+
+The heights are averaged over 2 × 2 pixels first, which softens the steps in rounded heights, such as those of `dem_quantize`. The lines are then simplified to within `simplify` pixels, which about halves the size of a tile, and rings shorter than `min_length` are left out, since on flat land they are mostly noise. Both are in pixels of the DEM tile, unlike the tile-pixels of `from_geo`. A larger `simplify` gives smaller tiles, but can make lines cross where they lie close together.
+
+Lines meet exactly at the edges of the tiles, and run on for one pixel beyond them. A height equal to that of a line counts as above it, so where a DEM stores the sea as 0 m there is no line along the coast, only around land below sea level. A tile without any lines is left out. The tiles are read in chunks, as by `dem_hillshade`.
+
+### Parameters
+
+- _`intervals`: zoom:minor/major,... (optional)_ - Spacing. Defaults to `4:1000/1000,9:500/1000,10:200/1000,12:100/500,13:50/250,14:20/100,15:10/50`.
+- _`unit`: HeightUnit (optional)_ - Values: `meters`, `feet`. Unit of `intervals` and of the heights in the tiles. Defaults to `meters`.
+- _`layer`: String (optional)_ - Layer the lines are in. Defaults to `contours`.
+- _`elevation_key`: String (optional)_ - Property that holds the height of a line. Defaults to `ele`.
+- _`level_key`: String (optional)_ - Property that tells major lines from minor ones. Defaults to `level`.
+- _`simplify`: 0 or more (optional)_ - Distance in DEM pixels a simplified line may stray, `0` for none. Defaults to `0.25`.
+- _`min_length`: 0 or more (optional)_ - Length in DEM pixels below which a closed line is dropped. Defaults to `16`.
 - _`encoding`: DemEncoding (optional)_ - Values: `mapbox`, `terrarium`. DEM encoding of the source. Defaults to the encoding its tile schema implies.
 
 ---
