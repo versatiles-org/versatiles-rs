@@ -577,14 +577,14 @@ To run an edited tree, print it and hand it to `TileSource.fromVpl(stringifyCst(
 
 ## Examples
 
-See the [examples](./examples) directory for more usage examples:
+See the [examples](https://github.com/versatiles-org/versatiles-rs/tree/main/versatiles_node/examples) directory for more usage examples:
 
-- [convert.ts](./examples/convert.ts) - Format conversion with various options
-- [convert-with-progress.ts](./examples/convert-with-progress.ts) - Conversion with progress monitoring
-- [probe.ts](./examples/probe.ts) - Container inspection
-- [serve.ts](./examples/serve.ts) - HTTP tile server
-- [read-tiles.ts](./examples/read-tiles.ts) - Reading tiles and coordinate conversion
-- [vpl-pipeline.ts](./examples/vpl-pipeline.ts) - Building VPL pipelines programmatically
+- [convert.ts](https://github.com/versatiles-org/versatiles-rs/blob/main/versatiles_node/examples/convert.ts) - Format conversion with various options
+- [convert-with-progress.ts](https://github.com/versatiles-org/versatiles-rs/blob/main/versatiles_node/examples/convert-with-progress.ts) - Conversion with progress monitoring
+- [probe.ts](https://github.com/versatiles-org/versatiles-rs/blob/main/versatiles_node/examples/probe.ts) - Container inspection
+- [serve.ts](https://github.com/versatiles-org/versatiles-rs/blob/main/versatiles_node/examples/serve.ts) - HTTP tile server
+- [read-tiles.ts](https://github.com/versatiles-org/versatiles-rs/blob/main/versatiles_node/examples/read-tiles.ts) - Reading tiles and coordinate conversion
+- [vpl-pipeline.ts](https://github.com/versatiles-org/versatiles-rs/blob/main/versatiles_node/examples/vpl-pipeline.ts) - Building VPL pipelines programmatically
 
 All examples use TypeScript and can be run with:
 
@@ -639,7 +639,7 @@ npm test
 
 ## License
 
-MIT License - see [LICENSE](../LICENSE) for details.
+MIT License - see [LICENSE](https://github.com/versatiles-org/versatiles-rs/blob/main/LICENSE) for details.
 
 ## Links
 
