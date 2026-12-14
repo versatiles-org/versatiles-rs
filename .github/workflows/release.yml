@@ -142,7 +142,7 @@ jobs:
           fetch-depth: 0
 
       - name: Install git-cliff
-        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: git-cliff
 
@@ -412,7 +412,7 @@ jobs:
       # See docker/build-linux.Dockerfile.
       - name: Install cargo-auditable
         if: env.BUILD_ENABLED == 'true'
-        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-auditable@0.7.7
 
@@ -519,7 +519,7 @@ jobs:
       # See docker/build-linux.Dockerfile.
       - name: Install cargo-auditable
         if: env.BUILD_ENABLED == 'true'
-        uses: taiki-e/install-action@94c31af3204a9f15ab40b35ad084410b905bbc73 # v2
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
         with:
           tool: cargo-auditable@0.7.7
 
