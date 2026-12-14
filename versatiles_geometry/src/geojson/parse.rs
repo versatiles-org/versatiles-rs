@@ -343,7 +343,11 @@ fn parse_geojson_number(iter: &mut ByteIterator) -> Result<GeoValue> {
 	Ok(GeoValue::from(value))
 }
 
-/// Parses a GeoJSON property value: string, number, boolean, or null.
+/// Parses a GeoJSON property value, which can be any JSON value.
+///
+/// A [`GeoValue`] is one that a vector tile can store, which an array or an
+/// object is not. Those become strings with their JSON, which a client can parse
+/// again.
 #[context("parsing GeoJSON property value")]
 fn parse_geojson_value(iter: &mut ByteIterator) -> Result<GeoValue> {
 	iter.skip_whitespace();
@@ -353,10 +357,8 @@ fn parse_geojson_value(iter: &mut ByteIterator) -> Result<GeoValue> {
 		b't' => parse_tag(iter, "true").map(|()| GeoValue::Bool(true)),
 		b'f' => parse_tag(iter, "false").map(|()| GeoValue::Bool(false)),
 		b'n' => parse_tag(iter, "null").map(|()| GeoValue::Null),
-		c => Err(iter.format_error(&format!(
-			"expected a string or number, but got character '{}'",
-			c as char
-		))),
+		b'[' | b'{' => parse_json_iter(iter).map(|value| GeoValue::from(value.stringify())),
+		c => Err(iter.format_error(&format!("expected a JSON value, but got character '{}'", c as char))),
 	}
 }
 
@@ -891,6 +893,24 @@ mod tests {
 		Ok(())
 	}
 
+	/// Arrays and objects are valid property values too, and vector tiles can only
+	/// store them as text.
+	#[rstest::rstest]
+	#[case::array(r#"["a", 1, null]"#, r#"["a",1,null]"#)]
+	#[case::empty_array("[]", "[]")]
+	#[case::object(r#"{ "x": { "y": [true, 0.5] } }"#, r#"{"x":{"y":[true,0.5]}}"#)]
+	#[case::escapes(r#"["say \"hi\"", "ä"]"#, r#"["say \"hi\"","ä"]"#)]
+	fn nested_property_values_become_json_text(#[case] value: &str, #[case] expected: &str) -> Result<()> {
+		let json = format!(
+			r#"{{"type":"Feature","geometry":{{"type":"Point","coordinates":[0,0]}},"properties":{{"before":1,"nested":{value},"after":2}}}}"#
+		);
+		let properties = &parse_geojson(&json)?.features[0].properties;
+		assert_eq!(properties.get("nested"), Some(&GeoValue::from(expected)));
+		assert_eq!(properties.get("before"), Some(&GeoValue::from(1u64)));
+		assert_eq!(properties.get("after"), Some(&GeoValue::from(2u64)));
+		Ok(())
+	}
+
 	#[test]
 	fn test_parse_geojson_boolean_null_properties() -> Result<()> {
 		let json = r#"{
@@ -1208,7 +1228,7 @@ mod tests {
 		use std::io::Cursor;
 
 		use versatiles_core::byte_iterator::ByteIterator;
-		let mut iter = ByteIterator::from_reader(Cursor::new("[1,2]"), true);
+		let mut iter = ByteIterator::from_reader(Cursor::new("x"), true);
 		let result = parse_geojson_value(&mut iter);
 		assert!(result.is_err());
 	}

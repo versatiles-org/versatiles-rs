@@ -52,7 +52,9 @@ use crate::{
 ///
 /// A `.geojsonseq` file may prefix each record with the RFC 8142 record
 /// separator `U+001E`. GeoJSON features whose `geometry` is `null` have no
-/// location and are skipped with a warning.
+/// location and are skipped with a warning. A property that holds an array or an
+/// object becomes a string with its JSON, such as `["a","b"]`, because vector
+/// tiles can't store either.
 ///
 /// Input must be **EPSG:4326 lon/lat in degrees, longitude first** —
 /// reprojection is not performed. Coordinates outside that range are refused,
