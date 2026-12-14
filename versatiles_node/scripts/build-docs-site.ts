@@ -62,6 +62,9 @@ const SHARED_OPTIONS: Partial<TypeDocOptions> = {
 	searchInComments: true,
 	searchInDocuments: true,
 	ignoredHighlightLanguages: ['vpl', 'mermaid'],
+	// No "Member Visibility" checkboxes: no member of the Node.js API is protected,
+	// inherited or external, and the other sections have no members at all.
+	visibilityFilters: {},
 	markdownItLoader: keepCodeInHeadings,
 	// Absolute, because TypeDoc writes them unchanged into pages of every depth.
 	navigationLinks: {
