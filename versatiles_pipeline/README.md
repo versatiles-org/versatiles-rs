@@ -506,6 +506,45 @@ There is no line at a height of 0, unless `zero_line` asks for one. On land near
 
 Lines meet exactly at the edges of the tiles, and run on for one pixel beyond them. Transparent pixels have no height, as in the tiles of `from_gdal_dem`, so lines end where the data does. A tile without any lines is left out. The tiles are read in chunks, as by `dem_hillshade`.
 
+These MapLibre layers draw the major lines thicker and write their height on them. Contour lines are jagged, and MapLibre leaves out a label where the line bends too much below it. With the defaults of `symbol-spacing` and `text-max-angle` about half of the labels or more go missing, so both are set here. The font has to be one that the `glyphs` of the style offer:
+
+```json
+[
+  {
+    "id": "contour-lines",
+    "type": "line",
+    "source": "contours",
+    "source-layer": "contours",
+    "paint": {
+      "line-color": "#8a4b1c",
+      "line-opacity": 0.6,
+      "line-width": ["case", [">=", ["get", "level"], 1], 1.3, 0.6]
+    }
+  },
+  {
+    "id": "contour-labels",
+    "type": "symbol",
+    "source": "contours",
+    "source-layer": "contours",
+    "filter": [">=", ["get", "level"], 1],
+    "layout": {
+      "symbol-placement": "line",
+      "symbol-spacing": ["step", ["zoom"], 100, 13, 250],
+      "text-field": ["concat", ["get", "ele"], " m"],
+      "text-font": ["noto_sans_bold"],
+      "text-max-angle": 70,
+      "text-padding": 20,
+      "text-size": 12
+    },
+    "paint": {
+      "text-color": "#6b3710",
+      "text-halo-color": "#ffffff",
+      "text-halo-width": 2
+    }
+  }
+]
+```
+
 ### Parameters
 
 - _`intervals`: zoom:minor/major,... (optional)_ - Spacing. Defaults to `4:1000/1000,9:500/1000,10:200/1000,12:100/500,13:50/250,14:20/100,15:10/50`.
