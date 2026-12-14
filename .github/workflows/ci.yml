@@ -309,6 +309,12 @@ jobs:
         working-directory: ./versatiles_node
         run: npm run test:examples
 
+      # docs.yml builds and publishes the site on release tags only, so without
+      # this a dead link or a broken page would first show up during a release.
+      - name: Build documentation site
+        working-directory: ./versatiles_node
+        run: npm run docs:generate
+
       # The two checks below need Node.js but not the bindings. They live here
       # because this job already has Node.js and, through the lockfile, the
       # pinned Prettier; scripts/check.sh runs them too.

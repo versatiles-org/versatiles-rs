@@ -2,7 +2,8 @@
 # Run all Node.js quality checks for the versatiles_node package.
 #
 # Steps (in order): npm install (if needed), debug build, TypeScript typecheck,
-# ESLint, Vitest unit tests, example tests, Prettier format check.
+# ESLint, Vitest unit tests, example tests, documentation site, Prettier format
+# check.
 # Skips silently if the versatiles_node directory does not exist.
 
 cd "$(dirname "$0")/.."
@@ -70,6 +71,14 @@ echo "npm run test:examples"
 result=$(npm run test:examples 2>&1)
 if [ $? -ne 0 ]; then
    echo -e "$result\nERROR DURING: npm run test:examples"
+   exit 1
+fi
+
+# Documentation site
+echo "npm run docs:generate"
+result=$(npm run docs:generate 2>&1)
+if [ $? -ne 0 ]; then
+   echo -e "$result\nERROR DURING: npm run docs:generate"
    exit 1
 fi
 

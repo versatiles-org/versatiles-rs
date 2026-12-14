@@ -72,6 +72,7 @@ npm run lint
 npm run format:check
 npm run test
 npm run test:examples
+npm run docs:generate  # the site on versatiles.org/versatiles-rs, not on Windows
 ```
 
 Regenerate after a change:
