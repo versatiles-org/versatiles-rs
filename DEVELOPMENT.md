@@ -383,10 +383,10 @@ Separate workflows: `codeql.yml` (CodeQL for Rust and Actions, weekly and on
 `main`), `docs.yml`, and `release.yml`.
 
 `docs.yml` publishes <https://versatiles.org/versatiles-rs/> with every release:
-an overview, the VPL reference (`versatiles_pipeline/README.md`) and the Node.js
-documentation. `npm run docs:generate` in `versatiles_node/` builds the same site
-in `versatiles_node/docs/`, and `scripts/build-docs-site.ts` there lists its
-sections.
+an overview, the VPL reference (`versatiles_pipeline/README.md`, split into one
+page per operation) and the Node.js documentation. `npm run docs:generate` in
+`versatiles_node/` builds the same site in `versatiles_node/docs/`, and
+`scripts/build-docs-site.ts` there lists its sections.
 
 ### Testing CI Locally
 

@@ -9,54 +9,51 @@
  * To add a section, add it to `SECTIONS` and to `docs-overview.md`.
  */
 
-import { Application, JSX, type TypeDocOptions } from 'typedoc';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { Application, type TypeDocOptions } from 'typedoc';
+import { splitVplReference } from './split-vpl-reference.js';
 
 const SITE_URL = 'https://versatiles.org/versatiles-rs';
 
-interface Section {
-	options: Partial<TypeDocOptions>;
-	/** Deepest heading level listed under "On This Page". All levels if omitted. */
-	tocDepth?: number;
-}
+// Generated from the operations themselves, and CI fails if it is stale.
+const VPL_REFERENCE = '../versatiles_pipeline/README.md';
+const vplFolder = mkdtempSync(join(tmpdir(), 'versatiles-vpl-'));
+const vplPages = splitVplReference(VPL_REFERENCE, vplFolder);
 
 // The overview has to come first: TypeDoc empties a section's output folder
 // before writing to it, and the overview's folder contains all the others.
-const SECTIONS: Section[] = [
+const SECTIONS: Partial<TypeDocOptions>[] = [
 	{
-		options: {
-			name: 'VersaTiles Reference',
-			entryPoints: [],
-			readme: 'scripts/docs-overview.md',
-			out: 'docs',
-		},
+		name: 'VersaTiles Reference',
+		entryPoints: [],
+		readme: 'scripts/docs-overview.md',
+		out: 'docs',
 	},
 	{
-		options: {
-			name: 'VersaTiles VPL',
-			entryPoints: [],
-			// Generated from the operations themselves, and CI fails if it is stale.
-			readme: '../versatiles_pipeline/README.md',
-			out: 'docs/vpl',
-		},
-		// One entry per operation, without the "Parameters" below each of them.
-		tocDepth: 2,
+		name: 'VersaTiles VPL',
+		entryPoints: [],
+		readme: vplPages.index,
+		projectDocuments: vplPages.operations,
+		// Puts an operation at `vpl/<name>.html` instead of `vpl/documents/<name>.html`.
+		router: 'structure',
+		out: 'docs/vpl',
 	},
 	{
-		options: {
-			name: 'VersaTiles Node.js',
-			entryPoints: ['./index.d.ts'],
-			readme: 'README.md',
-			out: 'docs/node',
-			exclude: ['**/node_modules/**', '**/*.test.ts'],
-			excludePrivate: true,
-			excludeProtected: false,
-			excludeInternal: true,
-			categorizeByGroup: true,
-			sort: ['source-order'],
-			kindSortOrder: ['Class', 'Interface', 'Function', 'TypeAlias', 'Enum'],
-			navigation: { includeCategories: true, includeGroups: true },
-			groupOrder: ['Classes', 'Interfaces', 'Type Aliases', 'Functions'],
-		},
+		name: 'VersaTiles Node.js',
+		entryPoints: ['./index.d.ts'],
+		readme: 'README.md',
+		out: 'docs/node',
+		exclude: ['**/node_modules/**', '**/*.test.ts'],
+		excludePrivate: true,
+		excludeProtected: false,
+		excludeInternal: true,
+		categorizeByGroup: true,
+		sort: ['source-order'],
+		kindSortOrder: ['Class', 'Interface', 'Function', 'TypeAlias', 'Enum'],
+		navigation: { includeCategories: true, includeGroups: true },
+		groupOrder: ['Classes', 'Interfaces', 'Type Aliases', 'Functions'],
 	},
 ];
 
@@ -119,18 +116,8 @@ function keepCodeInHeadings(parser: MarkdownParser): void {
 	});
 }
 
-async function buildSection({ options, tocDepth }: Section): Promise<void> {
+async function buildSection(options: Partial<TypeDocOptions>): Promise<void> {
 	const app = await Application.bootstrapWithPlugins({ ...SHARED_OPTIONS, ...options });
-
-	if (tocDepth !== undefined) {
-		// Runs after the content has been rendered and before the list is.
-		app.renderer.hooks.on('pageSidebar.begin', ({ page }) => {
-			for (const section of page.pageSections) {
-				section.headings = section.headings.filter(({ level }) => level === undefined || level <= tocDepth);
-			}
-			return JSX.createElement(JSX.Fragment, null);
-		});
-	}
 
 	const project = await app.convert();
 	if (project) {
@@ -144,6 +131,10 @@ async function buildSection({ options, tocDepth }: Section): Promise<void> {
 	}
 }
 
-for (const section of SECTIONS) {
-	await buildSection(section);
+try {
+	for (const section of SECTIONS) {
+		await buildSection(section);
+	}
+} finally {
+	rmSync(vplFolder, { recursive: true });
 }

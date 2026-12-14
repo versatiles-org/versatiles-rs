@@ -6,7 +6,7 @@ New to VersaTiles? Start with the guides on [docs.versatiles.org](https://docs.v
 
 The [VPL reference](https://versatiles.org/versatiles-rs/vpl/) describes the VersaTiles Pipeline Language and every operation with its parameters.
 
-Each operation can be linked by its name, for example [`…/vpl/#dem_hillshade`](https://versatiles.org/versatiles-rs/vpl/#dem_hillshade). The same text is built into the command line tool: `versatiles help pipeline`.
+Each operation has its own page, for example [`dem_hillshade`](https://versatiles.org/versatiles-rs/vpl/dem_hillshade.html). The same text is built into the command line tool: `versatiles help pipeline`.
 
 ## Node.js
 
