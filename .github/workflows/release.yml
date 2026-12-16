@@ -1172,3 +1172,21 @@ jobs:
         run: |
           echo "Triggering Homebrew formula update for stable version"
           gh workflow run update_formula.yml --repo versatiles-org/homebrew-versatiles --ref main
+
+  # Thanks the Partner sponsors in the release notes, as the Partner tier
+  # promises. A job of its own after `finish-release`, so it can never hold back
+  # the release, its packages or the Docker and Homebrew updates. Without
+  # Partners it changes nothing. See
+  # https://github.com/versatiles-org/.github/tree/main/actions/thank-partners
+  thank-partners:
+    name: Thank Partner sponsors
+    permissions:
+      contents: write # edits the release notes
+    needs:
+      - prepare
+      - finish-release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: versatiles-org/.github/actions/thank-partners@79575507f111b22f54c5968d2418e95e63b3ba98 # main
+        with:
+          tag: ${{ needs.prepare.outputs.tag }}
