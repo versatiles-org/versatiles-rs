@@ -75,6 +75,8 @@ env:
   # dependencies. All at 0 made those tests seven times slower, so the Windows
   # and musl jobs, which once used it, took 6–9 minutes to run their tests. The
   # cached dependencies are the same as before, so the cache did not grow.
+  # The jobs without a cache set their own: musl all at 0, the ARM jobs all
+  # at 1.
   CARGO_PROFILE_DEV_OPT_LEVEL: "0"
   CARGO_PROFILE_TEST_OPT_LEVEL: "0"
 
@@ -574,6 +576,12 @@ jobs:
     # written at the end of every run and never read has its creation as its
     # access time. It was saved and evicted, every run, forever. Not caching
     # this job also returns ~1 GB of pressure to a budget that has none to spare.
+    #
+    # Without a cache, the dependencies are built every run, so here they are
+    # unoptimised too, with the `--config` flags below: built at opt-level 1,
+    # they took the job from 13 to 29 minutes, mostly in the build, against
+    # tests that run slower unoptimised. Both steps need the same flags, or the
+    # second builds everything again.
     if: github.ref == 'refs/heads/main'
     steps:
       # Before checkout so actions/checkout has git. No OpenSSL packages:
@@ -585,10 +593,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Build tests
-        run: cargo test --workspace --no-run
+        run: cargo test --workspace --no-run --config 'profile.dev.package."*".opt-level=0' --config 'profile.test.package."*".opt-level=0'
 
       - name: Run tests
-        run: cargo test --workspace
+        run: cargo test --workspace --config 'profile.dev.package."*".opt-level=0' --config 'profile.test.package."*".opt-level=0'
 
   # ============================================================================
   # Linux ARM: Test
@@ -599,6 +607,13 @@ jobs:
   linux-arm-test:
     name: "Linux ARM: Test"
     runs-on: ubuntu-24.04-arm
+    # All at opt-level 1, as in Cargo.toml. The split set for the whole
+    # workflow pays off where the dependencies come from the cache; here they
+    # are built every run, and with our crates unoptimised as well, the tests
+    # took twice as long and the job 1–3 minutes more.
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -812,6 +827,11 @@ jobs:
     name: "Windows ARM: Test"
     runs-on: windows-11-arm
     if: github.ref == 'refs/heads/main'
+    # All at opt-level 1, for the same reason as in "Linux ARM: Test": without
+    # a cache, the split took this job from 12–16 to 20 minutes.
+    env:
+      CARGO_PROFILE_DEV_OPT_LEVEL: "1"
+      CARGO_PROFILE_TEST_OPT_LEVEL: "1"
     steps:
       - name: Configure Git
         shell: bash
