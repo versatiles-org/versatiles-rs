@@ -28,11 +28,7 @@ use versatiles_core::{
 };
 use versatiles_image::DynamicImage;
 
-use super::{
-	mask::Mask,
-	region::{FillRegion, union_of},
-	scale::Scaling,
-};
+use super::{mask::Mask, region::FillRegion, scale::Scaling};
 
 /// A request for more tiles than this along one edge is answered box by box,
 /// so that what has to be remembered about a box stays small.
@@ -186,11 +182,7 @@ impl FillOverscale {
 		let content = operation.content_of_lowest_levels().await?;
 		let fill = FillRegion::new(&operation.native, &content, bounds.as_ref(), level_min, level_max)?;
 
-		let mut advertised = operation.native.as_ref().clone();
-		for level in level_min.saturating_add(1)..=level_max {
-			let cover = union_of(advertised.level_ref(level), fill.cover(level)?)?;
-			advertised.set_level(cover);
-		}
+		let (advertised, created) = fill.advertised(&operation.native)?;
 		operation.fill = Arc::new(fill);
 		operation.metadata.set_tile_pyramid(advertised);
 		operation.metadata.update_tilejson(&mut operation.tilejson);
@@ -198,8 +190,8 @@ impl FillOverscale {
 		// Where tiles are created follows from the source's metadata, not from
 		// a parameter, so say what was read from it.
 		log::info!(
-			"{name}: creating missing tiles at levels {}-{level_max} from levels {level_min}-{level_top}, scaled as {}, inside {}{}",
-			level_min.saturating_add(1),
+			"{name}: creating {} from levels {level_min}-{level_top}, scaled as {}, inside {}{}",
+			describe_created(&created, level_top),
 			match scaling {
 				Scaling::Color => "color",
 				Scaling::Elevation => "elevation",
@@ -705,6 +697,76 @@ impl TileSource for FillOverscale {
 			.flat_map(stream::iter);
 		Ok(TileStream::from_stream(Box::pin(coords)))
 	}
+}
+
+/// What the log line says is created, from the count per level that
+/// [`FillRegion::advertised`] gives: the levels above `level_top`, the
+/// source's highest, apart from the holes below it, which the source has
+/// nearly all tiles of. "Up to", because whether a tile is created is decided
+/// by the tile below it, and an empty one creates nothing.
+fn describe_created(created: &[(u8, u64)], level_top: u8) -> String {
+	let part = |above: bool, what: &str| {
+		let levels: Vec<(u8, u64)> = created
+			.iter()
+			.copied()
+			.filter(|&(level, count)| (level > level_top) == above && count > 0)
+			.collect();
+		let total: u64 = levels.iter().map(|&(_, count)| count).sum();
+		(total > 0).then(|| {
+			let levels: Vec<u8> = levels.iter().map(|&(level, _)| level).collect();
+			format!("up to {} {what} at {}", group_digits(total), describe_levels(&levels))
+		})
+	};
+	let parts: Vec<String> = [part(true, "tiles"), part(false, "missing tiles")]
+		.into_iter()
+		.flatten()
+		.collect();
+	if parts.is_empty() {
+		String::from("no tiles")
+	} else {
+		parts.join(" and ")
+	}
+}
+
+/// `levels`, sorted, as "level 5", "levels 5-7", or "levels 3, 5-7".
+fn describe_levels(levels: &[u8]) -> String {
+	let mut runs: Vec<(u8, u8)> = Vec::new();
+	for &level in levels {
+		match runs.last_mut() {
+			Some((_, last)) if last.checked_add(1) == Some(level) => *last = level,
+			_ => runs.push((level, level)),
+		}
+	}
+	let text = runs
+		.iter()
+		.map(|&(first, last)| {
+			if first == last {
+				first.to_string()
+			} else {
+				format!("{first}-{last}")
+			}
+		})
+		.collect::<Vec<_>>()
+		.join(", ");
+	if levels.len() == 1 {
+		format!("level {text}")
+	} else {
+		format!("levels {text}")
+	}
+}
+
+/// `value` with an underscore between groups of three digits, as the
+/// converter's tile count limit writes it.
+fn group_digits(value: u64) -> String {
+	let digits = value.to_string();
+	let mut out = String::with_capacity(digits.len() * 4 / 3);
+	for (i, c) in digits.chars().enumerate() {
+		if i > 0 && (digits.len() - i).is_multiple_of(3) {
+			out.push('_');
+		}
+		out.push(c);
+	}
+	out
 }
 
 #[cfg(test)]
@@ -1296,5 +1358,45 @@ mod tests {
 		assert_eq!(tiles.len(), 16);
 		assert!(op.tile(&coord(2, 3, 3)).await?.is_some());
 		Ok(())
+	}
+
+	// --- what the log line says ---
+
+	/// The issue's case: Mapterhorn with levels 0-12 complete, up to level 14.
+	#[test]
+	fn a_complete_source_is_described_by_the_levels_above_it() {
+		let mut created: Vec<(u8, u64)> = (1..=12).map(|level| (level, 0)).collect();
+		created.extend([(13, 1 << 26), (14, 1 << 28)]);
+		assert_eq!(
+			describe_created(&created, 12),
+			"up to 335_544_320 tiles at levels 13-14"
+		);
+	}
+
+	#[test]
+	fn holes_are_described_apart_from_the_levels_above() {
+		let created = [(1, 0), (2, 0), (3, 60), (4, 0), (5, 2), (6, 1_144), (7, 4_096)];
+		assert_eq!(
+			describe_created(&created, 6),
+			"up to 4_096 tiles at level 7 and up to 1_206 missing tiles at levels 3, 5-6"
+		);
+	}
+
+	#[test]
+	fn holes_alone_and_nothing_at_all_are_described() {
+		assert_eq!(
+			describe_created(&[(1, 0), (2, 5)], 4),
+			"up to 5 missing tiles at level 2"
+		);
+		assert_eq!(describe_created(&[(1, 0), (2, 0)], 2), "no tiles");
+		assert_eq!(describe_created(&[], 0), "no tiles");
+	}
+
+	#[test]
+	fn digits_are_grouped_by_three() {
+		assert_eq!(group_digits(0), "0");
+		assert_eq!(group_digits(999), "999");
+		assert_eq!(group_digits(1_000), "1_000");
+		assert_eq!(group_digits(335_544_320), "335_544_320");
 	}
 }

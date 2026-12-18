@@ -193,6 +193,39 @@ impl FillRegion {
 	}
 }
 
+impl FillRegion {
+	/// The pyramid the operation advertises, `native` with the region added,
+	/// and per level from `level_min + 1` to `level_max`, how many tiles may be
+	/// created there: the tiles of the region the source does not have.
+	///
+	/// The counts take what [`cover`](Self::cover) gives, so where that is
+	/// more than is created, they are too. No set operation runs at a level
+	/// the source has no tiles at, nor where it has every tile of the region:
+	/// a difference is a quadtree, and one cut to bounds high above the
+	/// source has a node for every tile along them.
+	///
+	/// # Errors
+	/// Returns an error if a cover cannot be built.
+	pub(super) fn advertised(&self, native: &TilePyramid) -> Result<(TilePyramid, Vec<(u8, u64)>)> {
+		let mut pyramid = native.clone();
+		let mut created = Vec::new();
+		for level in self.level_min.saturating_add(1)..=self.level_max {
+			let region = self.cover(level)?;
+			let tiles = native.level_ref(level);
+			let count = if tiles.is_empty() {
+				region.count_tiles()
+			} else if tiles.includes_cover(&region) {
+				0
+			} else {
+				region.difference(tiles)?.count_tiles()
+			};
+			created.push((level, count));
+			pyramid.set_level(union_of(tiles, region)?);
+		}
+		Ok((pyramid, created))
+	}
+}
+
 /// The union of `a` and `b`, kept a rectangle where one of them takes in the
 /// other: [`TileCover::union`] always gives a quadtree, and a quadtree of a
 /// rectangle whose edges do not lie on tile edges is as large as those edges
@@ -200,7 +233,7 @@ impl FillRegion {
 ///
 /// # Errors
 /// Returns an error if the covers are at different levels.
-pub(super) fn union_of(a: &TileCover, b: TileCover) -> Result<TileCover> {
+fn union_of(a: &TileCover, b: TileCover) -> Result<TileCover> {
 	if b.is_empty() || a.includes_cover(&b) {
 		return Ok(a.clone());
 	}
@@ -293,6 +326,53 @@ mod tests {
 		);
 		let tile = TileBBox::from_min_and_max(20, 1 << 18, 1 << 18, (2 << 18) - 1, (2 << 18) - 1)?;
 		assert_eq!(cover, TileCover::from(tile));
+		Ok(())
+	}
+
+	/// A source with every tile up to level 2 creates whole levels above it,
+	/// and nothing at the levels it has.
+	#[test]
+	fn a_complete_source_creates_only_the_levels_above_it() -> Result<()> {
+		let native = TilePyramid::new_full_up_to(2);
+		let region = FillRegion::new(&native, &[], None, 0, 4)?;
+
+		let (pyramid, created) = region.advertised(&native)?;
+		assert_eq!(created, [(1, 0), (2, 0), (3, 64), (4, 256)]);
+		assert_eq!(pyramid, TilePyramid::new_full_up_to(4));
+		Ok(())
+	}
+
+	/// Complete up to level 2, then four tiles at level 3 and four at level
+	/// 4: the rest of those two levels are holes.
+	#[test]
+	fn the_holes_of_a_source_are_counted_at_their_levels() -> Result<()> {
+		let mut native = TilePyramid::new_full_up_to(2);
+		native.set_level(TileCover::from(TileBBox::from_min_and_max(3, 2, 2, 3, 3)?));
+		native.set_level(TileCover::from(TileBBox::from_min_and_max(4, 4, 4, 5, 5)?));
+		let region = FillRegion::new(&native, &[], None, 0, 6)?;
+
+		let (pyramid, created) = region.advertised(&native)?;
+		assert_eq!(created, [(1, 0), (2, 0), (3, 60), (4, 252), (5, 1024), (6, 4096)]);
+		assert_eq!(pyramid, TilePyramid::new_full_up_to(6));
+		Ok(())
+	}
+
+	/// The count at levels the source does not have comes from the rectangle,
+	/// not from a quadtree cut to the bounds.
+	#[test]
+	fn thirty_levels_cut_to_crooked_bounds_are_counted() -> Result<()> {
+		let native = TilePyramid::new_full_up_to(0);
+		let region = FillRegion::new(&native, &[], Some(&crooked()), 0, 30)?;
+
+		let (_, created) = region.advertised(&native)?;
+		assert_eq!(created.len(), 30);
+		for (level, count) in created {
+			assert_eq!(
+				count,
+				TileBBox::from_geo_bbox(level, &crooked())?.count_tiles(),
+				"level {level}"
+			);
+		}
 		Ok(())
 	}
 
