@@ -752,6 +752,36 @@ fn dirs_home() -> Result<PathBuf> {
 mod tests {
 	use super::*;
 
+	/// Hetzner's Storage Boxes offer only these ciphers. russh 0.66 made the
+	/// AES ones features, and with them missing the client offered ChaCha20
+	/// alone and every handshake with a Storage Box failed.
+	#[test]
+	fn test_client_offers_the_aes_ciphers() {
+		let offered = client_config(None).preferred.cipher;
+		for name in [
+			russh::cipher::AES_256_GCM,
+			russh::cipher::AES_256_CTR,
+			russh::cipher::AES_192_CTR,
+			russh::cipher::AES_128_CTR,
+		] {
+			assert!(offered.contains(&name), "{name:?} is not offered, only {offered:?}");
+		}
+	}
+
+	/// The Diffie-Hellman key exchanges russh had before 0.66 made them a
+	/// feature, for servers that don't take curve25519.
+	#[test]
+	fn test_client_offers_dh_key_exchange() {
+		let offered = client_config(None).preferred.kex;
+		for name in [
+			russh::kex::DH_GEX_SHA256,
+			russh::kex::DH_G16_SHA512,
+			russh::kex::DH_G14_SHA256,
+		] {
+			assert!(offered.contains(&name), "{name:?} is not offered, only {offered:?}");
+		}
+	}
+
 	#[test]
 	fn test_remote_path() {
 		let url = Url::parse("sftp://host/data/tiles.versatiles").unwrap();
