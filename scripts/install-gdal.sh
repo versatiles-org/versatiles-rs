@@ -10,15 +10,16 @@
 #   ./scripts/install-gdal.sh [--testing]
 #
 # Options:
-#   --testing   On Debian stable, add the testing repo and install GDAL
-#               (+ its dependencies) from there. This may upgrade core
+#   --testing   On Debian stable, add the testing repo and install the GDAL
+#               version it has (+ its dependencies) from there, or fail
+#               without falling back to stable. This may upgrade core
 #               system libraries (libc, libstdc++, etc.) to testing
 #               versions. Safe for CI containers; use with care on
 #               persistent dev machines.
 #
-# The script tries to install GDAL GDAL_PREFERRED first. If that version is
-# not available, it falls back to whatever the package manager provides and
-# prints a warning instead of failing.
+# Without --testing, the script tries to install GDAL GDAL_PREFERRED first. If
+# that version is not available, it falls back to whatever the package manager
+# provides and prints a warning instead of failing.
 set -euo pipefail
 
 # ── GDAL versions ──
@@ -65,18 +66,22 @@ install_debian() {
 
   sudo apt-get update
 
-  # Try preferred version first
   if [[ "$USE_TESTING" == "1" ]]; then
-    # Use -t testing so apt resolves the full dependency tree from testing
-    info "Installing GDAL ${GDAL_PREFERRED}.* from testing (including dependencies)…"
-    if sudo apt-get install -y -t testing "libgdal-dev=${GDAL_PREFERRED}.*" "gdal-bin=${GDAL_PREFERRED}.*" libclang-dev 2>/dev/null; then
-      return 0
-    fi
-  else
-    info "Trying to install GDAL ${GDAL_PREFERRED}.* via apt…"
-    if sudo apt-get install -y "libgdal-dev=${GDAL_PREFERRED}.*" "gdal-bin=${GDAL_PREFERRED}.*" libclang-dev 2>/dev/null; then
-      return 0
-    fi
+    # Whatever version testing has, without pinning GDAL_PREFERRED: testing
+    # moves on, and a pin it no longer matches made the install fall back to
+    # the old stable GDAL. `-t testing` makes apt resolve the whole dependency
+    # tree from testing. A failure stops here instead of falling back, because
+    # whoever asked for testing wants a newer GDAL than stable has.
+    info "Installing GDAL from testing (including dependencies)…"
+    sudo apt-get install -y -t testing libgdal-dev gdal-bin libclang-dev \
+      || die "Installing GDAL from Debian testing failed."
+    return 0
+  fi
+
+  # Try preferred version first
+  info "Trying to install GDAL ${GDAL_PREFERRED}.* via apt…"
+  if sudo apt-get install -y "libgdal-dev=${GDAL_PREFERRED}.*" "gdal-bin=${GDAL_PREFERRED}.*" libclang-dev 2>/dev/null; then
+    return 0
   fi
 
   # Fall back to whatever is available
@@ -137,6 +142,11 @@ MAJOR="$(echo "$GDAL_VERSION" | cut -d. -f1)"
 MINOR="$(echo "$GDAL_VERSION" | cut -d. -f2)"
 if [[ "$MAJOR" -lt "$GDAL_MIN_MAJOR" ]] || { [[ "$MAJOR" -eq "$GDAL_MIN_MAJOR" ]] && [[ "$MINOR" -lt "$GDAL_MIN_MINOR" ]]; }; then
   die "GDAL >= ${GDAL_MIN_MAJOR}.${GDAL_MIN_MINOR} required, but got ${GDAL_VERSION}."
+fi
+
+if [[ "$USE_TESTING" == "1" ]]; then
+  ok "GDAL installed from testing (${GDAL_VERSION})"
+  exit 0
 fi
 
 case "$GDAL_VERSION" in

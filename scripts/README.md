@@ -141,8 +141,9 @@ Defaults to `versatiles` on `PATH`. Used inside Docker image builds to verify th
 ./scripts/install-gdal.sh [--testing]
 ```
 
-`--testing` installs GDAL from the Debian testing repository (Debian stable only;
-on Ubuntu it is ignored with a warning).
+`--testing` installs whatever GDAL version the Debian testing repository has
+(Debian stable only; on Ubuntu it is ignored with a warning). If that fails, the
+script stops instead of falling back to the GDAL of Debian stable.
 
 ### `install-unix.sh`
 
