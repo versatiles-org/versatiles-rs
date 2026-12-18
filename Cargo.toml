@@ -144,6 +144,19 @@ opt-level = 1
 lto = false
 incremental = true
 
+# Dependencies stay at opt-level 1 even where CI sets the workspace crates to 0.
+# This changes nothing locally, where everything is at 1 already. In CI, the
+# slow tests spend their time in dependencies such as the image codecs, and the
+# dependencies come from the cache, so this split is the fastest in both cases.
+# Measured for `cargo test --workspace --features gdal` (build with cache hit,
+# then test run): all at 1 185 s + 33 s, all at 0 152 s + 246 s, this split
+# 152 s + 42 s. "*" matches only crates outside the workspace.
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.test.package."*"]
+opt-level = 1
+
 [profile.release]
 opt-level = 3
 debug = false
