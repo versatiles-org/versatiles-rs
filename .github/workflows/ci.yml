@@ -294,9 +294,12 @@ jobs:
           path: ${{ steps.npm-dir.outputs.path }}
           key: ${{ steps.npm-cache.outputs.cache-primary-key }}
 
+      # The debug build, as on Windows: the tests take seconds either way, and
+      # the release build's fat LTO on one codegen unit took 8–10 minutes. The
+      # release workflow builds the bindings that are published.
       - name: Build package
         working-directory: ./versatiles_node
-        run: npm run build
+        run: npm run build:debug
 
       - name: Check types
         working-directory: ./versatiles_node

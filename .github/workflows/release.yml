@@ -799,9 +799,16 @@ jobs:
           fi
           echo "Native binding copied for build"
 
+      # Only the generated JavaScript and type definitions are kept, and the
+      # native binding built here is removed below, so our crates are built
+      # without optimisation or debuginfo. Dependencies stay at opt-level 1, see
+      # `[profile.dev.package."*"]` in Cargo.toml.
       - name: Build JavaScript wrappers
         if: env.PUBLISH_ENABLED == 'true'
         working-directory: ./versatiles_node
+        env:
+          CARGO_PROFILE_DEV_OPT_LEVEL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
         run: |
           echo "Building index.cjs and index.js..."
           npm run build:debug
