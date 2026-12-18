@@ -50,6 +50,13 @@ concurrency:
 #
 # If `dev` ever becomes the repository's default branch, flip these refs with
 # it; the rule is "the default branch writes", not "main writes".
+#
+# The key of `Swatinem/rust-cache` changes with the dependencies, the
+# toolchain and a job's `CARGO_*` variables, but not with the `[profile]`
+# sections of Cargo.toml. After a profile change there, a job whose variables
+# stayed the same finds its old entry as a full match, builds everything again,
+# and never saves, because the key matched. Change its `shared-key` with the
+# profile.
 
 permissions:
   contents: read
@@ -688,7 +695,9 @@ jobs:
       - name: Cache Rust
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          shared-key: "windows-test"
+          # "-2" since the dependencies moved to opt-level 1 in Cargo.toml.
+          # This job's key did not change with them, see "Cache policy" above.
+          shared-key: "windows-test-2"
           cache-targets: true
           cache-on-failure: false
           cache-bin: false
