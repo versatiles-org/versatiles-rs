@@ -16,18 +16,20 @@
 
 pub(crate) mod blur_function;
 pub(crate) mod mask_geometry;
+pub(crate) mod mask_unit;
 
 use anyhow::{Result, bail};
 use blur_function::BlurFunction;
 use mask_geometry::{MaskGeometry, TileClassification};
+use mask_unit::MaskUnit;
 use versatiles_container::{Tile, TileSource, TileSourceMetadata};
-use versatiles_core::{MAX_ZOOM_LEVEL, TileBBox, TileCoord, TileFormat, TilePyramid};
+use versatiles_core::{MAX_ZOOM_LEVEL, TileBBox, TileCoord, TileFormat, TilePyramid, WORLD_SIZE};
 use versatiles_derive::context;
 use versatiles_image::DynamicImage;
 
 use crate::{
 	PipelineFactory,
-	helpers::{by_zoom::MetersByZoom, location::FileLocation},
+	helpers::{by_zoom::DistanceByZoom, location::FileLocation, source_tile_size::source_tile_size},
 	operations::transform::TileTransform,
 	vpl::VPLNode,
 };
@@ -53,14 +55,25 @@ use crate::{
 /// Overlapping polygons in the GeoJSON are merged first, so an area covered
 /// twice stays inside.
 ///
-/// A distance in meters looks different at every zoom level: a fade that looks
-/// right at one is invisible or far too wide at another. So `buffer` and `blur`
-/// take a list per zoom level as well as a single number, written as `quality`
-/// in `raster_format`, where each `zoom:value` applies from that zoom level
-/// upwards:
+/// `buffer` and `blur` are given in `unit`. `meters`, `km` and `miles` are
+/// distances on the ground. Web Mercator stretches the map towards the poles,
+/// so there such a distance covers more pixels than at the equator: twice as
+/// many at 60°. `px` are pixels of the tiles, the same at every latitude and
+/// every zoom level. A fade over the 8 pixels inside a coast is the same at
+/// every zoom level, too:
 ///
 /// ```vpl
-/// from_container filename="satellite.versatiles" | raster_mask geojson="land.geojson" buffer="0:-2446,8:1500,11:4000" blur="0:2446,8:1500,11:4000"
+/// from_container filename="satellite.versatiles" | raster_mask geojson="land.geojson" buffer=-4 blur=4 unit=px
+/// ```
+///
+/// A distance on the ground looks different at every zoom level: a fade that
+/// looks right at one is invisible or far too wide at another. So `buffer` and
+/// `blur` take a list per zoom level as well as a single number, written as
+/// `quality` in `raster_format`, where each `zoom:value` applies from that zoom
+/// level upwards:
+///
+/// ```vpl
+/// from_container filename="satellite.versatiles" | raster_mask geojson="land.geojson" buffer="0:-2,8:1.5,11:4" blur="0:2,8:1.5,11:4" unit=km
 /// ```
 ///
 /// Below the first zoom level of a list, the value is `0`. All zoom levels
@@ -70,12 +83,15 @@ struct Args {
 	/// EPSG:4326 lon/lat degrees.
 	#[vpl(accepts = "geojson, json")]
 	geojson: FileLocation,
-	/// Meters by which to grow the mask, or shrink it when negative, also per zoom level. Defaults to `0`.
+	/// How far to grow the mask, or shrink it if negative, in `unit`, also per zoom level. Defaults to `0`.
 	#[vpl(default = "0")]
-	buffer: Option<MetersByZoom>,
-	/// Width in meters of the soft transition at the mask edge, also per zoom level. Defaults to `0`.
+	buffer: Option<DistanceByZoom>,
+	/// Width of the soft transition at the mask edge, in `unit`, also per zoom level. Defaults to `0`.
 	#[vpl(default = "0")]
-	blur: Option<MetersByZoom>,
+	blur: Option<DistanceByZoom>,
+	/// Unit of `buffer` and `blur`: a distance on the ground, or pixels of the tiles. Defaults to `meters`.
+	#[vpl(default = "meters")]
+	unit: Option<MaskUnit>,
 	/// Falloff curve across the `blur` band. Defaults to `linear`.
 	#[vpl(default = "linear")]
 	blur_function: Option<BlurFunction>,
@@ -124,12 +140,30 @@ impl Operation {
 		// A relative path is resolved against the VPL file.
 		let geojson = args.geojson.read_all(factory).await?;
 
+		// A pixel is a length in Web Mercator meters that halves with every
+		// zoom level, and it depends on the size of the tiles.
+		let unit = args.unit.unwrap_or_default();
+		let tile_size = match unit.meters() {
+			Some(_) => None,
+			None => Some(source_tile_size(source).await?.context(
+				"unit=px needs the tile size of the source, which it does not declare and which could not be measured on a tile",
+			)?),
+		};
+
 		let mask = MaskGeometry::from_geojson(geojson.as_slice(), 0.0, 0.0, blur_function)
 			.with_context(|| format!("reading the mask {}", args.geojson))?
-			.inverted(args.invert.unwrap_or(false));
+			.inverted(args.invert.unwrap_or(false))
+			.measured_on_ground(unit.meters().is_some());
 		let masks: Vec<MaskGeometry> = (0..=MAX_ZOOM_LEVEL)
 			.map(|level| {
-				let at = |value: Option<&MetersByZoom>| value.and_then(|v| v.at(level)).unwrap_or(0.0);
+				// What one of the unit is in the meters of the mask: on the
+				// ground, or in Web Mercator for pixels.
+				let factor = match (unit.meters(), tile_size) {
+					(Some(meters), _) => meters,
+					(None, Some(size)) => WORLD_SIZE / f64::from(1u32 << level) / f64::from(size.size()),
+					(None, None) => unreachable!("the tile size is known for pixels"),
+				};
+				let at = |value: Option<&DistanceByZoom>| value.and_then(|v| v.at(level)).unwrap_or(0.0) * factor;
 				mask.with_edge(at(args.buffer.as_ref()), at(args.blur.as_ref()))
 			})
 			.collect();
@@ -802,6 +836,50 @@ mod tests {
 			wide.level_bbox(8),
 			"the buffers should reach differently far"
 		);
+		Ok(())
+	}
+
+	#[rstest::rstest]
+	#[case("blur=2 unit=km", "blur=2000")]
+	#[case("blur=1 unit=miles", "blur=1609.344")]
+	#[case(
+		"buffer=-3 blur=\"0:1,6:2\" unit=km",
+		"buffer=-3000 blur=\"0:1000,6:2000\" unit=meters"
+	)]
+	#[tokio::test]
+	async fn km_and_miles_are_meters_on_the_ground(#[case] given: &str, #[case] meters: &str) -> Result<()> {
+		let geojson_file = create_test_geojson(); // a square spanning lon/lat 0..10
+		let path = geojson_file.path().display();
+		let vpl = |args: &str| format!("from_debug format=png | raster_mask geojson='{path}' {args}");
+		for level in [5, 7] {
+			let coord = TileCoord::from_geo(10.0, 5.0, level)?;
+			let tile = pixels_at(&vpl(given), coord).await?;
+			assert!(tile.is_some(), "{coord:?}");
+			assert!(tile == pixels_at(&vpl(meters), coord).await?, "{coord:?}");
+		}
+		Ok(())
+	}
+
+	/// With `unit=px`, a blur is the same number of pixels at every zoom level:
+	/// the ramp across the square's eastern edge is `2 × blur` pixels wide.
+	#[tokio::test]
+	async fn pixels_are_the_same_at_every_zoom_level() -> Result<()> {
+		let geojson_file = create_test_geojson(); // a square spanning lon/lat 0..10
+		let path = geojson_file.path().display();
+		// An opaque source, so that every translucent pixel is the mask's.
+		let vpl = format!("from_color color=FF0000 format=png | raster_mask geojson='{path}' blur=8 unit=px");
+		for level in [7, 9, 12] {
+			let coord = TileCoord::from_geo(10.0, 5.0, level)?;
+			let op = PipelineFactory::new_dummy().operation_from_vpl(&vpl).await?;
+			let tiles = op.tile_stream(coord.to_tile_bbox()).await?.to_vec().await;
+			let image = tiles.into_iter().next().expect("a tile").1.into_image()?.into_rgba8();
+			let partial = image.pixels().filter(|p| p.0[3] > 0 && p.0[3] < 255).count();
+			let per_row = partial as f64 / f64::from(image.height());
+			assert!(
+				(14.0..=17.0).contains(&per_row),
+				"level {level}: {per_row} partial pixels per row"
+			);
+		}
 		Ok(())
 	}
 

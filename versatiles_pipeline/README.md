@@ -806,10 +806,16 @@ The mask is not reprojected: coordinates outside the WGS84 range are refused, as
 
 Overlapping polygons in the GeoJSON are merged first, so an area covered twice stays inside.
 
-A distance in meters looks different at every zoom level: a fade that looks right at one is invisible or far too wide at another. So `buffer` and `blur` take a list per zoom level as well as a single number, written as `quality` in `raster_format`, where each `zoom:value` applies from that zoom level upwards:
+`buffer` and `blur` are given in `unit`. `meters`, `km` and `miles` are distances on the ground. Web Mercator stretches the map towards the poles, so there such a distance covers more pixels than at the equator: twice as many at 60°. `px` are pixels of the tiles, the same at every latitude and every zoom level. A fade over the 8 pixels inside a coast is the same at every zoom level, too:
 
 ```vpl
-from_container filename="satellite.versatiles" | raster_mask geojson="land.geojson" buffer="0:-2446,8:1500,11:4000" blur="0:2446,8:1500,11:4000"
+from_container filename="satellite.versatiles" | raster_mask geojson="land.geojson" buffer=-4 blur=4 unit=px
+```
+
+A distance on the ground looks different at every zoom level: a fade that looks right at one is invisible or far too wide at another. So `buffer` and `blur` take a list per zoom level as well as a single number, written as `quality` in `raster_format`, where each `zoom:value` applies from that zoom level upwards:
+
+```vpl
+from_container filename="satellite.versatiles" | raster_mask geojson="land.geojson" buffer="0:-2,8:1.5,11:4" blur="0:2,8:1.5,11:4" unit=km
 ```
 
 Below the first zoom level of a list, the value is `0`. All zoom levels share one copy of the geometry.
@@ -817,8 +823,9 @@ Below the first zoom level of a list, the value is `0`. All zoom levels share on
 ### Parameters
 
 - **`geojson`: path or URL (required)** - Path or URL of a GeoJSON file holding a Polygon or MultiPolygon, in EPSG:4326 lon/lat degrees.
-- _`buffer`: f64 | zoom:f64,... (optional)_ - Meters by which to grow the mask, or shrink it when negative, also per zoom level. Defaults to `0`.
-- _`blur`: f64 | zoom:f64,... (optional)_ - Width in meters of the soft transition at the mask edge, also per zoom level. Defaults to `0`.
+- _`buffer`: f64 | zoom:f64,... (optional)_ - How far to grow the mask, or shrink it if negative, in `unit`, also per zoom level. Defaults to `0`.
+- _`blur`: f64 | zoom:f64,... (optional)_ - Width of the soft transition at the mask edge, in `unit`, also per zoom level. Defaults to `0`.
+- _`unit`: MaskUnit (optional)_ - Values: `meters`, `km`, `miles`, `px`. Unit of `buffer` and `blur`: a distance on the ground, or pixels of the tiles. Defaults to `meters`.
 - _`blur_function`: BlurFunction (optional)_ - Values: `linear`, `cosine`. Falloff curve across the `blur` band. Defaults to `linear`.
 - _`invert`: bool (optional)_ - Whether to keep what lies outside the polygon instead of what lies inside. Defaults to `false`.
 

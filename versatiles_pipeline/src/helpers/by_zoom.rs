@@ -90,11 +90,11 @@ impl<T: ZoomValue> TryFrom<&str> for ByZoom<T> {
 	}
 }
 
-/// A distance in meters per zoom level, as `raster_mask` takes `buffer` and
-/// `blur`.
-pub type MetersByZoom = ByZoom<f64>;
+/// A distance per zoom level, as `raster_mask` takes `buffer` and `blur`, in
+/// whichever unit its `unit` says.
+pub type DistanceByZoom = ByZoom<f64>;
 
-impl MetersByZoom {
+impl DistanceByZoom {
 	/// The range of each value, for a form to offer: any number.
 	#[must_use]
 	pub fn bounds() -> Bounds {
@@ -106,8 +106,8 @@ impl MetersByZoom {
 mod tests {
 	use super::*;
 
-	fn meters(text: &str) -> MetersByZoom {
-		MetersByZoom::try_from(text).unwrap()
+	fn meters(text: &str) -> DistanceByZoom {
+		DistanceByZoom::try_from(text).unwrap()
 	}
 
 	#[test]
@@ -154,7 +154,7 @@ mod tests {
 	#[test]
 	fn bad_lists_are_refused() {
 		for text in ["", "abc", "0:abc", "32:5", "x:5", "NaN", "0:inf"] {
-			assert!(MetersByZoom::try_from(text).is_err(), "{text:?}");
+			assert!(DistanceByZoom::try_from(text).is_err(), "{text:?}");
 		}
 	}
 

@@ -824,11 +824,11 @@ const TYPE_MAPPINGS: &[TypeMapping] = &[
 	// by an alias, since a generic cannot be named here. The bounds are those
 	// of each value, so a form can still offer a single number.
 	TypeMapping {
-		pattern: "Option<MetersByZoom>",
+		pattern: "Option<DistanceByZoom>",
 		display_name: "f64 | zoom:f64,...",
 		method_name: "property_enum_option",
 		is_required: false,
-		generic_param: Some("MetersByZoom"),
+		generic_param: Some("DistanceByZoom"),
 		generic_param2: None,
 		is_enum: false,
 		has_bounds: true,
@@ -964,6 +964,17 @@ const TYPE_MAPPINGS: &[TypeMapping] = &[
 		method_name: "property_enum_option",
 		is_required: false,
 		generic_param: Some("DemEncoding"),
+		generic_param2: None,
+		is_enum: true,
+		has_bounds: false,
+		parsed_from: ParsedFrom::Str,
+	},
+	TypeMapping {
+		pattern: "Option<MaskUnit>",
+		display_name: "MaskUnit",
+		method_name: "property_enum_option",
+		is_required: false,
+		generic_param: Some("MaskUnit"),
 		generic_param2: None,
 		is_enum: true,
 		has_bounds: false,

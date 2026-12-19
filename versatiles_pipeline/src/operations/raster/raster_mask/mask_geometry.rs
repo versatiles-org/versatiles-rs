@@ -13,7 +13,7 @@ use anyhow::{Result, ensure};
 use geo::{BoundingRect, Orient, orient::Direction, unary_union};
 use geo_types::{Geometry, LineString, MultiPolygon, Polygon};
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
-use versatiles_core::{EARTH_RADIUS, GeoBBox};
+use versatiles_core::{EARTH_RADIUS, GeoBBox, WORLD_SIZE};
 use versatiles_derive::context;
 use versatiles_geometry::{
 	ext::{MercatorExt, ensure_wgs84_degrees},
@@ -146,11 +146,17 @@ pub struct MaskGeometry {
 	/// Bounding box in Mercator meters [x_min, y_min, x_max, y_max]
 	bounds_mercator: [f64; 4],
 
-	/// Buffer distance in meters (positive = expand, negative = shrink)
+	/// Buffer distance in meters (positive = expand, negative = shrink):
+	/// Web Mercator meters, or meters on the ground if `ground` is set.
 	buffer_meters: f64,
 
-	/// Blur distance in meters for edge softening
+	/// Blur distance in meters for edge softening, measured as `buffer_meters`.
 	blur_meters: f64,
+
+	/// Whether `buffer_meters` and `blur_meters` are meters on the ground. Web
+	/// Mercator stretches the map by `1 / cos(latitude)`, so towards the poles
+	/// such a distance is longer in Mercator meters, and covers more pixels.
+	ground: bool,
 
 	/// Blur interpolation function
 	blur_function: BlurFunction,
@@ -173,6 +179,7 @@ impl std::fmt::Debug for MaskGeometry {
 			.field("blur_function", &self.blur_function)
 			.field("outer_threshold", &self.outer_threshold)
 			.field("invert", &self.invert)
+			.field("ground", &self.ground)
 			.field("edge_count", &self.edge_rtree.size())
 			.finish()
 	}
@@ -232,6 +239,7 @@ impl MaskGeometry {
 			blur_function,
 			outer_threshold,
 			invert: false,
+			ground: false,
 		})
 	}
 
@@ -257,8 +265,35 @@ impl MaskGeometry {
 		self
 	}
 
-	/// The same polygons with another buffer and blur, inverted if this mask
-	/// is. The polygons and their index are shared, not copied.
+	/// The same mask with `buffer` and `blur` measured on the ground, when
+	/// `ground` is set, rather than in Web Mercator meters.
+	#[must_use]
+	pub fn measured_on_ground(mut self, ground: bool) -> Self {
+		self.ground = ground;
+		self
+	}
+
+	/// How many Web Mercator meters one meter of `buffer` and `blur` is at the
+	/// Mercator `y`: 1, or `1 / cos(latitude)` if they are measured on the
+	/// ground, which in spherical Mercator is `cosh(y / R)`.
+	fn scale_at(&self, y: f64) -> f64 {
+		if self.ground { (y / EARTH_RADIUS).cosh() } else { 1.0 }
+	}
+
+	/// The smallest and the largest [`scale_at`](Self::scale_at) between the
+	/// Mercator `y_min` and `y_max`.
+	fn scale_range(&self, y_min: f64, y_max: f64) -> (f64, f64) {
+		let nearest = if y_min <= 0.0 && y_max >= 0.0 {
+			0.0
+		} else {
+			y_min.abs().min(y_max.abs())
+		};
+		(self.scale_at(nearest), self.scale_at(y_min.abs().max(y_max.abs())))
+	}
+
+	/// The same polygons with another buffer and blur, inverted and measured
+	/// on the ground if this mask is. The polygons and their index are shared,
+	/// not copied.
 	#[must_use]
 	pub fn with_edge(&self, buffer_meters: f64, blur_meters: f64) -> Self {
 		let mask = Self {
@@ -343,14 +378,16 @@ impl MaskGeometry {
 	pub fn classify_tile(&self, tile_bbox_mercator: [f64; 4]) -> TileClassification {
 		let [tx_min, ty_min, tx_max, ty_max] = tile_bbox_mercator;
 		let [mx_min, my_min, mx_max, my_max] = self.bounds_mercator;
+		// Measured on the ground, buffer and blur reach differently far across
+		// the tile. Each test below takes whichever end of that range makes it
+		// harder to pass, so that no tile is decided that should not be.
+		let (scale_min, scale_max) = self.scale_range(ty_min, ty_max);
+		let widest = |distance: f64| (distance * scale_min).max(distance * scale_max);
 
 		// Quick answer: the tile is far outside the polygon's bounds (accounting for
 		// buffer and blur), which is dropped, or kept when inverted.
-		if tx_max < mx_min - self.outer_threshold
-			|| tx_min > mx_max + self.outer_threshold
-			|| ty_max < my_min - self.outer_threshold
-			|| ty_min > my_max + self.outer_threshold
-		{
+		let reach = widest(self.outer_threshold);
+		if tx_max < mx_min - reach || tx_min > mx_max + reach || ty_max < my_min - reach || ty_min > my_max + reach {
 			return if self.invert {
 				TileClassification::FullyInside
 			} else {
@@ -371,11 +408,12 @@ impl MaskGeometry {
 
 		for corner in &corners {
 			let signed_dist = self.signed_distance(*corner);
+			let blur = self.blur_meters * self.scale_at(corner[1]);
 
-			if signed_dist >= self.blur_meters {
+			if signed_dist >= blur {
 				// Corner is fully opaque (past the inner end of the ramp)
 				all_outside = false;
-			} else if signed_dist <= -self.blur_meters {
+			} else if signed_dist <= -blur {
 				// Corner is fully transparent (past the outer end of the ramp)
 				all_inside = false;
 			} else {
@@ -388,10 +426,11 @@ impl MaskGeometry {
 		// Also check center point for better classification
 		let center = [f64::midpoint(tx_min, tx_max), f64::midpoint(ty_min, ty_max)];
 		let center_dist = self.signed_distance(center);
+		let center_blur = self.blur_meters * self.scale_at(center[1]);
 
-		if center_dist >= self.blur_meters {
+		if center_dist >= center_blur {
 			all_outside = false;
-		} else if center_dist <= -self.blur_meters {
+		} else if center_dist <= -center_blur {
 			all_inside = false;
 		} else {
 			all_inside = false;
@@ -402,13 +441,19 @@ impl MaskGeometry {
 		// themselves is not enough: the boundary can pass between them. Only a centre
 		// further from the boundary than the tile's own half-diagonal — plus the half
 		// of the ramp that lies on the tile's side of it — rules that out.
+		//
+		// A pixel is within the half-diagonal of the centre, so its raw distance
+		// to the boundary is within that of the centre's. It is fully opaque if
+		// that distance plus its buffer is at least its blur, and fully
+		// transparent if it is at most minus its blur, both scaled at its row.
 		let tile_half_diagonal = ((tx_max - tx_min).powi(2) + (ty_max - ty_min).powi(2)).sqrt() / 2.0;
+		let center_raw = center_dist - self.buffer_meters * self.scale_at(center[1]);
 
-		if all_inside && center_dist > tile_half_diagonal + self.blur_meters {
+		if all_inside && center_raw > tile_half_diagonal + widest(self.blur_meters - self.buffer_meters) {
 			return TileClassification::FullyInside;
 		}
 
-		if all_outside && center_dist < -(tile_half_diagonal + self.blur_meters) {
+		if all_outside && center_raw < -(tile_half_diagonal + widest(self.blur_meters + self.buffer_meters)) {
 			return TileClassification::FullyOutside;
 		}
 
@@ -437,7 +482,7 @@ impl MaskGeometry {
 		// Positive buffer = expand mask = shift threshold outward
 		// Negative buffer = shrink mask = shift threshold inward
 		let raw_signed = if is_inside { unsigned_dist } else { -unsigned_dist };
-		raw_signed + self.buffer_meters
+		raw_signed + self.buffer_meters * self.scale_at(point[1])
 	}
 
 	/// Convert signed distance to alpha value using the configured blur.
@@ -510,7 +555,7 @@ impl MaskGeometry {
 		// A negative buffer larger than the blur pulls the tinted area inside the
 		// polygon's bounds, but shrinking the box risks clipping a coastline that the
 		// bounds only just contain, so only growth is applied.
-		let reach = self.outer_threshold.max(0.0);
+		let reach = self.reach_beyond_bounds();
 		let [mx_min, my_min, mx_max, my_max] = self.bounds_mercator;
 		let (mx_min, my_min) = (mx_min - reach, my_min - reach);
 		let (mx_max, my_max) = (mx_max + reach, my_max + reach);
@@ -528,6 +573,32 @@ impl MaskGeometry {
 		// clamping keeps it a valid geographic box instead of failing the check and
 		// silently skipping the clip.
 		Some(GeoBBox::new_normalized(lon_min, lat_min, lon_max, lat_max))
+	}
+
+	/// How far, in Web Mercator meters, the buffer and the blur together reach
+	/// beyond the polygon's bounds; never less than 0.
+	///
+	/// Measured on the ground, the reach is longest at the poleward edge of
+	/// what it reaches, which lies further out the longer the reach is. So it
+	/// is grown until it stops growing, and capped where the map ends.
+	fn reach_beyond_bounds(&self) -> f64 {
+		let reach = self.outer_threshold.max(0.0);
+		if !self.ground || reach == 0.0 {
+			return reach;
+		}
+		let [_, my_min, _, my_max] = self.bounds_mercator;
+		let edge = my_min.abs().max(my_max.abs());
+		let map_edge = WORLD_SIZE / 2.0;
+		let at = |grown: f64| reach * self.scale_at((edge + grown).min(map_edge));
+		let mut grown = at(0.0);
+		for _ in 0..64 {
+			let next = at(grown);
+			if next - grown < 1.0 {
+				return next;
+			}
+			grown = next;
+		}
+		at(map_edge)
 	}
 
 	/// Check if a point is inside the polygon using R-tree accelerated ray casting.
@@ -603,12 +674,16 @@ impl MaskGeometry {
 
 		// Use at least 1 pixel of blur for antialiasing
 		let pixel_size = px_width.max(px_height);
-		let effective_blur = self.blur_meters.max(pixel_size);
+		// Measured on the ground, buffer and blur are scaled at each row; the
+		// band below takes the largest scale in the tile.
+		let (_, scale_max) = self.scale_range(y_min, y_max);
+		let row_edge = |scale: f64| (self.buffer_meters * scale, (self.blur_meters * scale).max(pixel_size));
 
 		// Past this distance from the boundary the ramp has saturated and only the
 		// sign still matters. `buffer` slides the ramp away from the boundary in
 		// either direction, so it widens the band that needs a real distance.
-		let band = self.buffer_meters.abs() + effective_blur;
+		let (buffer_max, blur_max) = row_edge(scale_max);
+		let band = buffer_max.abs() + blur_max;
 
 		// One R-tree query feeds both halves. It reaches `band` beyond the tile on
 		// three sides — enough for any edge that can be a pixel's nearest — and all
@@ -685,6 +760,7 @@ impl MaskGeometry {
 		for (py, row) in crossings.iter_mut().enumerate() {
 			row.sort_unstable_by(f64::total_cmp);
 			let seeded_inside = seed_parity[py] % 2 == 1;
+			let (buffer, blur) = row_edge(self.scale_at(center_y(py)));
 
 			for px in 0..w {
 				let i = py * w + px;
@@ -703,7 +779,7 @@ impl MaskGeometry {
 
 				let raw = d.sqrt();
 				let raw_signed = if inside { raw } else { -raw };
-				alpha[i] = self.distance_to_alpha_with_blur(raw_signed + self.buffer_meters, effective_blur);
+				alpha[i] = self.distance_to_alpha_with_blur(raw_signed + buffer, blur);
 			}
 		}
 
@@ -976,9 +1052,10 @@ mod tests {
 	fn classification_agrees_with_the_alpha_grid(
 		#[values(false, true)] invert: bool,
 		#[values(-100_000.0, 0.0, 100_000.0)] buffer: f64,
+		#[values(false, true)] ground: bool,
 	) {
 		for blur in [0.0, 50_000.0, 200_000.0] {
-			let mask = oracle_mask(buffer, blur).inverted(invert);
+			let mask = oracle_mask(buffer, blur).inverted(invert).measured_on_ground(ground);
 			for x in 126..150 {
 				for y in 104..132 {
 					let coord = TileCoord::new(8, x, y).unwrap();
@@ -992,13 +1069,13 @@ mod tests {
 						TileClassification::FullyInside => {
 							assert!(
 								alpha.iter().all(|&a| a == 255),
-								"{coord:?} blur={blur} buffer={buffer} invert={invert} is not opaque"
+								"{coord:?} blur={blur} buffer={buffer} invert={invert} ground={ground} is not opaque"
 							);
 						}
 						TileClassification::FullyOutside => {
 							assert!(
 								alpha.iter().all(|&a| a == 0),
-								"{coord:?} blur={blur} buffer={buffer} invert={invert} is not empty"
+								"{coord:?} blur={blur} buffer={buffer} invert={invert} ground={ground} is not empty"
 							);
 						}
 						TileClassification::Partial => unreachable!(),
@@ -1090,6 +1167,73 @@ mod tests {
 		}
 	}
 
+	/// A square from 0° to 10° east, between `lat_min` and `lat_max`.
+	fn square_at(lat_min: f64, lat_max: f64, blur: f64) -> MaskGeometry {
+		let geojson = format!(
+			r#"{{"type":"Polygon","coordinates":[[[0,{lat_min}],[10,{lat_min}],[10,{lat_max}],[0,{lat_max}],[0,{lat_min}]]]}}"#
+		);
+		MaskGeometry::from_geojson(geojson.as_bytes(), 0.0, blur, BlurFunction::default()).unwrap()
+	}
+
+	/// The largest difference between two alpha grids.
+	fn max_difference(a: &[u8], b: &[u8]) -> u8 {
+		a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap()
+	}
+
+	/// Web Mercator stretches the map by `1 / cos(latitude)`: at 60° by 2.
+	#[test]
+	fn on_the_ground_a_distance_at_60_degrees_is_twice_as_long_in_mercator() {
+		let bbox = TileCoord::from_geo(10.0, 60.0, 9).unwrap().to_mercator_bbox();
+		let ground = square_at(50.0, 70.0, 10_000.0).measured_on_ground(true);
+		let mercator = square_at(50.0, 70.0, 20_000.0);
+		let not_scaled = square_at(50.0, 70.0, 10_000.0);
+
+		let alpha = ground.compute_alpha_grid(bbox, 256, 256);
+		assert!(
+			alpha.iter().any(|&a| a > 0 && a < 255),
+			"the tile should lie in the ramp"
+		);
+		// The tile spans 0.3° of latitude, across which the scale changes by 1 %.
+		assert!(max_difference(&alpha, &mercator.compute_alpha_grid(bbox, 256, 256)) <= 3);
+		assert!(max_difference(&alpha, &not_scaled.compute_alpha_grid(bbox, 256, 256)) > 30);
+	}
+
+	#[test]
+	fn on_the_ground_a_distance_at_the_equator_is_the_same_in_mercator() {
+		let bbox = TileCoord::from_geo(10.0, 0.0, 9).unwrap().to_mercator_bbox();
+		let ground = square_at(-10.0, 10.0, 10_000.0).measured_on_ground(true);
+		let mercator = square_at(-10.0, 10.0, 10_000.0);
+		let alpha = ground.compute_alpha_grid(bbox, 256, 256);
+		assert!(
+			alpha.iter().any(|&a| a > 0 && a < 255),
+			"the tile should lie in the ramp"
+		);
+		assert!(max_difference(&alpha, &mercator.compute_alpha_grid(bbox, 256, 256)) <= 1);
+	}
+
+	/// Measured on the ground, the reach beyond the bounds grows towards the
+	/// pole, and the pyramid is clipped to it: every tile outside must be empty.
+	#[test]
+	fn on_the_ground_the_geo_bbox_covers_the_longer_reach() {
+		let blur = 100_000.0;
+		let ground = square_at(55.0, 65.0, blur).measured_on_ground(true);
+		let mercator = square_at(55.0, 65.0, blur);
+		let (grown, plain) = (ground.geo_bbox().unwrap(), mercator.geo_bbox().unwrap());
+		// 100 km on the ground are 0.9° of latitude, and in Mercator meters
+		// they are 0.4° at 65°.
+		assert!((grown.y_max - 65.9).abs() < 0.05, "{grown:?}");
+		assert!((plain.y_max - 65.4).abs() < 0.05, "{plain:?}");
+
+		for lat in [grown.y_max + 0.05, grown.y_min - 0.05] {
+			let bbox = TileCoord::from_geo(5.0, lat, 10).unwrap().to_mercator_bbox();
+			assert!(ground.compute_alpha_grid(bbox, 64, 64).iter().all(|&a| a == 0), "{lat}");
+		}
+		for lat in [grown.y_max - 0.3, grown.y_min + 0.3] {
+			let bbox = TileCoord::from_geo(5.0, lat, 10).unwrap().to_mercator_bbox();
+			assert!(ground.compute_alpha_grid(bbox, 64, 64).iter().any(|&a| a > 0), "{lat}");
+		}
+	}
+
 	#[test]
 	fn test_edge_segment_distance() {
 		let edge = EdgeSegment::new([0.0, 0.0], [10.0, 0.0]);
@@ -1122,6 +1266,7 @@ mod tests {
 			blur_function: blur_func,
 			outer_threshold: 0.0,
 			invert: false,
+			ground: false,
 		};
 
 		assert_eq!(mask.distance_to_alpha(1.0), 255);
@@ -1140,6 +1285,7 @@ mod tests {
 			blur_function: BlurFunction::Linear,
 			outer_threshold: 100.0,
 			invert: false,
+			ground: false,
 		};
 
 		// At blur distance, should be fully opaque
@@ -1195,6 +1341,7 @@ mod tests {
 			blur_function: BlurFunction::Linear,
 			outer_threshold: 0.0,
 			invert: false,
+			ground: false,
 		};
 
 		// Point inside
@@ -1234,6 +1381,7 @@ mod tests {
 			blur_function: BlurFunction::Linear,
 			outer_threshold: 0.0,
 			invert: false,
+			ground: false,
 		};
 
 		// Tile fully inside the polygon
@@ -1268,6 +1416,7 @@ mod tests {
 			blur_function: BlurFunction::Linear,
 			outer_threshold: 0.0,
 			invert: false,
+			ground: false,
 		};
 
 		// Tile fully outside the polygon
