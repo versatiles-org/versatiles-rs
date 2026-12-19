@@ -5317,7 +5317,6 @@ dependencies = [
  "hex",
  "hmac",
  "ml-dsa",
- "p384",
  "rand_core 0.10.1",
  "rsa",
  "sec1",

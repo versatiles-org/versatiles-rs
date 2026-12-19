@@ -51,10 +51,12 @@ rustls.workspace = true
 # refused the handshake. When russh is updated, compare its defaults with
 # this list: an algorithm missing here is one a server may need.
 #
-# Two defaults stay out for now: `kex-ecdh`, which russh doesn't offer unless
-# asked, and `key-ecdsa`, for ECDSA keys, since servers have Ed25519 or RSA
-# host keys too. Add them only for a server that needs them, and run
-# `cargo deny check` when you do.
+# Three defaults stay out for now: `kex-ecdh`, which russh doesn't offer unless
+# asked, and `key-ecdsa` and `key-mldsa`, for ECDSA and ML-DSA keys, since
+# servers have Ed25519 or RSA host keys too. `key-mldsa` also made every crate
+# from here on compile several times slower, `versatiles_pipeline` 13 s → 79 s.
+# Add them only for a server that needs them, and run `cargo deny check` when
+# you do.
 russh = { version = "0.66", default-features = false, features = [
 	"aws-lc-rs",
 	"cipher-aes-cbc",
@@ -66,7 +68,6 @@ russh = { version = "0.66", default-features = false, features = [
 	"kex-mlkem",
 	"kex-mlkem-nistp",
 	"key-encryption",
-	"key-mldsa",
 	"key-rsa",
 ], optional = true }
 russh-sftp = { version = "4.0", optional = true }
