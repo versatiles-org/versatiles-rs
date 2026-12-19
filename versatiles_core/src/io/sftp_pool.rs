@@ -339,27 +339,50 @@ impl Connection {
 	/// Returns an error if the connection is not established, the id is not
 	/// registered, or the read fails.
 	pub async fn read_range(&self, id: u64, range: &ByteRange) -> Result<Blob> {
-		let mut inner = self.inner.lock().await;
-		let idle = inner.last_used.elapsed();
-
-		let read_result: Result<Blob> = async {
+		// The lock is held to look up the session and the file, but not while
+		// waiting for the server. A stream leaves the futures it buffers
+		// unpolled while its consumer waits for something else, and a read
+		// paused that way kept the lock: every other read of the connection
+		// waited for it, and when the consumer was waiting for one of them,
+		// for ever (#353). The SFTP channel takes many requests at once.
+		let (sftp, file, mut read_len, generation, idle) = {
+			let inner = self.inner.lock().await;
 			let live = inner
 				.live
-				.as_mut()
+				.as_ref()
 				.ok_or_else(|| anyhow!("SFTP connection is not established"))?;
 			let file = live
 				.files
 				.get(&id)
 				.ok_or_else(|| anyhow!("SFTP file id {id} is not registered"))?;
-			let buffer = read_exact(&live.sftp, file, range, &mut live.read_len).await?;
-			Ok(Blob::from(buffer))
-		}
-		.await;
+			let file = OpenFile {
+				handle: file.handle.clone(),
+				size: file.size,
+			};
+			(
+				Arc::clone(&live.sftp),
+				file,
+				live.read_len,
+				inner.generation,
+				inner.last_used.elapsed(),
+			)
+		};
+
+		// A reconnect meanwhile closes the session this reads from, so the read
+		// fails and is retried on the new one.
+		let read_result = read_exact(&sftp, &file, range, &mut read_len).await;
 
 		match read_result {
-			Ok(blob) => {
+			Ok(buffer) => {
+				let mut inner = self.inner.lock().await;
 				inner.last_used = Instant::now();
-				Ok(blob)
+				// What was learned about the server holds for its session only.
+				if inner.generation == generation
+					&& let Some(live) = inner.live.as_mut()
+				{
+					live.read_len = live.read_len.min(read_len);
+				}
+				Ok(Blob::from(buffer))
 			}
 			Err(e) => {
 				// Idle time on a failure tells us whether the connection died
@@ -604,6 +627,8 @@ mod tests {
 
 	#[cfg(feature = "sftp")]
 	mod sftp_server_tests {
+		use std::time::Duration;
+
 		use super::*;
 		use crate::io::test_sftp_server::TestSftpServer;
 
@@ -702,6 +727,32 @@ mod tests {
 				data[2_000_000..2_003_000]
 			);
 			assert_eq!(server.bytes_read(), 6000);
+		}
+
+		/// #353: a stream leaves the futures it buffers unpolled while its
+		/// consumer waits for something else. A read paused that way held the
+		/// connection's lock, and a read the consumer waited for never came.
+		#[tokio::test(flavor = "multi_thread")]
+		#[serial_test::serial]
+		async fn a_read_that_is_not_polled_does_not_hold_up_another() {
+			let server = TestSftpServer::start().await;
+			let data = pattern(4 << 20);
+			server.write_file("/big.bin", &data).await;
+			let connection = acquire(&server.url("/big.bin"), None).await.unwrap();
+			let (id, _) = connection.register("/big.bin").await.unwrap();
+
+			// Polled once, it has sent its requests and waits for the replies.
+			let range = ByteRange::new(0, 2 << 20);
+			let mut paused = Box::pin(connection.read_range(id, &range));
+			assert!(futures::poll!(paused.as_mut()).is_pending());
+
+			let other = tokio::time::timeout(Duration::from_secs(10), read(&connection, id, 3_000_000, 3000))
+				.await
+				.expect("the read waited for one that is not polled");
+			assert_eq!(other.unwrap(), data[3_000_000..3_003_000]);
+
+			// Polled again, the paused one ends as if nothing had happened.
+			assert_eq!(paused.await.unwrap().as_slice(), &data[..2 << 20]);
 		}
 
 		#[tokio::test(flavor = "multi_thread")]
