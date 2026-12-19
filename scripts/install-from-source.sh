@@ -52,7 +52,9 @@ fi
 echo "Building versatiles $TAG with all features (GDAL $(gdal-config --version))"
 # `--force` replaces a versatiles installed by cargo from elsewhere, such as
 # crates.io, which cargo would otherwise refuse to overwrite.
-cargo install --git "$REPO" --tag "$TAG" --locked --all-features --force versatiles
+# Run from $HOME: in a checkout of this repo, its rust-toolchain.toml would
+# choose the toolchain instead of rustup's default, and cargo warns about that.
+(cd "$HOME" && cargo install --git "$REPO" --tag "$TAG" --locked --all-features --force versatiles)
 
 BINARY="${CARGO_INSTALL_ROOT:-${CARGO_HOME:-$HOME/.cargo}}/bin/versatiles"
 "$BINARY" --version
