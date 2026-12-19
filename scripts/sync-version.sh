@@ -17,26 +17,14 @@ if [ "$CARGO_VERSION" != "$NPM_VERSION" ]; then
         cd versatiles_node
 
         # Update main version
+        # The platform packages aren't in package.json: the release workflow
+        # adds them, see versatiles_node/scripts/platform-packages.ts.
         npm version "$CARGO_VERSION" --no-git-tag-version --allow-same-version
-
-        # Update optionalDependencies versions to match
-        node -e "
-            const fs = require('fs');
-            const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
-            if (pkg.optionalDependencies) {
-                Object.keys(pkg.optionalDependencies).forEach(dep => {
-                    if (dep.startsWith('@versatiles/versatiles-rs-')) {
-                        pkg.optionalDependencies[dep] = '$CARGO_VERSION';
-                    }
-                });
-                fs.writeFileSync('package.json', JSON.stringify(pkg, null, '  ') + '\n');
-            }
-        "
 
         # Update package-lock.json
         npm install --package-lock-only >/dev/null 2>&1
 
-        echo "✓ Versions synchronized (including optionalDependencies)"
+        echo "✓ Versions synchronized"
         exit 0
     else
         echo "ERROR: Version mismatch!"

@@ -19,13 +19,10 @@ updates:
     open-pull-requests-limit: 0
     groups: { security: { applies-to: security-updates, patterns: ['*'] } }
 
-  # The platform packages are this package's own builds, set to the release
-  # version by scripts/sync-version.sh; they are never updated on their own.
   - package-ecosystem: npm
     directory: /versatiles_node
     schedule: { interval: weekly }
     open-pull-requests-limit: 0
-    ignore: [{ dependency-name: '@versatiles/versatiles-rs-*' }]
     groups: { security: { applies-to: security-updates, patterns: ['*'] } }
 
   # Monthly regular updates
@@ -61,7 +58,6 @@ updates:
   - package-ecosystem: npm
     directory: /versatiles_node
     schedule: { interval: monthly }
-    ignore: [{ dependency-name: '@versatiles/versatiles-rs-*' }]
     groups:
       npm: { patterns: ['*'] }
       security: { applies-to: security-updates, patterns: ['*'] }

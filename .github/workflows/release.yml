@@ -840,6 +840,20 @@ jobs:
           echo "✓ All required files present and valid"
           echo "✓ No native bindings in main package (correct)"
 
+      # The committed package.json doesn't list the platform packages, because
+      # the release commit comes before they are on npm, and a list npm can't
+      # resolve leaves package-lock.json incomplete. This adds them as
+      # optionalDependencies, which is how npm installs the native binary for
+      # the user's platform. It fails, before anything is published, unless
+      # npm/ holds a tarball of every target in `napi.targets` at the release
+      # version.
+      - name: Add platform packages to package.json
+        if: env.PUBLISH_ENABLED == 'true'
+        working-directory: ./versatiles_node
+        run: |
+          TAG_VERSION="${{ needs.prepare.outputs.tag }}"
+          npx tsx scripts/platform-packages.ts add "${TAG_VERSION#v}" npm
+
       - name: Publish npm packages
         if: env.PUBLISH_ENABLED == 'true'
         working-directory: ./versatiles_node
@@ -869,7 +883,7 @@ jobs:
             # --ignore-scripts: the main package (target ".") has a
             # `prepublishOnly: napi prepublish` hook that is redundant with this
             # workflow (platform packages are published manually below and
-            # optionalDependencies are pinned in package.json). Since
+            # added as optionalDependencies by the step before). Since
             # @napi-rs/cli 3.8.0, `napi prepublish` also hard-fails unless the
             # per-target npm/ dirs and addons are staged in this job, which they
             # are not — so skip lifecycle scripts entirely. Tarball publishes
@@ -937,6 +951,19 @@ jobs:
         if: env.PUBLISH_ENABLED == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
+      - name: Setup Node.js
+        if: env.PUBLISH_ENABLED == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: '22'
+
+      # scripts/platform-packages.ts needs @napi-rs/cli and tsx. `npm ci` also
+      # proves that the committed package-lock.json is complete.
+      - name: Install dependencies
+        if: env.PUBLISH_ENABLED == 'true'
+        working-directory: ./versatiles_node
+        run: npm ci --ignore-scripts
+
       # Read-after-write against the registry. npm says it plainly on publish —
       # "Your package is being processed and may take a few minutes to become
       # available" — so a single `sleep 60` then one `npm view` is a race, and it
@@ -946,9 +973,12 @@ jobs:
       #
       # Every package, not a sample of two: the one that 404'd was darwin-arm64
       # the first time and the main package the second, so sampling would not
-      # reliably catch a real miss either. `optionalDependencies` is the list
-      # worth checking — it is literally what npm resolves when someone installs
-      # the main package, so a gap there is a broken install for that platform.
+      # reliably catch a real miss either. The platform packages come from
+      # `napi.targets`, not from the checkout's package.json, which doesn't list
+      # them. Once the main package is visible, its published
+      # `optionalDependencies` must name exactly these packages at this version:
+      # that is what npm resolves when someone installs it, so a gap there is a
+      # broken install for that platform.
       - name: Check publication
         if: env.PUBLISH_ENABLED == 'true'
         working-directory: ./versatiles_node
@@ -957,10 +987,9 @@ jobs:
           TAG_VERSION="${TAG_VERSION#v}"
           echo "Verifying publication of version: $TAG_VERSION"
 
-          specs=$(node -p "
-            const p = require('./package.json');
-            [p.name, ...Object.keys(p.optionalDependencies ?? {})].join('\\n')
-          ")
+          main_name=$(node -p "require('./package.json').name")
+          platform_names=$(npx tsx scripts/platform-packages.ts list)
+          specs="$main_name $platform_names"
 
           missing=""
           for name in $specs; do
@@ -984,6 +1013,8 @@ jobs:
             echo "❌ never became visible on the registry:$missing"
             exit 1
           fi
+
+          npx tsx scripts/platform-packages.ts check "$TAG_VERSION"
           echo "✓ All npm packages verified on the registry"
 
   publish-crates:

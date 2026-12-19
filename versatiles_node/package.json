@@ -111,16 +111,6 @@
     "typescript-eslint": "^8.75.0",
     "vitest": "^5.1.2"
   },
-  "optionalDependencies": {
-    "@versatiles/versatiles-rs-darwin-arm64": "5.19.0",
-    "@versatiles/versatiles-rs-darwin-x64": "5.19.0",
-    "@versatiles/versatiles-rs-linux-arm64-gnu": "5.19.0",
-    "@versatiles/versatiles-rs-linux-arm64-musl": "5.19.0",
-    "@versatiles/versatiles-rs-linux-x64-gnu": "5.19.0",
-    "@versatiles/versatiles-rs-linux-x64-musl": "5.19.0",
-    "@versatiles/versatiles-rs-win32-arm64-msvc": "5.19.0",
-    "@versatiles/versatiles-rs-win32-x64-msvc": "5.19.0"
-  },
   "allowScripts": {
     "esbuild": true,
     "fsevents": true

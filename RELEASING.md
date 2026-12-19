@@ -282,8 +282,10 @@ npm login
 for pkg in npm/*/*.tgz; do
   npm publish "$pkg" --access public
 done
-npm run prepublishOnly
-npm publish --access public
+# Add the platform packages as optionalDependencies; don't commit this change
+npx tsx scripts/platform-packages.ts add "$(node -p "require('./package.json').version")" npm
+npm publish --access public --ignore-scripts
+git restore package.json
 ```
 
 **Note:** Manual cross-platform building is complex. If only some platforms failed, you can download the successful `.node` files from the workflow artifacts in GitHub Actions.

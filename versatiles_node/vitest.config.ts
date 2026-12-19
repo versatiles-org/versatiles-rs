@@ -6,7 +6,7 @@ export default defineConfig({
 		env: { RUST_LOG: 'warn' },
 
 		// Test file patterns
-		include: ['src/**/*.test.ts'],
+		include: ['src/**/*.test.ts', 'scripts/**/*.test.ts'],
 
 		// Use globals to avoid importing describe/test/expect in each file
 		globals: true,
@@ -18,7 +18,7 @@ export default defineConfig({
 		coverage: {
 			provider: 'v8',
 			reporter: ['text', 'json', 'html'],
-			exclude: ['node_modules/', 'src/**/*.test.ts', 'dist/', 'target/'],
+			exclude: ['node_modules/', 'src/**/*.test.ts', 'scripts/**/*.test.ts', 'dist/', 'target/'],
 		},
 
 		// Timeout for async operations (increase if HTTP tests need more time)

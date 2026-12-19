@@ -58,6 +58,12 @@ The package uses `optionalDependencies` for platform-specific binaries:
 | Windows x64         | `@versatiles/versatiles-rs-win32-x64-msvc`   | ~6 MB       |
 | Windows ARM64       | `@versatiles/versatiles-rs-win32-arm64-msvc` | ~6 MB       |
 
+The committed [package.json](./package.json) doesn't list them. The release
+workflow adds them with
+[`scripts/platform-packages.ts`](./scripts/platform-packages.ts) just before it
+publishes the main package, because they are published only after the release
+commit, and a list npm can't resolve would leave `package-lock.json` incomplete.
+
 ### How Platform Selection Works
 
 1. User runs: `npm install @versatiles/versatiles-rs`
