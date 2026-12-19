@@ -17,17 +17,20 @@
 pub(crate) mod blur_function;
 pub(crate) mod mask_geometry;
 
-use std::sync::Arc;
-
 use anyhow::{Result, bail};
 use blur_function::BlurFunction;
 use mask_geometry::{MaskGeometry, TileClassification};
 use versatiles_container::{Tile, TileSource, TileSourceMetadata};
-use versatiles_core::{TileCoord, TileFormat, TilePyramid};
+use versatiles_core::{MAX_ZOOM_LEVEL, TileBBox, TileCoord, TileFormat, TilePyramid};
 use versatiles_derive::context;
 use versatiles_image::DynamicImage;
 
-use crate::{PipelineFactory, helpers::location::FileLocation, operations::transform::TileTransform, vpl::VPLNode};
+use crate::{
+	PipelineFactory,
+	helpers::{by_zoom::MetersByZoom, location::FileLocation},
+	operations::transform::TileTransform,
+	vpl::VPLNode,
+};
 
 #[derive(versatiles_derive::VPLDecode, Clone, Debug)]
 /// Makes raster pixels outside a GeoJSON polygon transparent.
@@ -49,17 +52,30 @@ use crate::{PipelineFactory, helpers::location::FileLocation, operations::transf
 ///
 /// Overlapping polygons in the GeoJSON are merged first, so an area covered
 /// twice stays inside.
+///
+/// A distance in meters looks different at every zoom level: a fade that looks
+/// right at one is invisible or far too wide at another. So `buffer` and `blur`
+/// take a list per zoom level as well as a single number, written as `quality`
+/// in `raster_format`, where each `zoom:value` applies from that zoom level
+/// upwards:
+///
+/// ```vpl
+/// from_container filename="satellite.versatiles" | raster_mask geojson="land.geojson" buffer="0:-2446,8:1500,11:4000" blur="0:2446,8:1500,11:4000"
+/// ```
+///
+/// Below the first zoom level of a list, the value is `0`. All zoom levels
+/// share one copy of the geometry.
 struct Args {
 	/// Path or URL of a GeoJSON file holding a Polygon or MultiPolygon, in
 	/// EPSG:4326 lon/lat degrees.
 	#[vpl(accepts = "geojson, json")]
 	geojson: FileLocation,
-	/// Distance in meters by which to grow the mask, or shrink it when negative. Defaults to `0`.
+	/// Meters by which to grow the mask, or shrink it when negative, also per zoom level. Defaults to `0`.
 	#[vpl(default = "0")]
-	buffer: Option<f32>,
-	/// Width in meters of the soft transition at the mask edge. Defaults to `0`.
+	buffer: Option<MetersByZoom>,
+	/// Width in meters of the soft transition at the mask edge, also per zoom level. Defaults to `0`.
 	#[vpl(default = "0")]
-	blur: Option<f32>,
+	blur: Option<MetersByZoom>,
 	/// Falloff curve across the `blur` band. Defaults to `linear`.
 	#[vpl(default = "linear")]
 	blur_function: Option<BlurFunction>,
@@ -70,7 +86,9 @@ struct Args {
 
 #[derive(Debug)]
 struct Operation {
-	mask: Arc<MaskGeometry>,
+	/// One mask per zoom level, from 0 to `MAX_ZOOM_LEVEL`, each with the
+	/// buffer and blur of its level. They share one copy of the geometry.
+	masks: Vec<MaskGeometry>,
 	/// The source pyramid clipped to the mask, so tiles entirely outside it are
 	/// never requested. Computed in `build` because it needs the source's
 	/// pyramid, which is async to obtain.
@@ -106,26 +124,30 @@ impl Operation {
 		// A relative path is resolved against the VPL file.
 		let geojson = args.geojson.read_all(factory).await?;
 
-		let mask = MaskGeometry::from_geojson(
-			geojson.as_slice(),
-			f64::from(args.buffer.unwrap_or(0.0)),
-			f64::from(args.blur.unwrap_or(0.0)),
-			blur_function,
-		)
-		.with_context(|| format!("reading the mask {}", args.geojson))?
-		.inverted(args.invert.unwrap_or(false));
+		let mask = MaskGeometry::from_geojson(geojson.as_slice(), 0.0, 0.0, blur_function)
+			.with_context(|| format!("reading the mask {}", args.geojson))?
+			.inverted(args.invert.unwrap_or(false));
+		let masks: Vec<MaskGeometry> = (0..=MAX_ZOOM_LEVEL)
+			.map(|level| {
+				let at = |value: Option<&MetersByZoom>| value.and_then(|v| v.at(level)).unwrap_or(0.0);
+				mask.with_edge(at(args.buffer.as_ref()), at(args.blur.as_ref()))
+			})
+			.collect();
 
 		// Clip tile_pyramid to the ground the mask can still tint — the polygon plus the
-		// reach of its buffer and blur — so that tiles it cannot touch are never
-		// requested from the source. Inverted, it reaches everywhere but the
-		// polygon, and the tiles it covers are dropped as they come.
+		// reach of its buffer and blur at each level — so that tiles it cannot touch
+		// are never requested from the source. Inverted, it reaches everywhere but
+		// the polygon, and the tiles it covers are dropped as they come.
 		let mut tile_pyramid = source.tile_pyramid().await?.as_ref().clone();
-		if let Some(geo_bbox) = mask.geo_bbox() {
-			tile_pyramid.intersect_geo_bbox(&geo_bbox)?;
+		for (level, mask) in (0..=MAX_ZOOM_LEVEL).zip(&masks) {
+			if let Some(geo_bbox) = mask.geo_bbox() {
+				let bbox = TileBBox::from_geo_bbox(level, &geo_bbox)?;
+				tile_pyramid.level_mut(level).intersect_bbox(&bbox)?;
+			}
 		}
 
 		let operation = Operation {
-			mask: Arc::new(mask),
+			masks,
 			tile_pyramid,
 			elevation: source
 				.tilejson()
@@ -146,8 +168,9 @@ impl TileTransform for Operation {
 
 	fn run(&self, coord: &TileCoord, tile: Tile) -> Result<Option<Tile>> {
 		let tile_bbox = coord.to_mercator_bbox();
+		let mask = &self.masks[usize::from(coord.level)];
 
-		match self.mask.classify_tile(tile_bbox) {
+		match mask.classify_tile(tile_bbox) {
 			TileClassification::FullyInside => Ok(Some(tile)),
 			TileClassification::FullyOutside => Ok(None),
 			TileClassification::Partial => {
@@ -164,7 +187,7 @@ impl TileTransform for Operation {
 				let mut rgba = image.into_rgba8();
 
 				// Compute alpha values using the hierarchical method (R-tree accelerated)
-				let alpha_grid = self.mask.compute_alpha_grid(tile_bbox, width, height);
+				let alpha_grid = mask.compute_alpha_grid(tile_bbox, width, height);
 
 				for py in 0..height {
 					for px in 0..width {
@@ -715,6 +738,82 @@ mod tests {
 		let original = pixels(source.tile_stream(far.to_tile_bbox()).await?.to_vec().await)?;
 		assert!(masked == original, "a tile far away comes through untouched");
 		Ok(())
+	}
+
+	/// The pixels of the tile at `coord`, or `None` if the pipeline drops it.
+	async fn pixels_at(vpl: &str, coord: TileCoord) -> Result<Option<Vec<u8>>> {
+		let op = PipelineFactory::new_dummy().operation_from_vpl(vpl).await?;
+		let tiles = op.tile_stream(coord.to_tile_bbox()).await?.to_vec().await;
+		tiles
+			.into_iter()
+			.next()
+			.map(|(_, tile)| Ok(tile.into_image()?.into_rgba8().into_raw()))
+			.transpose()
+	}
+
+	/// The issue's "done when" (#352): one mask with values per zoom level
+	/// gives the tiles of one mask per zoom range, each with plain numbers.
+	#[tokio::test]
+	async fn values_per_zoom_give_the_tiles_of_one_mask_per_zoom_range() -> Result<()> {
+		let geojson_file = create_test_geojson(); // a square spanning lon/lat 0..10
+		let path = geojson_file.path().display();
+		let source = "from_debug format=png | raster_mask";
+		let per_zoom = format!("{source} geojson='{path}' buffer=\"0:-100000,6:200000\" blur=\"0:150000,6:50000\"");
+		let low = format!("{source} geojson='{path}' buffer=-100000 blur=150000");
+		let high = format!("{source} geojson='{path}' buffer=200000 blur=50000");
+
+		// On the eastern edge of the square, and beyond it, at both ranges.
+		let mut compared = 0;
+		for level in [4, 5, 6, 8] {
+			for lon in [9.5, 10.5, 12.0] {
+				let coord = TileCoord::from_geo(lon, 5.0, level)?;
+				let expected = if level < 6 { &low } else { &high };
+				let tile = pixels_at(&per_zoom, coord).await?;
+				assert!(tile == pixels_at(expected, coord).await?, "{coord:?}");
+				compared += usize::from(tile.is_some());
+			}
+		}
+		assert!(compared >= 8, "too few tiles came out to compare: {compared}");
+		Ok(())
+	}
+
+	/// The pyramid is clipped at each level to the reach of that level's
+	/// buffer and blur.
+	#[tokio::test]
+	async fn the_pyramid_is_clipped_per_zoom_level() -> Result<()> {
+		let geojson_file = create_test_geojson();
+		let path = geojson_file.path().display();
+		let pyramid = |buffer: &str| {
+			let vpl = format!("from_debug format=png | raster_mask geojson='{path}' buffer={buffer}");
+			async move {
+				let op = PipelineFactory::new_dummy().operation_from_vpl(&vpl).await?;
+				anyhow::Ok(op.tile_pyramid().await?.as_ref().clone())
+			}
+		};
+		let per_zoom = pyramid("\"0:0,7:2000000\"").await?;
+		let narrow = pyramid("0").await?;
+		let wide = pyramid("2000000").await?;
+		for level in 0..=10 {
+			let expected = if level < 7 { &narrow } else { &wide };
+			assert_eq!(per_zoom.level_bbox(level), expected.level_bbox(level), "level {level}");
+		}
+		assert_ne!(
+			narrow.level_bbox(8),
+			wide.level_bbox(8),
+			"the buffers should reach differently far"
+		);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn a_bad_list_is_refused() {
+		let geojson_file = create_test_geojson();
+		let path = geojson_file.path().display();
+		for value in ["\"0:abc\"", "\"40:5\"", "NaN"] {
+			let vpl = format!("from_debug format=png | raster_mask geojson='{path}' blur={value}");
+			let result = PipelineFactory::new_dummy().operation_from_vpl(&vpl).await;
+			assert!(result.is_err(), "{value}");
+		}
 	}
 
 	#[tokio::test]

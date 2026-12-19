@@ -18,7 +18,7 @@ dem_contour.encoding: Option<DemEncoding> | optional | values=[mapbox,terrarium]
 
 dem_hillshade [transform]
 dem_hillshade.azimuth: Option<f64> | optional | default=335 | bounds=(-inf,inf) float
-dem_hillshade.exaggeration: Option<Exaggeration> | optional | default=0.5 | bounds=[0,1] float | step=0.05
+dem_hillshade.exaggeration: Option<ExaggerationByZoom> | optional | default=0.5 | bounds=[0,1] float | step=0.05
 dem_hillshade.shadow_color: Option<HexColor> | optional | default=000000
 dem_hillshade.highlight_color: Option<HexColor> | optional | default=FFFFFF
 dem_hillshade.accent_color: Option<HexColor> | optional | default=000000
@@ -206,8 +206,8 @@ raster_levels.saturation: Option<Saturation> | optional | default=1.0 | bounds=[
 
 raster_mask [transform]
 raster_mask.geojson: FileLocation | required | accepts=suggested[geojson,json]
-raster_mask.buffer: Option<f32> | optional | default=0 | bounds=(-inf,inf) float
-raster_mask.blur: Option<f32> | optional | default=0 | bounds=(-inf,inf) float
+raster_mask.buffer: Option<MetersByZoom> | optional | default=0 | bounds=(-inf,inf) float
+raster_mask.blur: Option<MetersByZoom> | optional | default=0 | bounds=(-inf,inf) float
 raster_mask.blur_function: Option<BlurFunction> | optional | default=linear | values=[linear,cosine]
 raster_mask.invert: Option<bool> | optional | default=false
 

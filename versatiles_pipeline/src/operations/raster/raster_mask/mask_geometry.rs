@@ -7,7 +7,7 @@
 //! - Building R-tree spatial indices for efficient distance queries
 //! - Computing signed distances and alpha values for pixel masking
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use anyhow::{Result, ensure};
 use geo::{BoundingRect, Orient, orient::Direction, unary_union};
@@ -128,16 +128,20 @@ impl PointDistance for EdgeSegment {
 }
 
 /// Pre-computed mask geometry with spatial index for efficient distance queries.
+///
+/// The polygons and their index are shared between clones, so a mask per zoom
+/// level, each with its own buffer and blur, holds the geometry once.
+#[derive(Clone)]
 pub struct MaskGeometry {
 	/// Geometry in Web Mercator (EPSG:3857) for meter-based calculations
 	#[expect(
 		dead_code,
 		reason = "kept beside the R-tree it was built from; nothing reads it back"
 	)]
-	polygon_mercator: MultiPolygon<f64>,
+	polygon_mercator: Arc<MultiPolygon<f64>>,
 
 	/// R-tree index of polygon edges for fast distance queries
-	edge_rtree: RTree<EdgeSegment>,
+	edge_rtree: Arc<RTree<EdgeSegment>>,
 
 	/// Bounding box in Mercator meters [x_min, y_min, x_max, y_max]
 	bounds_mercator: [f64; 4],
@@ -220,8 +224,8 @@ impl MaskGeometry {
 		let outer_threshold = buffer_meters + blur_meters;
 
 		Ok(Self {
-			polygon_mercator: multi_polygon,
-			edge_rtree,
+			polygon_mercator: Arc::new(multi_polygon),
+			edge_rtree: Arc::new(edge_rtree),
 			bounds_mercator,
 			buffer_meters,
 			blur_meters,
@@ -251,6 +255,19 @@ impl MaskGeometry {
 		};
 		self.outer_threshold = self.blur_meters + buffer;
 		self
+	}
+
+	/// The same polygons with another buffer and blur, inverted if this mask
+	/// is. The polygons and their index are shared, not copied.
+	#[must_use]
+	pub fn with_edge(&self, buffer_meters: f64, blur_meters: f64) -> Self {
+		let mask = Self {
+			buffer_meters,
+			blur_meters: blur_meters.max(0.0),
+			..self.clone()
+		};
+		let invert = mask.invert;
+		mask.inverted(invert)
 	}
 }
 
@@ -767,7 +784,7 @@ mod tests {
 	/// whose R-tree radius makes it exact only near the boundary.
 	fn brute_force_alpha(mask: &MaskGeometry, point: [f64; 2], blur: f64) -> u8 {
 		let mut min_sq = f64::INFINITY;
-		for edge in &mask.edge_rtree {
+		for edge in mask.edge_rtree.iter() {
 			min_sq = min_sq.min(edge.distance_squared_to_point(point));
 		}
 		let dist = min_sq.sqrt();
@@ -1097,8 +1114,8 @@ mod tests {
 
 		// Test with no blur
 		let mask = MaskGeometry {
-			polygon_mercator: MultiPolygon(vec![]),
-			edge_rtree: RTree::new(),
+			polygon_mercator: Arc::new(MultiPolygon(vec![])),
+			edge_rtree: Arc::new(RTree::new()),
 			bounds_mercator: [0.0, 0.0, 0.0, 0.0],
 			buffer_meters: 0.0,
 			blur_meters: 0.0,
@@ -1115,8 +1132,8 @@ mod tests {
 	#[test]
 	fn test_blur_function_alpha_with_blur() {
 		let mask = MaskGeometry {
-			polygon_mercator: MultiPolygon(vec![]),
-			edge_rtree: RTree::new(),
+			polygon_mercator: Arc::new(MultiPolygon(vec![])),
+			edge_rtree: Arc::new(RTree::new()),
 			bounds_mercator: [0.0, 0.0, 0.0, 0.0],
 			buffer_meters: 0.0,
 			blur_meters: 100.0,
@@ -1170,8 +1187,8 @@ mod tests {
 		let edge_rtree = RTree::bulk_load(edges);
 
 		let mask = MaskGeometry {
-			polygon_mercator: multi,
-			edge_rtree,
+			polygon_mercator: Arc::new(multi),
+			edge_rtree: Arc::new(edge_rtree),
 			bounds_mercator: [0.0, 0.0, 100.0, 100.0],
 			buffer_meters: 0.0,
 			blur_meters: 0.0,
@@ -1209,8 +1226,8 @@ mod tests {
 		let edge_rtree = RTree::bulk_load(edges);
 
 		let mask = MaskGeometry {
-			polygon_mercator: multi,
-			edge_rtree,
+			polygon_mercator: Arc::new(multi),
+			edge_rtree: Arc::new(edge_rtree),
 			bounds_mercator: [-1000.0, -1000.0, 1000.0, 1000.0],
 			buffer_meters: 0.0,
 			blur_meters: 0.0,
@@ -1243,8 +1260,8 @@ mod tests {
 		let edge_rtree = RTree::bulk_load(edges);
 
 		let mask = MaskGeometry {
-			polygon_mercator: multi,
-			edge_rtree,
+			polygon_mercator: Arc::new(multi),
+			edge_rtree: Arc::new(edge_rtree),
 			bounds_mercator: [10000.0, 10000.0, 11000.0, 11000.0],
 			buffer_meters: 0.0,
 			blur_meters: 0.0,
@@ -1258,5 +1275,29 @@ mod tests {
 
 		// All pixels should be transparent
 		assert!(alpha.iter().all(|&a| a == 0));
+	}
+
+	/// A mask per zoom level holds the geometry once (#352).
+	#[test]
+	fn a_mask_with_another_edge_shares_the_geometry() {
+		let square = MultiPolygon(vec![Polygon::new(
+			LineString::from(vec![(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0), (0.0, 0.0)]),
+			vec![],
+		)]);
+		let mask = MaskGeometry::from_mercator(square, 0.0, 0.0, BlurFunction::default())
+			.unwrap()
+			.inverted(true);
+		let other = mask.with_edge(30.0, -5.0);
+		assert!(Arc::ptr_eq(&mask.edge_rtree, &other.edge_rtree));
+		assert_eq!(
+			(other.buffer_meters, other.blur_meters),
+			(30.0, 0.0),
+			"a negative blur is none"
+		);
+		assert!(other.invert, "it stays inverted");
+		assert_eq!(
+			other.outer_threshold, -30.0,
+			"inverted, the buffer pulls the ramp's end inwards"
+		);
 	}
 }

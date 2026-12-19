@@ -138,6 +138,9 @@ fn rust_type_to_ts(field: &VPLFieldMeta) -> String {
 		// Not a closed variant set, so it carries no `enum_variants`: a byte
 		// count, or the literal "none" to switch the cap off.
 		"Option<MaxTileBytes>" => r#"number | "none""#,
+		// One number for every zoom level, or a list such as
+		// `"0:-2446,8:1500"`, whose format stays with `check`.
+		"Option<MetersByZoom>" | "Option<ExaggerationByZoom>" => "number | string",
 		_ => "unknown",
 	};
 	ts.to_string()

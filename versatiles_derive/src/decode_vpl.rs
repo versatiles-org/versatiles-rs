@@ -819,6 +819,32 @@ const TYPE_MAPPINGS: &[TypeMapping] = &[
 		has_bounds: false,
 		parsed_from: ParsedFrom::Str,
 	},
+	// Numbers in the notation of `QualityByZoom`: one for every zoom level, or
+	// a list of `zoom:value`. Each is a `ByZoom` of its own value type, named
+	// by an alias, since a generic cannot be named here. The bounds are those
+	// of each value, so a form can still offer a single number.
+	TypeMapping {
+		pattern: "Option<MetersByZoom>",
+		display_name: "f64 | zoom:f64,...",
+		method_name: "property_enum_option",
+		is_required: false,
+		generic_param: Some("MetersByZoom"),
+		generic_param2: None,
+		is_enum: false,
+		has_bounds: true,
+		parsed_from: ParsedFrom::Str,
+	},
+	TypeMapping {
+		pattern: "Option<ExaggerationByZoom>",
+		display_name: "0..1 | zoom:0..1,...",
+		method_name: "property_enum_option",
+		is_required: false,
+		generic_param: Some("ExaggerationByZoom"),
+		generic_param2: None,
+		is_enum: false,
+		has_bounds: true,
+		parsed_from: ParsedFrom::Str,
+	},
 	// Like `QualityByZoom`, a list in one string with a format of its own, so
 	// it is parsed whole and judged by its own parser.
 	TypeMapping {

@@ -4,7 +4,9 @@ use anyhow::Result;
 use async_trait::async_trait;
 use imageproc::image::{DynamicImage, Rgba, RgbaImage};
 use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata};
-use versatiles_core::{TileBBox, TileCoord, TileFormat, TileJSON, TileSchema, TileStream, WORLD_SIZE, bounded_number};
+use versatiles_core::{
+	Bounds, TileBBox, TileCoord, TileFormat, TileJSON, TileSchema, TileStream, WORLD_SIZE, bounded_number,
+};
 use versatiles_derive::context;
 use versatiles_image::color::HexColor;
 
@@ -14,11 +16,31 @@ use super::{
 	neighbourhood::{Border, Neighbourhood},
 	slope::maplibre_slope_exaggeration,
 };
-use crate::{PipelineFactory, vpl::VPLNode};
+use crate::{
+	PipelineFactory,
+	helpers::by_zoom::{ByZoom, ZoomValue},
+	vpl::VPLNode,
+};
 
 bounded_number! {
 	/// The intensity of the shading, over the range MapLibre accepts.
 	Exaggeration: f64, 0.0..=1.0;
+}
+
+impl ZoomValue for Exaggeration {
+	fn parse_zoom_value(text: &str) -> Result<Self> {
+		Self::try_from(text)
+	}
+}
+
+/// The intensity of the shading per zoom level, each value from 0 to 1.
+type ExaggerationByZoom = ByZoom<Exaggeration>;
+
+impl ExaggerationByZoom {
+	/// The range of each value, for a form to offer.
+	fn bounds() -> Bounds {
+		Exaggeration::bounds()
+	}
 }
 
 #[derive(versatiles_derive::VPLDecode, Clone, Debug)]
@@ -53,13 +75,19 @@ bounded_number! {
 /// chunks next to it. Across the antimeridian the neighbour wraps around.
 /// Where there is none, at the poles or the edge of the data, the edge pixels
 /// are repeated.
+///
+/// `exaggeration` takes a list per zoom level as well as a single number,
+/// written as `quality` in `raster_format`, where each `zoom:value` applies
+/// from that zoom level upwards. `exaggeration="0:0.8,10:0.5"` shades zoom 0
+/// to 9 more strongly than the zoom levels above. Below the first zoom level of
+/// a list, the value is `0.5`.
 struct Args {
 	/// Direction the light comes from, in degrees clockwise from north. Defaults to `335`.
 	#[vpl(default = "335")]
 	azimuth: Option<f64>,
-	/// Intensity of the shading, from 0 to 1. Defaults to `0.5`.
+	/// Intensity of the shading, from 0 to 1, also per zoom level. Defaults to `0.5`.
 	#[vpl(default = "0.5", step = "0.05")]
-	exaggeration: Option<Exaggeration>,
+	exaggeration: Option<ExaggerationByZoom>,
 	/// Colour of slopes facing away from the light. Defaults to `000000`.
 	#[vpl(default = "000000")]
 	shadow_color: Option<HexColor>,
@@ -208,7 +236,8 @@ impl Operation {
 
 		let style = Style {
 			azimuth: args.azimuth.unwrap_or(335.0).to_radians() + PI,
-			intensity: args.exaggeration.map_or(0.5, Exaggeration::get),
+			// Replaced per tile in `draw` by the exaggeration of its zoom level.
+			intensity: 0.5,
 			shadow: Style::premultiplied(args.shadow_color.as_ref(), [0, 0, 0, 255]),
 			highlight: Style::premultiplied(args.highlight_color.as_ref(), [255, 255, 255, 255]),
 			accent: Style::premultiplied(args.accent_color.as_ref(), [0, 0, 0, 255]),
@@ -231,7 +260,12 @@ impl Operation {
 
 		let format = *metadata.tile_format();
 		let ramp = args.ramp.clone();
+		let exaggeration = args.exaggeration;
 		let draw = Box::new(move |grid: &[f32], size: u32, coord: &TileCoord| {
+			let intensity = exaggeration
+				.and_then(|e| e.at(coord.level))
+				.map_or(0.5, Exaggeration::get);
+			let style = Style { intensity, ..style };
 			let image = DynamicImage::ImageRgba8(shade(grid, size, coord, &style, ramp.as_ref()));
 			let image = if opaque {
 				DynamicImage::ImageRgb8(image.into_rgb8())
@@ -525,6 +559,32 @@ mod tests {
 			let single = fresh.tile(&coord).await?.expect("a tile").into_image()?.to_rgba8();
 			assert_eq!(tile.into_image()?.to_rgba8(), single, "tile {coord:?}");
 		}
+		Ok(())
+	}
+
+	/// Each tile is shaded with the exaggeration of its zoom level, and below
+	/// the first level of a list with the default (#352).
+	#[rstest::rstest]
+	#[case("exaggeration=\"0:0.2,15:0.9\"", "exaggeration=0.9")]
+	#[case("exaggeration=\"0:0.2,16:0.9\"", "exaggeration=0.2")]
+	#[case("exaggeration=\"16:0.9\"", "")]
+	#[tokio::test]
+	async fn the_exaggeration_follows_the_zoom_level(#[case] per_zoom: &str, #[case] plain: &str) -> Result<()> {
+		let terrain = |x: f64, y: f64| (x * 0.05).sin() * 300.0 + y;
+		let shade = |args: &str| {
+			let vpl = format!("dem_hillshade {args}");
+			async move {
+				let op = hillshade(surface(DemEncoding::Mapbox, terrain), &vpl).await?;
+				shaded_image(&op, ORIGIN, ORIGIN).await
+			}
+		};
+		let expected = shade(plain).await?;
+		assert_eq!(shade(per_zoom).await?, expected);
+		assert_ne!(
+			shade("exaggeration=0.7").await?,
+			expected,
+			"the exaggeration should show"
+		);
 		Ok(())
 	}
 

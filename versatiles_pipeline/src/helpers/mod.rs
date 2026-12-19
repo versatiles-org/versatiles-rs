@@ -1,5 +1,6 @@
 #[cfg(test)]
 mod arrange_tiles;
+pub mod by_zoom;
 mod container_registry;
 mod csv;
 pub mod dummy_image_source;

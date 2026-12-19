@@ -10,6 +10,8 @@ use imageproc::image::{ColorType, ImageDecoder, Limits, codecs::png::PngDecoder}
 use versatiles_core::TileCoord;
 use versatiles_derive::context;
 
+use super::by_zoom::parse_by_zoom;
+
 /// An encoder quality setting resolved per zoom level.
 ///
 /// Carries the format of `quality=` in its type, so that `70,14:50,15:20` is
@@ -77,33 +79,14 @@ impl TryFrom<&str> for QualityByZoom {
 
 #[context("Parsing quality string")]
 fn parse_quality(text: &str) -> Result<[Option<QualityRange>; 32]> {
-	let mut result: [Option<QualityRange>; 32] = [None; 32];
-	let mut zoom: i32 = -1;
-	for part in text.split(',') {
-		let mut part = part.trim();
-		zoom += 1;
-		if part.is_empty() {
-			continue;
-		}
-		if let Some(idx) = part.find(':') {
-			zoom = part[0..idx].trim().parse()?;
-			ensure!(
-				(0..=31).contains(&zoom),
-				"zoom level must be between 0 and 31, but is {zoom}"
-			);
-			part = &part[(idx + 1)..];
-		}
+	parse_by_zoom(text, |part| {
 		// A plain number is a range of one value.
 		let (at_0, at_255) = part.split_once('-').unwrap_or((part, part));
-		let range = QualityRange {
+		Ok(QualityRange {
 			at_0: parse_value(at_0)?,
 			at_255: parse_value(at_255)?,
-		};
-		for z in zoom..32 {
-			result[usize::try_from(z).expect("zoom in 0..32 fits in usize")] = Some(range);
-		}
-	}
-	Ok(result)
+		})
+	})
 }
 
 fn parse_value(text: &str) -> Result<u8> {

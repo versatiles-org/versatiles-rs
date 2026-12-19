@@ -571,10 +571,12 @@ With a `ramp`, each pixel is the colour for its elevation with the shading drawn
 
 The slopes at a tile's edge are computed with the pixels of the adjacent tiles, so there are no seams. The tiles are read in chunks, several ahead of the ones being shaded, and the edges of every tile are kept for the chunks next to it. Across the antimeridian the neighbour wraps around. Where there is none, at the poles or the edge of the data, the edge pixels are repeated.
 
+`exaggeration` takes a list per zoom level as well as a single number, written as `quality` in `raster_format`, where each `zoom:value` applies from that zoom level upwards. `exaggeration="0:0.8,10:0.5"` shades zoom 0 to 9 more strongly than the zoom levels above. Below the first zoom level of a list, the value is `0.5`.
+
 ### Parameters
 
 - _`azimuth`: f64 (optional)_ - Direction the light comes from, in degrees clockwise from north. Defaults to `335`.
-- _`exaggeration`: 0..1 (optional)_ - Intensity of the shading, from 0 to 1. Defaults to `0.5`.
+- _`exaggeration`: 0..1 | zoom:0..1,... (optional)_ - Intensity of the shading, from 0 to 1, also per zoom level. Defaults to `0.5`.
 - _`shadow_color`: RRGGBB | [r,g,b] (optional)_ - Colour of slopes facing away from the light. Defaults to `000000`.
 - _`highlight_color`: RRGGBB | [r,g,b] (optional)_ - Colour of slopes facing the light. Defaults to `FFFFFF`.
 - _`accent_color`: RRGGBB | [r,g,b] (optional)_ - Colour that accentuates steep terrain, such as cliffs and gorges. Defaults to `000000`.
@@ -804,11 +806,19 @@ The mask is not reprojected: coordinates outside the WGS84 range are refused, as
 
 Overlapping polygons in the GeoJSON are merged first, so an area covered twice stays inside.
 
+A distance in meters looks different at every zoom level: a fade that looks right at one is invisible or far too wide at another. So `buffer` and `blur` take a list per zoom level as well as a single number, written as `quality` in `raster_format`, where each `zoom:value` applies from that zoom level upwards:
+
+```vpl
+from_container filename="satellite.versatiles" | raster_mask geojson="land.geojson" buffer="0:-2446,8:1500,11:4000" blur="0:2446,8:1500,11:4000"
+```
+
+Below the first zoom level of a list, the value is `0`. All zoom levels share one copy of the geometry.
+
 ### Parameters
 
 - **`geojson`: path or URL (required)** - Path or URL of a GeoJSON file holding a Polygon or MultiPolygon, in EPSG:4326 lon/lat degrees.
-- _`buffer`: f32 (optional)_ - Distance in meters by which to grow the mask, or shrink it when negative. Defaults to `0`.
-- _`blur`: f32 (optional)_ - Width in meters of the soft transition at the mask edge. Defaults to `0`.
+- _`buffer`: f64 | zoom:f64,... (optional)_ - Meters by which to grow the mask, or shrink it when negative, also per zoom level. Defaults to `0`.
+- _`blur`: f64 | zoom:f64,... (optional)_ - Width in meters of the soft transition at the mask edge, also per zoom level. Defaults to `0`.
 - _`blur_function`: BlurFunction (optional)_ - Values: `linear`, `cosine`. Falloff curve across the `blur` band. Defaults to `linear`.
 - _`invert`: bool (optional)_ - Whether to keep what lies outside the polygon instead of what lies inside. Defaults to `false`.
 
