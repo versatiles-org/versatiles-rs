@@ -12,12 +12,12 @@ use anyhow::{Result, anyhow, ensure};
 use async_trait::async_trait;
 use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata, TilesRuntime, Traversal};
 use versatiles_core::{
-	EpsgCode, TileBBox, TileCompression, TileFormat, TileJSON, TilePyramid, TileSchema, TileSize, TileStream, ZoomLevel,
+	EpsgCode, TileBBox, TileCompression, TileFormat, TileJSON, TileSchema, TileSize, TileStream, ZoomLevel,
 };
 use versatiles_derive::context;
 use versatiles_image::traits::DynamicImageTraitInfo;
 
-use super::{CrsExtent, GeoreferenceOverride, RasterSource, RasterTransform};
+use super::{CrsExtent, GeoreferenceOverride, RasterSource, RasterTransform, tile_pyramid_and_bounds};
 use crate::{
 	PipelineFactory,
 	factory::{OperationFactoryTrait, ReadOperationFactoryTrait},
@@ -165,11 +165,6 @@ impl Operation {
 			georeference,
 		)
 		.await?;
-		let mut bbox = *source.bbox();
-		if let Some(cutline_bbox) = source.cutline_bbox() {
-			bbox.intersect(cutline_bbox);
-		}
-		let bbox = &bbox;
 		let tile_size = u32::from(args.tile_size.map_or(512, |size| size.size()));
 
 		let level_max = match args.level_max {
@@ -178,7 +173,8 @@ impl Operation {
 		};
 		let level_min = args.level_min.map_or(level_max, u8::from);
 		log::trace!("Building tile pyramid: level_min={level_min}, level_max={level_max}, tile_size={tile_size}");
-		let tile_pyramid = TilePyramid::from_geo_bbox(level_min, level_max, bbox)?;
+		let (tile_pyramid, bounds) =
+			tile_pyramid_and_bounds(source.bboxes(), source.cutline_bbox(), level_min, level_max)?;
 
 		let metadata = TileSourceMetadata::new(
 			args.tile_format.map_or(TileFormat::PNG, TileFormat::from),
@@ -192,7 +188,7 @@ impl Operation {
 			metadata.tile_compression()
 		);
 		let mut tilejson = TileJSON {
-			bounds: Some(*bbox),
+			bounds: Some(bounds),
 			..Default::default()
 		};
 		metadata.update_tilejson(&mut tilejson);
@@ -266,7 +262,18 @@ impl TileSource for Operation {
 
 		let bbox = self.metadata.intersection_bbox(&bbox);
 
-		let bboxes: Vec<TileBBox> = bbox.iter_grid(count).collect();
+		// For a dataset that crosses the antimeridian, `bbox` reaches from the tiles
+		// at one end of a row to those at the other. The chunks in between hold none
+		// of them, so they are skipped, not read (#354).
+		let tile_pyramid = self.metadata.tile_pyramid();
+		let bboxes: Vec<TileBBox> = bbox
+			.iter_grid(count)
+			.filter(|chunk| {
+				tile_pyramid
+					.as_ref()
+					.is_none_or(|pyramid| pyramid.intersects_bbox(chunk))
+			})
+			.collect();
 		let size = self.tile_size;
 		let tile_format = *self.metadata.tile_format();
 		let source = Arc::clone(&self.source);
@@ -647,6 +654,45 @@ mod tests {
 			"north-east corner should sit at 10,10, got {bounds:?}"
 		);
 
+		Ok(())
+	}
+
+	/// A raster that crosses the antimeridian gives the tiles on both sides of it,
+	/// and none in between (#354). The first case is the 100 km × 100 km image in
+	/// Fiji from the issue, the second one a 0…360° raster.
+	#[rstest::rstest]
+	#[case::utm_zone_60s("32760", "800000,8200000,900000,8300000", 10, &[1023, 0, 1, 2], 556..=558)]
+	#[case::lon_0_to_360("4326", "170,-20,190,-10", 5, &[31, 0], 16..=17)]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_raster_across_the_antimeridian_gives_tiles_on_both_sides(
+		#[case] crs: &str,
+		#[case] bounds: &str,
+		#[case] level: u8,
+		#[case] columns: &[u32],
+		#[case] rows: std::ops::RangeInclusive<u32>,
+	) -> Result<()> {
+		let operation = PipelineFactory::new_dummy()
+			.operation_from_vpl(&format!(
+				"from_gdal_raster filename=\"../testdata/gradient.tif\" crs=\"{crs}\" bounds=\"{bounds}\" \
+				 tile_size=\"256\" level_min=\"{level}\" level_max=\"{level}\""
+			))
+			.await?;
+
+		let mut stream = operation.tile_stream(TileBBox::new_full(level)?).await?;
+		let mut coords = Vec::new();
+		while let Some((coord, _)) = stream.next().await {
+			coords.push((coord.x, coord.y));
+		}
+		coords.sort_unstable();
+		let mut expected: Vec<(u32, u32)> = columns
+			.iter()
+			.flat_map(|&x| rows.clone().map(move |y| (x, y)))
+			.collect();
+		expected.sort_unstable();
+		assert_eq!(coords, expected);
+
+		let [west, _, east, _] = operation.tilejson().bounds.expect("bounds").as_array();
+		assert_eq!((west, east), (-180.0, 180.0));
 		Ok(())
 	}
 

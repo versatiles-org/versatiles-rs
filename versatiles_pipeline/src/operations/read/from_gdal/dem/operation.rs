@@ -4,12 +4,14 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata, TilesRuntime, Traversal};
 use versatiles_core::{
-	EpsgCode, TileBBox, TileCompression, TileFormat, TileJSON, TilePyramid, TileSchema, TileSize, TileStream, ZoomLevel,
+	EpsgCode, TileBBox, TileCompression, TileFormat, TileJSON, TileSchema, TileSize, TileStream, ZoomLevel,
 };
 use versatiles_derive::context;
 use versatiles_image::traits::{DynamicImageTraitInfo, DynamicImageTraitOperation};
 
-use super::{CrsExtent, DemSource, GeoreferenceOverride, RasterTransform, dem_source::DemEncoding};
+use super::{
+	CrsExtent, DemSource, GeoreferenceOverride, RasterTransform, dem_source::DemEncoding, tile_pyramid_and_bounds,
+};
 use crate::{
 	PipelineFactory,
 	factory::{OperationFactoryTrait, ReadOperationFactoryTrait},
@@ -143,11 +145,6 @@ impl Operation {
 			GeoreferenceOverride::parse(args.crs.map(EpsgCode::code), args.bounds, args.geo_transform)?,
 		)
 		.await?;
-		let mut bbox = *source.bbox();
-		if let Some(cutline_bbox) = source.cutline_bbox() {
-			bbox.intersect(cutline_bbox);
-		}
-		let bbox = &bbox;
 		let tile_size = u32::from(args.tile_size.map_or(512, |size| size.size()));
 
 		let level_max = match args.level_max {
@@ -155,7 +152,8 @@ impl Operation {
 			None => source.level_max(tile_size)?,
 		};
 		let level_min = args.level_min.map_or(level_max, u8::from);
-		let tile_pyramid = TilePyramid::from_geo_bbox(level_min, level_max, bbox)?;
+		let (tile_pyramid, bounds) =
+			tile_pyramid_and_bounds(source.bboxes(), source.cutline_bbox(), level_min, level_max)?;
 
 		let metadata = TileSourceMetadata::new(
 			TileFormat::PNG,
@@ -170,7 +168,7 @@ impl Operation {
 		};
 
 		let mut tilejson = TileJSON {
-			bounds: Some(*bbox),
+			bounds: Some(bounds),
 			..Default::default()
 		};
 		metadata.update_tilejson(&mut tilejson);
@@ -219,7 +217,18 @@ impl TileSource for Operation {
 
 		let bbox = self.metadata.intersection_bbox(&bbox);
 
-		let bboxes: Vec<TileBBox> = bbox.iter_grid(count).collect();
+		// For a dataset that crosses the antimeridian, `bbox` reaches from the tiles
+		// at one end of a row to those at the other. The chunks in between hold none
+		// of them, so they are skipped, not read (#354).
+		let tile_pyramid = self.metadata.tile_pyramid();
+		let bboxes: Vec<TileBBox> = bbox
+			.iter_grid(count)
+			.filter(|chunk| {
+				tile_pyramid
+					.as_ref()
+					.is_none_or(|pyramid| pyramid.intersects_bbox(chunk))
+			})
+			.collect();
 		let size = self.tile_size;
 		let tile_format = *self.metadata.tile_format();
 		let source = Arc::clone(&self.source);

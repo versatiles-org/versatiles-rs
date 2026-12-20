@@ -349,8 +349,10 @@ impl RasterSource {
 		Ok(image)
 	}
 
-	pub fn bbox(&self) -> &GeoBBox {
-		self.pool.bbox()
+	/// The area of the dataset in EPSG:4326: one box, or two if it crosses the
+	/// antimeridian.
+	pub fn bboxes(&self) -> &[GeoBBox] {
+		self.pool.bboxes()
 	}
 
 	pub fn level_max(&self, tile_size: u32) -> Result<u8> {
@@ -486,7 +488,9 @@ mod tests {
 	fn test_bbox() {
 		let bbox_in = GeoBBox::new(14.0, 49.0, 24.0, 55.0).unwrap();
 		let ds = RasterSource::from_testdata(bbox_in, 3).unwrap();
-		let bbox_out = ds.bbox();
+		let [bbox_out] = ds.bboxes() else {
+			panic!("{:?}", ds.bboxes())
+		};
 		assert!((bbox_out.x_min - 14.0).abs() < 0.001);
 		assert!((bbox_out.y_min - 49.0).abs() < 0.001);
 		assert!((bbox_out.x_max - 24.0).abs() < 0.001);

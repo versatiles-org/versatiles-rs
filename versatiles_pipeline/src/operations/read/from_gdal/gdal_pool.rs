@@ -87,7 +87,7 @@ impl Manager for GdalManager {
 #[derive(Clone)]
 pub struct GdalPool {
 	pool: Pool<GdalManager>,
-	bbox: GeoBBox,
+	bboxes: Vec<GeoBBox>,
 	pixel_size: f64,
 }
 
@@ -124,10 +124,10 @@ impl GdalPool {
 			dataset.raster_count()
 		);
 		let instance = Instance::new(dataset);
-		let bbox = instance.bbox()?;
+		let bboxes = instance.bboxes()?;
 		let pixel_size = instance.pixel_size()?;
 		log::trace!("Dataset pixel_size (m/px): {pixel_size:.6}");
-		log::trace!("Dataset bbox (EPSG:4326): {bbox:?}");
+		log::trace!("Dataset bboxes (EPSG:4326): {bboxes:?}");
 
 		// Open a second probe dataset for callers to inspect
 		// (the first one was consumed by Instance::new above).
@@ -144,7 +144,14 @@ impl GdalPool {
 			.build()
 			.context("failed to build deadpool")?;
 
-		Ok((GdalPool { pool, bbox, pixel_size }, probe))
+		Ok((
+			GdalPool {
+				pool,
+				bboxes,
+				pixel_size,
+			},
+			probe,
+		))
 	}
 
 	/// Get an instance from the pool.
@@ -157,8 +164,10 @@ impl GdalPool {
 		Ok(PooledInstance(obj))
 	}
 
-	pub fn bbox(&self) -> &GeoBBox {
-		&self.bbox
+	/// The area of the dataset in EPSG:4326: one box, or two if it crosses the
+	/// antimeridian, see [`Instance::bboxes`].
+	pub fn bboxes(&self) -> &[GeoBBox] {
+		&self.bboxes
 	}
 
 	/// Compute the **maximum** Web-Mercator zoom level supported by this dataset's
@@ -202,7 +211,7 @@ impl std::fmt::Debug for GdalPool {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("GdalPool")
 			.field("pool", &"<deadpool::Pool<GdalManager>>")
-			.field("bbox", &self.bbox)
+			.field("bboxes", &self.bboxes)
 			.field("pixel_size", &self.pixel_size)
 			.finish()
 	}

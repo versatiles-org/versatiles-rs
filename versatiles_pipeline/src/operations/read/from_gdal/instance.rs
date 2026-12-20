@@ -65,8 +65,13 @@ impl Instance {
 		})
 	}
 
+	/// The area of the dataset in EPSG:4326, within the latitudes of Web
+	/// Mercator.
+	///
+	/// It is one box, or two if the area crosses the antimeridian, since a
+	/// [`GeoBBox`] can't: one up to 180 and one from -180.
 	#[context("Failed to compute bounding box for GDAL dataset")]
-	pub fn bbox(&self) -> Result<GeoBBox> {
+	pub fn bboxes(&self) -> Result<Vec<GeoBBox>> {
 		log::trace!("Computing dataset_bbox()");
 		let gt = self.geo_transform()?;
 
@@ -98,12 +103,9 @@ impl Instance {
 		}
 		let bounds = coord_transform.transform_bounds(&envelope, 21)?;
 
-		// Coordinates seem to be flipped in OGREnvelope
-		let mut bbox = GeoBBox::new_normalized(bounds[0], bounds[1], bounds[2], bounds[3]);
-		bbox.limit_to_mercator();
-
-		log::trace!("bounding box: {bbox:?}");
-		Ok(bbox)
+		let bboxes = split_at_antimeridian(bounds);
+		log::trace!("bounding boxes: {bboxes:?}");
+		Ok(bboxes)
 	}
 
 	/// Estimate the dataset's native pixel size **in meters/pixel (EPSG:3857)**.
@@ -171,6 +173,36 @@ impl Instance {
 	}
 }
 
+/// Turns `[west, south, east, north]` in EPSG:4326, as `transform_bounds`
+/// returns them, into one or two boxes within -180…180, limited to the
+/// latitudes of Web Mercator.
+///
+/// `transform_bounds` marks an area that crosses the antimeridian with a west
+/// edge greater than its east edge. Sorting the two would give the rest of the
+/// world instead (#354). A dataset in geographic coordinates can also reach
+/// past 180, as a 0…360° grid does, and is wrapped the same way.
+fn split_at_antimeridian([west, south, east, north]: [f64; 4]) -> Vec<GeoBBox> {
+	let east = if west > east { east + 360.0 } else { east };
+	// Moves the west edge into -180…180, and the east edge with it.
+	let shift = ((west + 180.0) / 360.0).floor() * 360.0;
+	let (west, east) = (west - shift, east - shift);
+
+	let mut bboxes = if east - west >= 360.0 {
+		vec![GeoBBox::new_normalized(-180.0, south, 180.0, north)]
+	} else if east <= 180.0 {
+		vec![GeoBBox::new_normalized(west, south, east, north)]
+	} else {
+		vec![
+			GeoBBox::new_normalized(west, south, 180.0, north),
+			GeoBBox::new_normalized(-180.0, south, east - 360.0, north),
+		]
+	};
+	for bbox in &mut bboxes {
+		bbox.limit_to_mercator();
+	}
+	bboxes
+}
+
 #[cfg(test)]
 mod tests {
 	use gdal::DriverManager;
@@ -208,7 +240,9 @@ mod tests {
 		ds.set_spatial_ref(&get_spatial_ref(4326)?)?;
 		ds.set_geo_transform(&transform)?;
 
-		let bbox = Instance::new(ds).bbox()?.as_array();
+		let bboxes = Instance::new(ds).bboxes()?;
+		assert_eq!(bboxes.len(), 1, "{bboxes:?}");
+		let bbox = bboxes[0].as_array();
 		for (actual, expected) in bbox.into_iter().zip(expected) {
 			assert!((actual - expected).abs() < 1e-6, "{bbox:?}");
 		}
@@ -250,7 +284,7 @@ mod tests {
 		}
 		let inst = Instance::new(ds);
 
-		for error in [inst.bbox().unwrap_err(), inst.pixel_size().unwrap_err()] {
+		for error in [inst.bboxes().unwrap_err(), inst.pixel_size().unwrap_err()] {
 			let msg = format!("{error:#}");
 			assert!(msg.ends_with(expected), "{msg}");
 		}
@@ -273,7 +307,9 @@ mod tests {
 			(bbox_in[1] - bbox_in[3]) / 100.0,
 		])?;
 		let inst = Instance::new(ds);
-		let bbox = inst.bbox()?;
+		let bboxes = inst.bboxes()?;
+		assert_eq!(bboxes.len(), 1, "{bboxes:?}");
+		let bbox = bboxes[0];
 
 		if (bbox.x_min - bbox_out[0]).abs() > 1e-3
 			|| (bbox.y_min - bbox_out[1]).abs() > 1e-3
@@ -286,6 +322,51 @@ mod tests {
 				bbox_out
 			);
 		}
+		Ok(())
+	}
+
+	fn assert_bboxes(actual: &[GeoBBox], expected: &[[f64; 4]]) {
+		let rounded = |b: &GeoBBox| b.as_array().map(|v| (v * 1000.0).round() / 1000.0);
+		let actual: Vec<[f64; 4]> = actual.iter().map(rounded).collect();
+		assert_eq!(actual, expected);
+	}
+
+	#[rstest]
+	#[case::inside([10.0, 20.0, 30.0, 40.0], &[[10.0, 20.0, 30.0, 40.0]])]
+	#[case::whole_width([-180.0, 0.0, 180.0, 10.0], &[[-180.0, 0.0, 180.0, 10.0]])]
+	#[case::up_to_180([170.0, 0.0, 180.0, 10.0], &[[170.0, 0.0, 180.0, 10.0]])]
+	#[case::crossing([179.5, 0.0, -179.0, 10.0], &[[179.5, 0.0, 180.0, 10.0], [-180.0, 0.0, -179.0, 10.0]])]
+	#[case::past_180([170.0, 0.0, 190.0, 10.0], &[[170.0, 0.0, 180.0, 10.0], [-180.0, 0.0, -170.0, 10.0]])]
+	#[case::beyond_180([185.0, 0.0, 190.0, 10.0], &[[-175.0, 0.0, -170.0, 10.0]])]
+	#[case::beyond_minus_180([-190.0, 0.0, -185.0, 10.0], &[[170.0, 0.0, 175.0, 10.0]])]
+	#[case::starting_at_180([180.0, 0.0, 190.0, 10.0], &[[-180.0, 0.0, -170.0, 10.0]])]
+	#[case::more_than_once_around([0.0, 0.0, 400.0, 10.0], &[[-180.0, 0.0, 180.0, 10.0]])]
+	#[case::poles([-10.0, -90.0, 10.0, 90.0], &[[-10.0, -85.051, 10.0, 85.051]])]
+	fn split_at_antimeridian_wraps_longitudes(#[case] bounds: [f64; 4], #[case] expected: &[[f64; 4]]) {
+		assert_bboxes(&split_at_antimeridian(bounds), expected);
+	}
+
+	/// A raster that crosses the antimeridian covers both sides of it, not the
+	/// rest of the world (#354).
+	#[rstest]
+	#[case::utm_zone_60s(32760, [800_000.0, 8_200_000.0, 900_000.0, 8_300_000.0], &[[179.794, -16.262, 180.0, -15.346], [-180.0, -16.262, -179.259, -15.346]])]
+	#[case::lon_0_to_360(4326, [170.0, -20.0, 190.0, -10.0], &[[170.0, -20.0, 180.0, -10.0], [-180.0, -20.0, -170.0, -10.0]])]
+	fn bboxes_across_the_antimeridian(
+		#[case] epsg: u32,
+		#[case] bbox_in: [f64; 4],
+		#[case] expected: &[[f64; 4]],
+	) -> Result<()> {
+		let mut ds = mem_dataset(100, 100, 1);
+		ds.set_spatial_ref(&get_spatial_ref(epsg)?)?;
+		ds.set_geo_transform(&[
+			bbox_in[0],
+			(bbox_in[2] - bbox_in[0]) / 100.0,
+			0.0,
+			bbox_in[3],
+			0.0,
+			(bbox_in[1] - bbox_in[3]) / 100.0,
+		])?;
+		assert_bboxes(&Instance::new(ds).bboxes()?, expected);
 		Ok(())
 	}
 }
