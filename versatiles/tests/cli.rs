@@ -25,5 +25,8 @@ mod credentials;
 mod export;
 #[path = "cli/help.rs"]
 mod help;
+#[cfg(feature = "gdal")]
+#[path = "cli/mosaic.rs"]
+mod mosaic;
 #[path = "cli/reduce.rs"]
 mod reduce;

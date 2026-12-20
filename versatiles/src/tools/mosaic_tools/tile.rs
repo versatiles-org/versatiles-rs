@@ -129,11 +129,12 @@ pub async fn run(args: &Tile, runtime: &TilesRuntime) -> Result<()> {
 	let quality_map = args.quality_map.as_deref().map(std::path::absolute).transpose()?;
 	let pipeline = build_pipeline(args, quality_map.as_deref());
 
-	// Resolve the input image directory for relative path resolution
-	let input_path = std::path::Path::new(&args.input_image);
-	let dir = input_path.parent().unwrap_or(std::path::Path::new("."));
+	// The input image is given as typed, so it is relative to where the
+	// command runs. Resolved against its own folder instead, as it used to be,
+	// `dir/image.tif` was looked for at `dir/dir/image.tif`.
+	let dir = std::env::current_dir()?;
 
-	let reader = PipelineReader::from_pipeline(pipeline, "mosaic_tile", dir, runtime.clone()).await?;
+	let reader = PipelineReader::from_pipeline(pipeline, "mosaic_tile", &dir, runtime.clone()).await?;
 	let source = reader.into_shared();
 
 	// Without --max-zoom, the base level is only known now. The filter keeps
