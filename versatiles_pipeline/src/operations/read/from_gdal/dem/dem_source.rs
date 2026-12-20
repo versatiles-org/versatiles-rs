@@ -87,8 +87,10 @@ fn reproject_to_float_dataset(
 	let h_src_ds = instance.dataset().c_dataset();
 	let h_dst_ds = dst_ds.c_dataset();
 
-	// Create cutline geometry from WKT — must live until after warp completes
-	let cutline_geom = cutline.map(Cutline::create_ogr_geometry).transpose()?;
+	// Made before the warp options, so that no error can leave them undestroyed.
+	let cutline_wkt = cutline
+		.map(|cutline| std::ffi::CString::new(cutline.wkt_in_source_pixels()))
+		.transpose()?;
 
 	unsafe {
 		use gdal_sys::{
@@ -139,8 +141,12 @@ fn reproject_to_float_dataset(
 		(*options_ptr).eResampleAlg = ResampleAlg::Bilinear.as_gdal();
 		(*options_ptr).dfWarpMemoryLimit = 512.0 * 1024.0 * 1024.0;
 
-		if let Some(ref geom) = cutline_geom {
-			(*options_ptr).hCutline = geom.c_geometry();
+		// GDAL parses the cutline itself, and owns and frees the geometry. It was
+		// passed as `hCutline` before, which `GDALDestroyWarpOptions` freed, and
+		// then Rust freed it a second time.
+		if let Some(wkt) = &cutline_wkt {
+			(*options_ptr).papszWarpOptions =
+				CSLSetNameValue((*options_ptr).papszWarpOptions, c"CUTLINE".as_ptr(), wkt.as_ptr());
 		}
 
 		(*options_ptr).pTransformerArg = GDALCreateGenImgProjTransformer2(h_src_ds, h_dst_ds, core::ptr::null_mut());
@@ -167,7 +173,6 @@ fn reproject_to_float_dataset(
 			bail!("{:?}", CPLGetLastErrorMsg());
 		}
 	}
-	// cutline_geom dropped here — GDAL only borrows hCutline during warp
 
 	log::trace!("reproject_to_float_dataset complete");
 	Ok(dst_ds)
@@ -241,7 +246,10 @@ impl DemSource {
 			let srs = probe
 				.spatial_ref()
 				.context("GDAL dataset must have a spatial reference for cutline support")?;
-			Some(Cutline::from_geojson(path, &srs)?)
+			let geo_transform = probe
+				.geo_transform()
+				.context("GDAL dataset must have a geotransform for cutline support")?;
+			Some(Cutline::from_geojson(path, &srs, &geo_transform)?)
 		} else {
 			None
 		};

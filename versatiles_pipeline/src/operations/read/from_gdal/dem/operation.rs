@@ -584,6 +584,27 @@ mod tests {
 		Ok(())
 	}
 
+	/// A cutline clips the tiles where it lies. Every cutline crashed GDAL
+	/// before, and was taken as pixel coordinates once it no longer did.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_cutline_clips_the_tiles_where_it_lies() -> Result<()> {
+		use crate::operations::read::from_gdal::cutline_test::{CUTLINE, DATA, assert_cut_at_19_degrees};
+
+		let (_tmp, dem_path) = create_temp_dem();
+		let tmp = tempfile::tempdir()?;
+		let cutline = tmp.path().join("cutline.geojson");
+		std::fs::write(&cutline, CUTLINE)?;
+		let [west, south, east, north] = DATA;
+		let operation = PipelineFactory::new_dummy()
+			.operation_from_vpl(&format!(
+				"from_gdal_dem filename=\"{dem_path}\" crs=\"4326\" bounds=\"{west},{south},{east},{north}\" \
+				 cutline=\"{}\" tile_size=\"256\" level_min=\"7\" level_max=\"7\"",
+				cutline.display()
+			))
+			.await?;
+		assert_cut_at_19_degrees(operation.as_ref()).await
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn test_tile_stream_empty_bbox() -> Result<()> {
 		let (_tmp, dem_path) = create_temp_dem();

@@ -47,3 +47,53 @@ fn tile_pyramid_and_bounds(
 	}
 	Ok((tile_pyramid, bounds))
 }
+
+/// End to end, a cutline clips the tiles where it lies, for both operations.
+#[cfg(test)]
+pub(crate) mod cutline_test {
+	use anyhow::Result;
+	use versatiles_container::TileSource;
+	use versatiles_core::{GeoBBox, TileBBox};
+
+	/// The area of the test data: 14…24° E, 49…55° N.
+	pub const DATA: [f64; 4] = [14.0, 49.0, 24.0, 55.0];
+
+	/// A cutline around the western half of [`DATA`], up to 19° E.
+	pub const CUTLINE: &str =
+		r#"{"type": "Polygon", "coordinates": [[[14, 49], [19, 49], [19, 55], [14, 55], [14, 49]]]}"#;
+
+	/// Checks that `source`, made from [`DATA`] with [`CUTLINE`], ends at 19° E:
+	/// at zoom 7, no tile lies east of it, and in the tiles across it, the
+	/// pixels just west of 19° E hold data and those just east of it are
+	/// transparent.
+	pub async fn assert_cut_at_19_degrees(source: &dyn TileSource) -> Result<()> {
+		let bbox = TileBBox::from_geo_bbox(7, &GeoBBox::try_from(DATA)?)?;
+		let tiles = source.tile_stream(bbox).await?.to_vec().await;
+
+		let mut across = 0;
+		for (coord, tile) in tiles {
+			let geo = coord.to_geo_bbox();
+			assert!(geo.x_min < 19.0, "{coord:?} lies east of the cutline");
+			if geo.x_max <= 19.0 {
+				continue;
+			}
+			across += 1;
+			let image = tile.into_image()?.to_rgba8();
+			#[expect(
+				clippy::cast_possible_truncation,
+				clippy::cast_sign_loss,
+				reason = "the longitudes asked for lie within the tile, so the column does too"
+			)]
+			let column = |lon: f64| ((lon - geo.x_min) / (geo.x_max - geo.x_min) * f64::from(image.width())) as u32;
+			let image = &image;
+			let alpha = |x: u32| (0..image.height()).map(move |y| image.get_pixel(x, y)[3]);
+			assert!(
+				alpha(column(18.97)).any(|a| a == 255),
+				"{coord:?} has no data west of 19° E"
+			);
+			assert!(alpha(column(19.03)).all(|a| a == 0), "{coord:?} has data east of 19° E");
+		}
+		assert!(across > 0, "no tile reaches across 19° E");
+		Ok(())
+	}
+}
