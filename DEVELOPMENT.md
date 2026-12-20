@@ -280,7 +280,7 @@ hit it if you depend on `versatiles` with the `gdal` feature _and_ build GDAL st
 error: failed to select a version for `libsqlite3-sys`.
     ... required by package `proj-sys v0.27.0`
 package `libsqlite3-sys` links to the native library `sqlite3`, but it conflicts with a
-previous package which links to `sqlite3` as well: package `libsqlite3-sys v0.40.0`
+previous package which links to `sqlite3` as well: package `libsqlite3-sys v0.41.0`
 ```
 
 `libsqlite3-sys` declares `links = "sqlite3"`, so cargo permits exactly one copy per graph. Two
@@ -290,27 +290,30 @@ chains want it and their requirements do not overlap:
 | ----------------------------------------------------- | --------------- |
 | `gdal-sys` (`bundled`) → `gdal-src` → `proj-sys` 0.27 | `>=0.28, <0.36` |
 | `gdal-src` with `driver_sqlite`                       | `>=0.28, <0.37` |
-| `versatiles_container` → `rusqlite` 0.43              | `^0.40`         |
+| `versatiles_container` → `rusqlite` 0.44              | `^0.41`         |
 
 Neither ceiling is a real incompatibility: both crates use `libsqlite3-sys` only for linkage and
 for the `DEP_SQLITE3_INCLUDE` and `DEP_SQLITE3_LIB_DIR` build-script keys. `proj-sys` 0.28 allows
-any 0.x since [georust/proj#261](https://github.com/georust/proj/pull/261), but `gdal-src` 0.3
-still requires `proj-sys` 0.27. [georust/gdal#741](https://github.com/georust/gdal/pull/741) moves
-it to 0.28 and lifts its own ceiling as well.
+any 0.x since [georust/proj#261](https://github.com/georust/proj/pull/261), and `gdal-src` on
+georust/gdal `master` uses it since
+[georust/gdal#735](https://github.com/georust/gdal/pull/735). But the `gdal-src` on crates.io is
+still 0.3.0, with `proj-sys` 0.27.
 
-Until a `gdal-src` with that change is on crates.io, patch `gdal-src` in the **consuming
-application's** workspace root — `[patch]` is only honoured there, so adding it here would not help
-you:
+Until a newer `gdal-src` is on crates.io, patch it in the **consuming application's** workspace
+root — `[patch]` is only honoured there, so adding it here would not help you:
 
 ```toml
 [patch.crates-io]
-gdal-src = { git = "https://github.com/MichaelKreil/gdal", rev = "3bab0f746c1c678abc667460dffea55c7ed33923" }
+gdal-src = { git = "https://github.com/georust/gdal", rev = "3c4fa48ca322ed7bda80bb50df2de01b2a6aa4ef" }
 ```
 
-With `versatiles` 5.15 from crates.io, `gdal` and `gdal-sys/bundled`, the graph then resolves on a
-single `libsqlite3-sys` 0.40 shared by both chains, with no downgrade of `rusqlite`. Remove the
-stanza once `gdal-src` is released with #741. Note that a library published to crates.io cannot
-carry a `[patch]` of its own, so this workaround is available to applications only.
+With `versatiles` 5.19 from crates.io, `gdal` and `gdal-sys/bundled`, the graph then resolves on a
+single `libsqlite3-sys` 0.41 shared by both chains, with no downgrade of `rusqlite`. The SQLite
+driver (`gdal-sys/bundled-driver-sqlite`) still conflicts, because `gdal-src` on `master` caps
+`libsqlite3-sys` itself at `<0.41`; [georust/gdal#741](https://github.com/georust/gdal/pull/741)
+lifts that cap. Remove the stanza once a `gdal-src` newer than 0.3.0 is released. Note that a
+library published to crates.io cannot carry a `[patch]` of its own, so this workaround is available
+to applications only.
 
 ### Clippy Warnings
 
