@@ -20,10 +20,10 @@ pub(crate) mod mask_unit;
 
 use anyhow::{Result, bail};
 use blur_function::BlurFunction;
-use mask_geometry::{MaskGeometry, TileClassification};
+use mask_geometry::{MaskGeometry, TileClassification, read_mask_polygons, wrapped_across_the_antimeridian};
 use mask_unit::MaskUnit;
 use versatiles_container::{Tile, TileSource, TileSourceMetadata};
-use versatiles_core::{MAX_ZOOM_LEVEL, TileBBox, TileCoord, TileFormat, TilePyramid, WORLD_SIZE};
+use versatiles_core::{EARTH_RADIUS, MAX_ZOOM_LEVEL, TileBBox, TileCoord, TileFormat, TilePyramid, WORLD_SIZE};
 use versatiles_derive::context;
 use versatiles_image::DynamicImage;
 
@@ -54,6 +54,10 @@ use crate::{
 ///
 /// Overlapping polygons in the GeoJSON are merged first, so an area covered
 /// twice stays inside.
+///
+/// The map continues across the 180° meridian, and so does the mask. Polygons
+/// cut there, as most global datasets are, are no edge of it where they meet,
+/// and a buffer or blur reaches across it.
 ///
 /// `buffer` and `blur` are given in `unit`. `meters`, `km` and `miles` are
 /// distances on the ground. Web Mercator stretches the map towards the poles,
@@ -150,22 +154,53 @@ impl Operation {
 			)?),
 		};
 
-		let mask = MaskGeometry::from_geojson(geojson.as_slice(), 0.0, 0.0, blur_function)
-			.with_context(|| format!("reading the mask {}", args.geojson))?
-			.inverted(args.invert.unwrap_or(false))
-			.measured_on_ground(unit.meters().is_some());
-		let masks: Vec<MaskGeometry> = (0..=MAX_ZOOM_LEVEL)
+		// The buffer and the blur of each zoom level, in the meters of the mask.
+		let pixel = |level: u8, tile_size: u16| WORLD_SIZE / f64::from(1u32 << level) / f64::from(tile_size);
+		let edges: Vec<(f64, f64)> = (0..=MAX_ZOOM_LEVEL)
 			.map(|level| {
 				// What one of the unit is in the meters of the mask: on the
 				// ground, or in Web Mercator for pixels.
 				let factor = match (unit.meters(), tile_size) {
 					(Some(meters), _) => meters,
-					(None, Some(size)) => WORLD_SIZE / f64::from(1u32 << level) / f64::from(size.size()),
+					(None, Some(size)) => pixel(level, size.size()),
 					(None, None) => unreachable!("the tile size is known for pixels"),
 				};
 				let at = |value: Option<&DistanceByZoom>| value.and_then(|v| v.at(level)).unwrap_or(0.0) * factor;
-				mask.with_edge(at(args.buffer.as_ref()), at(args.blur.as_ref()))
+				(at(args.buffer.as_ref()), at(args.blur.as_ref()))
 			})
+			.collect();
+
+		// How far across the antimeridian the edge of the mask can still matter at
+		// any zoom level, in Web Mercator meters: the buffer and the blur, on the
+		// ground up to their scale at the edge of the map, and the pixel of
+		// antialiasing. Where the tile size isn't known, it is taken as 256, the
+		// smallest common one, which gives the widest pixel.
+		let ground_scale = if unit.meters().is_some() {
+			(WORLD_SIZE / 2.0 / EARTH_RADIUS).cosh()
+		} else {
+			1.0
+		};
+		let antialiasing_tile_size = tile_size.map_or(256, |size| size.size());
+		let reach = (0..=MAX_ZOOM_LEVEL)
+			.zip(&edges)
+			.map(|(level, &(buffer, blur))| {
+				(buffer.abs() + blur.max(0.0)) * ground_scale + pixel(level, antialiasing_tile_size)
+			})
+			.fold(0.0, f64::max);
+
+		let polygons =
+			read_mask_polygons(geojson.as_slice()).with_context(|| format!("reading the mask {}", args.geojson))?;
+		let mask = MaskGeometry::from_mercator(
+			wrapped_across_the_antimeridian(polygons, reach),
+			0.0,
+			0.0,
+			blur_function,
+		)?
+		.inverted(args.invert.unwrap_or(false))
+		.measured_on_ground(unit.meters().is_some());
+		let masks: Vec<MaskGeometry> = edges
+			.iter()
+			.map(|&(buffer, blur)| mask.with_edge(buffer, blur))
 			.collect();
 
 		// Clip tile_pyramid to the ground the mask can still tint — the polygon plus the
@@ -880,6 +915,92 @@ mod tests {
 				"level {level}: {per_row} partial pixels per row"
 			);
 		}
+		Ok(())
+	}
+
+	/// A GeoJSON file with one polygon per `[west, south, east, north]`.
+	fn rectangles(boxes: &[[f64; 4]]) -> assert_fs::NamedTempFile {
+		let polygons: Vec<String> = boxes
+			.iter()
+			.map(|[w, s, e, n]| format!("[[[{w},{s}],[{e},{s}],[{e},{n}],[{w},{n}],[{w},{s}]]]"))
+			.collect();
+		let file = assert_fs::NamedTempFile::new("rectangles.geojson").unwrap();
+		file
+			.write_str(&format!(
+				r#"{{"type": "MultiPolygon", "coordinates": [{}]}}"#,
+				polygons.join(",")
+			))
+			.unwrap();
+		file
+	}
+
+	/// The alpha of every pixel of the tile at `lon`, `lat` and `level`, masked
+	/// by `mask` with `args` from an opaque source, row by row; `None` if the
+	/// tile is dropped.
+	async fn alpha_at(
+		mask: &assert_fs::NamedTempFile,
+		args: &str,
+		lon: f64,
+		lat: f64,
+		level: u8,
+	) -> Result<Option<Vec<u8>>> {
+		let vpl = format!(
+			"from_color color=FF0000 format=png | raster_mask geojson='{}' {args}",
+			mask.path().display()
+		);
+		let pixels = pixels_at(&vpl, TileCoord::from_geo(lon, lat, level)?).await?;
+		Ok(pixels.map(|rgba| rgba.as_chunks::<4>().0.iter().map(|pixel| pixel[3]).collect()))
+	}
+
+	/// Land cut at ±180°, as OSM's is, continues across the meridian: it is no
+	/// edge, with or without a buffer or blur, and not even the pixel of
+	/// antialiasing fades it (#355).
+	#[rstest::rstest]
+	#[case::no_blur("")]
+	#[case::blur_in_pixels("blur=8 unit=px")]
+	#[case::blur_in_meters("blur=100000")]
+	#[case::negative_buffer("buffer=-4 blur=4 unit=px")]
+	#[tokio::test]
+	async fn rectangles_that_meet_at_the_antimeridian_leave_no_seam(#[case] args: &str) -> Result<()> {
+		let mask = rectangles(&[[150.0, -40.0, 180.0, 40.0], [-180.0, -40.0, -150.0, 40.0]]);
+		for level in [4, 9] {
+			for lon in [179.99, -179.99] {
+				let alpha = alpha_at(&mask, args, lon, 10.0, level).await?.expect("a tile");
+				let width = alpha.len().isqrt();
+				let lowest = alpha
+					.iter()
+					.enumerate()
+					.min_by_key(|(_, a)| **a)
+					.map(|(i, a)| (i % width, i / width, *a));
+				assert!(
+					alpha.iter().all(|&a| a == 255),
+					"{args}: level {level}, {lon}°, width {width}, lowest (col, row, alpha) {lowest:?}"
+				);
+			}
+		}
+		Ok(())
+	}
+
+	/// A rectangle that ends at 180°, with nothing on the other side, still
+	/// fades out there, and the outer half of its fade continues on the other
+	/// side, where it used to be cut off.
+	#[tokio::test]
+	async fn a_rectangle_that_ends_at_the_antimeridian_fades_out_across_it() -> Result<()> {
+		let mask = rectangles(&[[150.0, -40.0, 180.0, 40.0]]);
+		let args = "blur=8 unit=px";
+		let east = alpha_at(&mask, args, 179.99, 10.0, 4).await?.expect("a tile");
+		let west = alpha_at(&mask, args, -179.99, 10.0, 4).await?.expect("a tile");
+		let width = east.len().isqrt();
+		let row = width * width / 2;
+		// Half a pixel inside and half a pixel outside of the edge at 180°.
+		assert!(
+			(120..=150).contains(&east[row + width - 1]),
+			"{}",
+			east[row + width - 1]
+		);
+		assert!((105..=135).contains(&west[row]), "{}", west[row]);
+		assert!(west[row] < east[row + width - 1] && west[row + 4] < west[row]);
+		assert_eq!(west[row + 12], 0, "the fade ends 8 pixels past the edge");
 		Ok(())
 	}
 

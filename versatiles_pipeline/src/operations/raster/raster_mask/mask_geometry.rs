@@ -10,11 +10,10 @@
 use std::{ops::Range, sync::Arc};
 
 use anyhow::{Result, ensure};
-use geo::{BoundingRect, Orient, orient::Direction, unary_union};
-use geo_types::{Geometry, LineString, MultiPolygon, Polygon};
+use geo::{BooleanOps, BoundingRect, MapCoords, Orient, Translate, orient::Direction, unary_union};
+use geo_types::{Coord, Geometry, LineString, MultiPolygon, Polygon, Rect};
 use rstar::{AABB, PointDistance, RTree, RTreeObject};
 use versatiles_core::{EARTH_RADIUS, GeoBBox, WORLD_SIZE};
-use versatiles_derive::context;
 use versatiles_geometry::{
 	ext::{MercatorExt, ensure_wgs84_degrees},
 	geojson::read_geojson,
@@ -146,6 +145,13 @@ pub struct MaskGeometry {
 	/// Bounding box in Mercator meters [x_min, y_min, x_max, y_max]
 	bounds_mercator: [f64; 4],
 
+	/// The bounding box of what lies in the world or reaches its edge, in
+	/// Mercator meters. Unlike [`Self::bounds_mercator`], it leaves out the
+	/// copies of polygons beyond the antimeridian that lie entirely outside
+	/// the world (see [`wrapped_across_the_antimeridian`]), which only serve
+	/// to measure distances across it.
+	world_bounds_mercator: [f64; 4],
+
 	/// Buffer distance in meters (positive = expand, negative = shrink):
 	/// Web Mercator meters, or meters on the ground if `ground` is set.
 	buffer_meters: f64,
@@ -196,7 +202,8 @@ impl MaskGeometry {
 	///
 	/// # Errors
 	/// Returns an error if the document cannot be parsed, or if no valid polygons are found.
-	#[context("Loading mask geometry from GeoJSON")]
+	#[cfg(test)]
+	#[versatiles_derive::context("Loading mask geometry from GeoJSON")]
 	pub fn from_geojson(
 		geojson: &[u8],
 		buffer_meters: f64,
@@ -226,6 +233,7 @@ impl MaskGeometry {
 			.bounding_rect()
 			.ok_or_else(|| anyhow::anyhow!("Mask geometry is empty - no polygons found"))?;
 		let bounds_mercator = [rect.min().x, rect.min().y, rect.max().x, rect.max().y];
+		let world_bounds_mercator = world_bounds(&multi_polygon).unwrap_or(bounds_mercator);
 
 		let blur_meters = blur_meters.max(0.0);
 		let outer_threshold = buffer_meters + blur_meters;
@@ -234,6 +242,7 @@ impl MaskGeometry {
 			polygon_mercator: Arc::new(multi_polygon),
 			edge_rtree: Arc::new(edge_rtree),
 			bounds_mercator,
+			world_bounds_mercator,
 			buffer_meters,
 			blur_meters,
 			blur_function,
@@ -364,6 +373,119 @@ pub fn read_mask_polygons(geojson: &[u8]) -> Result<MultiPolygon<f64>> {
 	let merged = unary_union(&multi_polygon.orient(Direction::Default).0);
 	ensure!(!merged.0.is_empty(), "The mask polygons have no area");
 	Ok(merged)
+}
+
+/// Adds to `polygons`, merged and in Web Mercator meters as
+/// [`read_mask_polygons`] returns them, a copy of what lies within `reach` of
+/// the antimeridian, moved by the width of the world to its other side, and
+/// merges the copy with what lies there.
+///
+/// Masks are usually cut at ±180°, as OSM's land polygons are. Without the
+/// copies, the meridian was an edge of the mask like any coast, and a buffer,
+/// a blur or the pixel of antialiasing faded the image out along it (#355).
+/// With them, a polygon that continues on the other side has no edge there,
+/// and the distance to a coast across the meridian is measured across it.
+///
+/// Only the polygons that reach the meridian are merged again, which is all
+/// the copies can touch. The others are left as they are, both to keep huge
+/// polygons elsewhere from costing anything, and because merging moves every
+/// vertex to the grid it rounds to.
+#[must_use]
+pub fn wrapped_across_the_antimeridian(polygons: MultiPolygon<f64>, reach: f64) -> MultiPolygon<f64> {
+	let half = WORLD_SIZE / 2.0;
+	let reach = reach.clamp(0.0, half);
+	let Some(bounds) = polygons.bounding_rect() else {
+		return polygons;
+	};
+	if reach == 0.0 {
+		return polygons;
+	}
+	let strip = |x_min: f64, x_max: f64| {
+		Rect::new(
+			Coord {
+				x: x_min,
+				y: bounds.min().y,
+			},
+			Coord {
+				x: x_max,
+				y: bounds.max().y,
+			},
+		)
+		.to_polygon()
+	};
+
+	// Both sides have to meet at exactly the same x to be merged. But merging
+	// rounds to a grid, at the size of the world about 6 cm, so 180° comes from
+	// `read_mask_polygons` a few centimeters off. Within a meter of it, a
+	// coordinate is put on it.
+	let at_the_meridian = |polygons: MultiPolygon<f64>| {
+		polygons.map_coords(|Coord { x, y }| {
+			let x = if (x - half).abs() < 1.0 {
+				half
+			} else if (x + half).abs() < 1.0 {
+				-half
+			} else {
+				x
+			};
+			Coord { x, y }
+		})
+	};
+	let near = |polygon: &Polygon<f64>, distance: f64| {
+		polygon
+			.bounding_rect()
+			.is_some_and(|rect| rect.max().x >= half - distance || rect.min().x <= distance - half)
+	};
+
+	let in_reach = at_the_meridian(MultiPolygon(
+		polygons
+			.0
+			.iter()
+			.filter(|polygon| near(polygon, reach))
+			.cloned()
+			.collect(),
+	));
+	let mut copies = in_reach
+		.intersection(&strip(half - reach, half))
+		.translate(-WORLD_SIZE, 0.0)
+		.0;
+	copies.extend(
+		in_reach
+			.intersection(&strip(-half, reach - half))
+			.translate(WORLD_SIZE, 0.0)
+			.0,
+	);
+	if copies.is_empty() {
+		return polygons;
+	}
+	let copies = at_the_meridian(MultiPolygon(copies)).0;
+
+	// The copies lie outside the world, so they can only touch the polygons
+	// that reach its edge. Only those are merged again: merging moves every
+	// vertex to its grid.
+	let (touching, mut merged): (Vec<_>, Vec<_>) = polygons.0.into_iter().partition(|polygon| near(polygon, 1.0));
+	let touching = at_the_meridian(MultiPolygon(touching));
+	merged.extend(unary_union(touching.0.iter().chain(&copies)).0);
+	MultiPolygon(merged)
+}
+
+/// The bounding box of the polygons that lie in the world or reach its edge,
+/// each limited to the world, in Mercator meters; `None` if there is none.
+fn world_bounds(polygons: &MultiPolygon<f64>) -> Option<[f64; 4]> {
+	let half = WORLD_SIZE / 2.0;
+	polygons
+		.0
+		.iter()
+		.filter_map(BoundingRect::bounding_rect)
+		.filter(|rect| rect.max().x >= -half && rect.min().x <= half)
+		.map(|rect| {
+			[
+				rect.min().x.max(-half),
+				rect.min().y,
+				rect.max().x.min(half),
+				rect.max().y,
+			]
+		})
+		.reduce(|a, b| [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])])
 }
 
 impl MaskGeometry {
@@ -556,7 +678,7 @@ impl MaskGeometry {
 		// polygon's bounds, but shrinking the box risks clipping a coastline that the
 		// bounds only just contain, so only growth is applied.
 		let reach = self.reach_beyond_bounds();
-		let [mx_min, my_min, mx_max, my_max] = self.bounds_mercator;
+		let [mx_min, my_min, mx_max, my_max] = self.world_bounds_mercator;
 		let (mx_min, my_min) = (mx_min - reach, my_min - reach);
 		let (mx_max, my_max) = (mx_max + reach, my_max + reach);
 
@@ -835,6 +957,36 @@ mod tests {
 
 	/// The same reference shape the operation's own tests use: a body with a
 	/// notch cut out of the top, an interior ring, and a detached polygon.
+	/// Rectangles that meet at the antimeridian are merged across it, so it is
+	/// no edge of the mask. A polygon far from it is left as it is (#355).
+	#[test]
+	fn polygons_that_meet_at_the_antimeridian_are_merged_across_it() {
+		let json = r#"{"type": "MultiPolygon", "coordinates": [
+			[[[150, -40], [180, -40], [180, 40], [150, 40], [150, -40]]],
+			[[[-180, -40], [-150, -40], [-150, 40], [-180, 40], [-180, -40]]],
+			[[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]]
+		]}"#;
+		let polygons = read_mask_polygons(json.as_bytes()).unwrap();
+		assert_eq!(wrapped_across_the_antimeridian(polygons.clone(), 0.0), polygons);
+
+		let far = polygons
+			.0
+			.iter()
+			.find(|p| p.exterior().0[0].x.abs() < 2e6)
+			.unwrap()
+			.clone();
+		let wrapped = wrapped_across_the_antimeridian(polygons, 1_000_000.0);
+		assert_eq!(wrapped.0.len(), 3, "{wrapped:?}");
+		assert!(wrapped.0.contains(&far));
+		let half = WORLD_SIZE / 2.0;
+		for polygon in &wrapped.0 {
+			assert!(
+				polygon.exterior().0.iter().all(|c| (c.x.abs() - half).abs() > 1.0),
+				"a vertex at the antimeridian: {polygon:?}"
+			);
+		}
+	}
+
 	fn oracle_mask(buffer: f64, blur: f64) -> MaskGeometry {
 		let file = assert_fs::NamedTempFile::new("oracle.geojson").unwrap();
 		file
@@ -1261,6 +1413,7 @@ mod tests {
 			polygon_mercator: Arc::new(MultiPolygon(vec![])),
 			edge_rtree: Arc::new(RTree::new()),
 			bounds_mercator: [0.0, 0.0, 0.0, 0.0],
+			world_bounds_mercator: [0.0, 0.0, 0.0, 0.0],
 			buffer_meters: 0.0,
 			blur_meters: 0.0,
 			blur_function: blur_func,
@@ -1280,6 +1433,7 @@ mod tests {
 			polygon_mercator: Arc::new(MultiPolygon(vec![])),
 			edge_rtree: Arc::new(RTree::new()),
 			bounds_mercator: [0.0, 0.0, 0.0, 0.0],
+			world_bounds_mercator: [0.0, 0.0, 0.0, 0.0],
 			buffer_meters: 0.0,
 			blur_meters: 100.0,
 			blur_function: BlurFunction::Linear,
@@ -1336,6 +1490,7 @@ mod tests {
 			polygon_mercator: Arc::new(multi),
 			edge_rtree: Arc::new(edge_rtree),
 			bounds_mercator: [0.0, 0.0, 100.0, 100.0],
+			world_bounds_mercator: [0.0, 0.0, 100.0, 100.0],
 			buffer_meters: 0.0,
 			blur_meters: 0.0,
 			blur_function: BlurFunction::Linear,
@@ -1376,6 +1531,7 @@ mod tests {
 			polygon_mercator: Arc::new(multi),
 			edge_rtree: Arc::new(edge_rtree),
 			bounds_mercator: [-1000.0, -1000.0, 1000.0, 1000.0],
+			world_bounds_mercator: [-1000.0, -1000.0, 1000.0, 1000.0],
 			buffer_meters: 0.0,
 			blur_meters: 0.0,
 			blur_function: BlurFunction::Linear,
@@ -1411,6 +1567,7 @@ mod tests {
 			polygon_mercator: Arc::new(multi),
 			edge_rtree: Arc::new(edge_rtree),
 			bounds_mercator: [10000.0, 10000.0, 11000.0, 11000.0],
+			world_bounds_mercator: [10000.0, 10000.0, 11000.0, 11000.0],
 			buffer_meters: 0.0,
 			blur_meters: 0.0,
 			blur_function: BlurFunction::Linear,

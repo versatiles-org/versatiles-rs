@@ -806,6 +806,8 @@ The mask is not reprojected: coordinates outside the WGS84 range are refused, as
 
 Overlapping polygons in the GeoJSON are merged first, so an area covered twice stays inside.
 
+The map continues across the 180° meridian, and so does the mask. Polygons cut there, as most global datasets are, are no edge of it where they meet, and a buffer or blur reaches across it.
+
 `buffer` and `blur` are given in `unit`. `meters`, `km` and `miles` are distances on the ground. Web Mercator stretches the map towards the poles, so there such a distance covers more pixels than at the equator: twice as many at 60°. `px` are pixels of the tiles, the same at every latitude and every zoom level. A fade over the 8 pixels inside a coast is the same at every zoom level, too:
 
 ```vpl
