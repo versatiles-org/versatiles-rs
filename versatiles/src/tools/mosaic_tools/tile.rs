@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use anyhow::Result;
+use anyhow::{Result, bail, ensure};
 use versatiles_container::{TileSource, TilesConverterParameters, TilesRuntime, convert_tiles_container_to_str};
 use versatiles_pipeline::{PipelineReader, VPLNode, VPLPipeline};
 
@@ -118,6 +118,14 @@ pub async fn run(args: &Tile, runtime: &TilesRuntime) -> Result<()> {
 	log::info!("mosaic tile from {:?} to {:?}", args.input_image, args.output);
 
 	// Relative to where the command runs, not to the input image.
+	if let Some(max_zoom) = args.max_zoom {
+		ensure!(
+			args.min_zoom <= max_zoom,
+			"--min-zoom {} is above --max-zoom {max_zoom}",
+			args.min_zoom
+		);
+	}
+
 	let quality_map = args.quality_map.as_deref().map(std::path::absolute).transpose()?;
 	let pipeline = build_pipeline(args, quality_map.as_deref());
 
@@ -128,6 +136,18 @@ pub async fn run(args: &Tile, runtime: &TilesRuntime) -> Result<()> {
 	let reader = PipelineReader::from_pipeline(pipeline, "mosaic_tile", dir, runtime.clone()).await?;
 	let source = reader.into_shared();
 
+	// Without --max-zoom, the base level is only known now. The filter keeps
+	// it as the highest level, which is all that is left to name.
+	if args.max_zoom.is_none()
+		&& let Some(base) = source.tilejson().zoom_max()
+		&& args.min_zoom > base
+	{
+		bail!(
+			"--min-zoom {} is above zoom level {base}, which the image's resolution gives as --max-zoom",
+			args.min_zoom
+		);
+	}
+
 	let params = TilesConverterParameters::default();
 	convert_tiles_container_to_str(source, params, &args.output, runtime.clone()).await?;
 
@@ -137,7 +157,9 @@ pub async fn run(args: &Tile, runtime: &TilesRuntime) -> Result<()> {
 
 /// Build the VPL pipeline from CLI arguments.
 ///
-/// Constructs three nodes: `from_gdal_raster | raster_overview | raster_format`.
+/// Constructs four nodes: `from_gdal_raster | raster_overview | filter |
+/// raster_format`. `raster_overview` builds every level down to 0, so the
+/// `filter` is what drops the levels below `--min-zoom`, before they are built.
 fn build_pipeline(args: &Tile, quality_map: Option<&std::path::Path>) -> VPLPipeline {
 	// Build from_gdal_raster node
 	let mut gdal_props = BTreeMap::new();
@@ -146,7 +168,6 @@ fn build_pipeline(args: &Tile, quality_map: Option<&std::path::Path>) -> VPLPipe
 	if let Some(max_zoom) = args.max_zoom {
 		gdal_props.insert("level_max".to_string(), vec![max_zoom.to_string()]);
 	}
-	gdal_props.insert("level_min".to_string(), vec![args.min_zoom.to_string()]);
 	if let Some(ref bands) = args.bands {
 		gdal_props.insert("bands".to_string(), vec![bands.clone()]);
 	}
@@ -173,6 +194,13 @@ fn build_pipeline(args: &Tile, quality_map: Option<&std::path::Path>) -> VPLPipe
 		sources: vec![],
 	};
 
+	// Build filter node
+	let filter_node = VPLNode {
+		name: "filter".to_string(),
+		properties: BTreeMap::from([("level_min".to_string(), vec![args.min_zoom.to_string()])]),
+		sources: vec![],
+	};
+
 	// Build raster_format node
 	let mut format_props = BTreeMap::new();
 	format_props.insert("format".to_string(), vec!["webp".to_string()]);
@@ -188,7 +216,7 @@ fn build_pipeline(args: &Tile, quality_map: Option<&std::path::Path>) -> VPLPipe
 		sources: vec![],
 	};
 
-	VPLPipeline::from(vec![gdal_node, overview_node, format_node])
+	VPLPipeline::from(vec![gdal_node, overview_node, filter_node, format_node])
 }
 
 #[cfg(test)]
@@ -215,12 +243,13 @@ mod tests {
 	}
 
 	#[test]
-	fn pipeline_has_three_nodes() {
+	fn pipeline_has_four_nodes() {
 		let pipeline = build_pipeline(&default_args(), None);
-		assert_eq!(pipeline.pipeline.len(), 3);
+		assert_eq!(pipeline.pipeline.len(), 4);
 		assert_eq!(pipeline.pipeline[0].name, "from_gdal_raster");
 		assert_eq!(pipeline.pipeline[1].name, "raster_overview");
-		assert_eq!(pipeline.pipeline[2].name, "raster_format");
+		assert_eq!(pipeline.pipeline[2].name, "filter");
+		assert_eq!(pipeline.pipeline[3].name, "raster_format");
 	}
 
 	#[test]
@@ -229,8 +258,9 @@ mod tests {
 		let gdal = &pipeline.pipeline[0];
 		assert_eq!(get_prop(gdal, "filename").unwrap(), "/path/to/image.tif");
 		assert_eq!(get_prop(gdal, "tile_size").unwrap(), "512");
-		assert_eq!(get_prop(gdal, "level_min").unwrap(), "0");
+		assert!(!gdal.properties.contains_key("level_min"));
 		assert!(!gdal.properties.contains_key("level_max"));
+		assert_eq!(get_prop(&pipeline.pipeline[2], "level_min").unwrap(), "0");
 	}
 
 	#[test]
@@ -245,14 +275,16 @@ mod tests {
 	}
 
 	#[test]
-	fn gdal_node_with_min_zoom() {
+	fn filter_node_with_min_zoom() {
 		let args = Tile {
 			min_zoom: 5,
 			..default_args()
 		};
 		let pipeline = build_pipeline(&args, None);
-		let gdal = &pipeline.pipeline[0];
-		assert_eq!(get_prop(gdal, "level_min").unwrap(), "5");
+		assert!(!pipeline.pipeline[0].properties.contains_key("level_min"));
+		let filter = &pipeline.pipeline[2];
+		assert_eq!(filter.name, "filter");
+		assert_eq!(get_prop(filter, "level_min").unwrap(), "5");
 	}
 
 	#[test]
@@ -321,7 +353,7 @@ mod tests {
 	#[test]
 	fn format_node_has_webp_config() {
 		let pipeline = build_pipeline(&default_args(), None);
-		let format = &pipeline.pipeline[2];
+		let format = &pipeline.pipeline[3];
 		assert_eq!(get_prop(format, "format").unwrap(), "webp");
 		assert_eq!(get_prop(format, "quality").unwrap(), "75");
 		assert_eq!(get_prop(format, "quality_translucent").unwrap(), "100");
@@ -334,7 +366,7 @@ mod tests {
 			..default_args()
 		};
 		let pipeline = build_pipeline(&args, None);
-		let format = &pipeline.pipeline[2];
+		let format = &pipeline.pipeline[3];
 		assert_eq!(get_prop(format, "quality").unwrap(), "70,14:50,15:20");
 		assert!(!format.properties.contains_key("quality_map"));
 	}
@@ -343,7 +375,7 @@ mod tests {
 	fn format_node_with_quality_map() {
 		let path = std::path::Path::new("/maps/quality.png");
 		let pipeline = build_pipeline(&default_args(), Some(path));
-		let format = &pipeline.pipeline[2];
+		let format = &pipeline.pipeline[3];
 		assert_eq!(get_prop(format, "quality_map").unwrap(), path.display().to_string());
 	}
 
@@ -366,14 +398,14 @@ mod tests {
 
 		assert_eq!(get_prop(gdal, "filename").unwrap(), "/data/ortho.tif");
 		assert_eq!(get_prop(gdal, "tile_size").unwrap(), "512");
-		assert_eq!(get_prop(gdal, "level_min").unwrap(), "3");
 		assert_eq!(get_prop(gdal, "level_max").unwrap(), "18");
 		assert_eq!(get_prop(gdal, "bands").unwrap(), "1,2,3");
 		assert_eq!(get_prop(gdal, "nodata").unwrap(), "0,0,0");
 		assert_eq!(get_prop(gdal, "crs").unwrap(), "4326");
 		assert_eq!(get_prop(gdal, "gdal_concurrency_limit").unwrap(), "8");
 
-		let format = &pipeline.pipeline[2];
+		assert_eq!(get_prop(&pipeline.pipeline[2], "level_min").unwrap(), "3");
+		let format = &pipeline.pipeline[3];
 		assert_eq!(get_prop(format, "quality").unwrap(), "80");
 	}
 
@@ -383,5 +415,50 @@ mod tests {
 		for node in &pipeline.pipeline {
 			assert_eq!(node.sources, Vec::<VPLPipeline>::new());
 		}
+	}
+
+	/// Tiles `testdata/gradient.tif` with `--min-zoom` and `--max-zoom`.
+	async fn tile_gradient(min_zoom: u8, max_zoom: Option<u8>) -> Result<(assert_fs::TempDir, String)> {
+		let dir = assert_fs::TempDir::new()?;
+		let output = dir.path().join("out.versatiles").to_string_lossy().into_owned();
+		let args = Tile {
+			input_image: format!("{}/../testdata/gradient.tif", env!("CARGO_MANIFEST_DIR")),
+			output: output.clone(),
+			min_zoom,
+			max_zoom,
+			..default_args()
+		};
+		run(&args, &TilesRuntime::default()).await?;
+		Ok((dir, output))
+	}
+
+	/// `--min-zoom` used to reach only `from_gdal_raster`, and
+	/// `raster_overview` built every level down to 0 again (#356).
+	#[tokio::test]
+	async fn min_zoom_drops_the_levels_below_it() -> Result<()> {
+		let (_dir, output) = tile_gradient(2, Some(3)).await?;
+		let reader = TilesRuntime::default().reader_from_str(&output).await?;
+		let pyramid = reader.tile_pyramid().await?;
+		assert_eq!((pyramid.level_min(), pyramid.level_max()), (Some(2), Some(3)));
+		assert_eq!(pyramid.level_ref(1).count_tiles(), 0);
+		assert_eq!(pyramid.level_ref(2).count_tiles(), 16);
+		assert_eq!(
+			(reader.tilejson().zoom_min(), reader.tilejson().zoom_max()),
+			(Some(2), Some(3))
+		);
+		Ok(())
+	}
+
+	#[rstest::rstest]
+	#[case::with_max_zoom(5, Some(3), "--min-zoom 5 is above --max-zoom 3")]
+	#[case::without_max_zoom(30, None, "--min-zoom 30 is above zoom level ")]
+	#[tokio::test]
+	async fn a_min_zoom_above_the_max_zoom_is_refused(
+		#[case] min_zoom: u8,
+		#[case] max_zoom: Option<u8>,
+		#[case] message: &str,
+	) {
+		let error = tile_gradient(min_zoom, max_zoom).await.unwrap_err();
+		assert!(format!("{error:#}").contains(message), "{error:#}");
 	}
 }
