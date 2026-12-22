@@ -1011,10 +1011,33 @@ jobs:
       - windows-test
     if: always()
     steps:
+      # Asks for "success" rather than against "failure" and "cancelled": a job
+      # that GitHub found no runner for was neither, and passed as a success.
+      # The exceptions repeat the `if` of the jobs that do not always run.
       - name: Check all jobs passed
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
         run: |
-          if [[ "${{ contains(needs.*.result, 'failure') }}" == "true" || "${{ contains(needs.*.result, 'cancelled') }}" == "true" ]]; then
-            echo "::error::Some jobs failed or were cancelled"
+          optional=()
+          case "$EVENT" in
+            schedule | workflow_dispatch) ;;
+            pull_request) optional+=(linux-fuzz linux-coverage linux-nix) ;;
+            *) optional+=(linux-fuzz) ;;
+          esac
+          if [ "$REF" != "refs/heads/main" ]; then
+            optional+=(linux-musl-test windows-arm-test)
+          fi
+          bad=$(jq -r '
+            to_entries[]
+            | select(.value.result != "success")
+            | select((.value.result == "skipped" and (.key | IN($ARGS.positional[]))) | not)
+            | "\(.key): \(.value.result)"
+          ' --args "${optional[@]}" <<<"$NEEDS")
+          if [ -n "$bad" ]; then
+            echo "::error::Some jobs did not succeed"
+            echo "$bad"
             exit 1
           fi
           echo "All CI jobs passed successfully!"
