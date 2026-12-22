@@ -190,12 +190,15 @@ Pushing the tag triggers GitHub Actions which will:
 - Publish to npmjs.com (main package + 8 platform-specific packages)
 - Publish the crates to crates.io (stable releases only)
 - Trigger Docker and Homebrew workflows (stable releases only)
+- Start the release smoke test, for prereleases too
 
 ### 3. Verify
 
-Run the release smoke test, which downloads every published file and runs it
-on the platform it is for — the CLI archives, the `.deb` packages and the npm
-package on all eight platforms:
+Check the result of the release smoke test. It downloads every published file
+and runs it on the platform it is for — the CLI archives, the `.deb` packages
+and the npm package on all eight platforms. The release workflow starts it as a
+run of its own, so a failure there doesn't show in the release workflow. To run
+it again, or for an older release:
 
 ```bash
 gh workflow run release-smoke-test.yml -f tag=vX.Y.Z

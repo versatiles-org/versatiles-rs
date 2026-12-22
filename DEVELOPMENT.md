@@ -385,7 +385,8 @@ exists for exactly that.
 GitHub sometimes finds no runner for a job, mostly the macOS one, and gives up
 after about 15 minutes. `ci-retry.yml` then runs the failed jobs again, up to
 three times, if no job failed for another reason and no newer run exists on the
-branch. It works from `main` only. By hand:
+branch. It does the same for the release smoke test. It works from `main` only.
+By hand:
 `./scripts/ci-retry-lost-runners.sh <run-id>`.
 
 Separate workflows: `codeql.yml` (CodeQL for Rust and Actions, weekly and on

@@ -7,7 +7,8 @@
 # also the only place the Windows ARM64 binary runs at all: the release builds
 # it on an x64 runner, where it cannot be executed.
 #
-# Run it by hand after a release has been published:
+# The release workflow starts it once a release is published, prereleases
+# included. To run it by hand:
 #   gh workflow run release-smoke-test.yml -f tag=v5.0.0-rc.2
 #
 # The scripts come from the branch the workflow runs on, the files under test

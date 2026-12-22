@@ -1211,6 +1211,29 @@ jobs:
           echo "Triggering Homebrew formula update for stable version"
           gh workflow run update_formula.yml --repo versatiles-org/homebrew-versatiles --ref main
 
+  # Tests the files users can download now. In a run of its own, so a failure
+  # shows up there and not as a failed release. It waits for `verify-npm`,
+  # because npm can take minutes to serve a new version, but runs whatever the
+  # result: the smoke test says more about what is wrong.
+  smoke-test:
+    name: Start the smoke test
+    permissions:
+      actions: write # starts the workflow
+    needs:
+      - prepare
+      - verify-npm
+      - finish-release
+    if: ${{ !cancelled() && needs.finish-release.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # `github.token` may start a workflow of its own repository this way.
+      - name: Start the release smoke test
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh workflow run release-smoke-test.yml --repo "$GITHUB_REPOSITORY" --ref main -f tag="$TAG"
+
   # Thanks the Partner sponsors in the release notes, as the Partner tier
   # promises. A job of its own after `finish-release`, so it can never hold back
   # the release, its packages or the Docker and Homebrew updates. Without

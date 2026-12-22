@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Run the failed jobs of a CI run again if all they lacked was a runner.
+# Run the failed jobs of a CI run or a release smoke test again if all they
+# lacked was a runner.
 #
 # GitHub gives up on a job it finds no runner for within about 15 minutes,
 # which happens to the macOS job when those runners are short. Such a job says

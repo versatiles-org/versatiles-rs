@@ -1,11 +1,11 @@
 name: CI Retry
 
-# Runs the failed jobs of a CI run again if GitHub had no runner for them; the
-# script says when exactly. GitHub reads this trigger from the default branch
+# Runs the failed jobs of a CI run or a release smoke test again if GitHub had
+# no runner for them; the script says when exactly. GitHub reads this trigger from the default branch
 # only, so a change here takes effect once it is on `main`.
 on:
   workflow_run:
-    workflows: [CI]
+    workflows: [CI, Release smoke test]
     types: [completed]
 
 permissions: {}
