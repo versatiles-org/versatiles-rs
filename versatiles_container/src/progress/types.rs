@@ -4,6 +4,8 @@
 //! [`ProgressHandle`](crate::ProgressHandle) publishes on the event bus, so a
 //! listener sees a consistent set of numbers without holding the handle's lock.
 
+use std::time::Duration;
+
 /// Identifies one progress bar, so a listener can tell concurrent bars apart.
 #[derive(Debug, Clone)]
 pub struct ProgressId(pub u32);
@@ -19,8 +21,11 @@ pub struct ProgressState {
 	pub position: u64,
 	/// Units expected in total. Zero means the total is not known.
 	pub total: u64,
-	/// When the bar was created; the basis for the throughput and ETA figures.
+	/// When the bar was created.
 	pub start: std::time::Instant,
+	/// Units per second over the last five minutes, or since the start if that
+	/// is less. Once finished, the average of the whole run.
+	pub speed: f64,
 	/// Earliest time the bar may repaint the terminal. Redrawing is throttled
 	/// to roughly 2 Hz, because a terminal write is far more expensive than an
 	/// increment.
@@ -33,9 +38,49 @@ pub struct ProgressState {
 	pub finished: bool,
 }
 
+impl ProgressState {
+	/// How long the rest takes at the present [`speed`](Self::speed), or `None`
+	/// while there is no progress to tell it from.
+	#[must_use]
+	pub fn remaining_time(&self) -> Option<Duration> {
+		let remaining = self.total.saturating_sub(self.position);
+		if self.finished {
+			return Some(Duration::ZERO);
+		}
+		if self.speed <= 0.0 {
+			return None;
+		}
+		// Fails for a time that doesn't fit into a `Duration`.
+		Duration::try_from_secs_f64(remaining as f64 / self.speed).ok()
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn the_remaining_time_follows_from_the_speed() {
+		let now = std::time::Instant::now();
+		let mut state = ProgressState {
+			id: ProgressId(1),
+			message: "Testing".to_string(),
+			position: 50,
+			total: 100,
+			start: now,
+			speed: 5.0,
+			next_draw: now,
+			next_emit: now,
+			finished: false,
+		};
+		assert_eq!(state.remaining_time(), Some(Duration::from_secs(10)));
+		state.speed = 0.0;
+		assert_eq!(state.remaining_time(), None);
+		state.speed = f64::MIN_POSITIVE;
+		assert_eq!(state.remaining_time(), None, "too long for a `Duration`");
+		state.finished = true;
+		assert_eq!(state.remaining_time(), Some(Duration::ZERO));
+	}
 
 	#[test]
 	fn test_progress_id_creation() {
@@ -61,6 +106,7 @@ mod tests {
 			position: 50,
 			total: 100,
 			start: now,
+			speed: 1.0,
 			next_draw: now,
 			next_emit: now,
 			finished: false,
@@ -82,6 +128,7 @@ mod tests {
 			position: 25,
 			total: 50,
 			start: now,
+			speed: 1.0,
 			next_draw: now,
 			next_emit: now,
 			finished: true,
@@ -104,6 +151,7 @@ mod tests {
 			position: 0,
 			total: 100,
 			start: now,
+			speed: 1.0,
 			next_draw: now,
 			next_emit: now,
 			finished: false,

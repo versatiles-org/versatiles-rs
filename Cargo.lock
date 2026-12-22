@@ -6027,6 +6027,7 @@ name = "versatiles_container"
 version = "5.19.0"
 dependencies = [
  "anyhow",
+ "approx 0.7.0",
  "arc-swap",
  "assert_fs",
  "astral-tokio-tar",

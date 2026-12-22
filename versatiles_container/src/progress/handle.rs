@@ -10,10 +10,18 @@ use std::{
 use parking_lot::Mutex;
 use versatiles_core::utils::float_to_int;
 
+use super::speed::SpeedWindow;
 use crate::{EventBus, ProgressId, ProgressState};
 
 /// How often a bar looks whether the terminal was resized.
 const RESIZE_CHECK: Duration = Duration::from_millis(200);
+
+/// The least time between two frames of a bar.
+const DRAW_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long a bar may stay as it is without progress. Its speed falls in the
+/// meantime, and the time remaining grows.
+const STALLED_REDRAW: Duration = Duration::from_secs(1);
 
 /// Set to `true` once we detect we are running inside a tmux session.
 /// Written once in `install_osc_reset_hooks`; read (with Relaxed ordering)
@@ -226,7 +234,7 @@ impl TerminalLine {
 struct LineSeat {
 	id: u32,
 	line: TerminalLine,
-	/// Started with the first frame drawn. See [`watch_for_resize`].
+	/// Started with the first frame drawn. See [`watch`].
 	watcher: Once,
 }
 
@@ -243,6 +251,8 @@ impl Drop for LineSeat {
 #[derive(Clone)]
 pub struct ProgressHandle {
 	state: Arc<Mutex<ProgressState>>,
+	/// Locked after `state`, never before it.
+	speed: Arc<Mutex<SpeedWindow>>,
 	event_bus: EventBus,
 	silent: bool,
 	seat: Arc<LineSeat>,
@@ -286,10 +296,12 @@ impl ProgressHandle {
 				position: 0,
 				total,
 				start,
+				speed: 0.0,
 				next_draw: start,
 				next_emit: start,
 				finished: false,
 			})),
+			speed: Arc::new(Mutex::new(SpeedWindow::new(start))),
 			event_bus,
 			silent,
 			seat,
@@ -307,6 +319,7 @@ impl ProgressHandle {
 	pub fn set_position(&self, position: u64) {
 		let mut state = self.state.lock();
 		state.position = position.min(state.total);
+		self.speed.lock().record(Instant::now(), state.position);
 		self.redraw(&mut state);
 		drop(state);
 		self.emit_update();
@@ -318,6 +331,7 @@ impl ProgressHandle {
 	pub fn inc(&self, delta: u64) {
 		let mut state = self.state.lock();
 		state.position = state.position.saturating_add(delta).min(state.total);
+		self.speed.lock().record(Instant::now(), state.position);
 		self.redraw(&mut state);
 		drop(state);
 		self.emit_update();
@@ -370,6 +384,8 @@ impl ProgressHandle {
 				state.next_emit = now + Duration::from_millis(10);
 			}
 
+			update_speed(&mut state, &self.speed);
+
 			// Clone state and release lock before emitting
 			let state_clone = state.clone();
 			drop(state);
@@ -389,23 +405,27 @@ impl ProgressHandle {
 		if state.next_draw > Instant::now() && !state.finished {
 			return;
 		}
-		draw(state, &self.seat.line);
+		draw(state, &self.speed, &self.seat.line);
 		self.seat.watcher.call_once(|| {
 			if std::io::stderr().is_terminal() {
-				watch_for_resize(Arc::downgrade(&self.state), Arc::downgrade(&self.seat));
+				watch(
+					Arc::downgrade(&self.state),
+					Arc::downgrade(&self.speed),
+					Arc::downgrade(&self.seat),
+				);
 			}
 		});
 	}
 }
 
-/// Draws a bar again when the terminal is resized, in a thread that ends with
-/// the bar. Otherwise it would keep its old width until the next progress,
-/// which can take long.
+/// Draws a bar again when the terminal is resized and while nothing progresses,
+/// in a thread that ends with the bar. Otherwise it would keep its old width
+/// and speed until the next progress, which can take long.
 ///
 /// Asks for the width rather than waiting for SIGWINCH: Windows has no such
 /// signal, and signal handlers are the application's to install.
-fn watch_for_resize(state: Weak<Mutex<ProgressState>>, seat: Weak<LineSeat>) {
-	let watch = move || {
+fn watch(state: Weak<Mutex<ProgressState>>, speed: Weak<Mutex<SpeedWindow>>, seat: Weak<LineSeat>) {
+	let run = move || {
 		loop {
 			std::thread::sleep(RESIZE_CHECK);
 			let Some(state) = state.upgrade() else { return };
@@ -413,24 +433,42 @@ fn watch_for_resize(state: Weak<Mutex<ProgressState>>, seat: Weak<LineSeat>) {
 			if state.finished {
 				return;
 			}
-			let Some(seat) = seat.upgrade() else { return };
-			if seat.line.is_resized(terminal_width()) {
-				draw(&mut state, &seat.line);
+			let (Some(speed), Some(seat)) = (speed.upgrade(), seat.upgrade()) else {
+				return;
+			};
+			let is_stalled = Instant::now() + DRAW_INTERVAL >= state.next_draw + STALLED_REDRAW;
+			if is_stalled || seat.line.is_resized(terminal_width()) {
+				draw(&mut state, &speed, &seat.line);
 			}
 		}
 	};
 	// Without the thread, the bar still adapts with the next progress.
 	let _ = std::thread::Builder::new()
-		.name("progress-resize".to_string())
-		.spawn(watch);
+		.name("progress-watch".to_string())
+		.spawn(run);
+}
+
+/// Brings the speed in `state` up to date.
+fn update_speed(state: &mut ProgressState, speed: &Mutex<SpeedWindow>) {
+	state.speed = if state.finished {
+		let elapsed = state.start.elapsed().as_secs_f64();
+		if elapsed > 0.0 {
+			state.position as f64 / elapsed
+		} else {
+			0.0
+		}
+	} else {
+		speed.lock().speed(Instant::now())
+	};
 }
 
 /// Draws the bar on `line`, over the frame that is there, at the width the
 /// terminal has now.
-fn draw(state: &mut ProgressState, line: &TerminalLine) {
+fn draw(state: &mut ProgressState, speed: &Mutex<SpeedWindow>, line: &TerminalLine) {
 	use std::io::Write;
 
-	state.next_draw = Instant::now() + Duration::from_millis(500);
+	state.next_draw = Instant::now() + DRAW_INTERVAL;
+	update_speed(state, speed);
 
 	let terminal_width = terminal_width();
 	let (text, percent) = render(state, terminal_width);
@@ -487,22 +525,10 @@ fn render(state: &ProgressState, terminal_width: usize) -> (String, u64) {
 	let total = state.total.max(1); // avoid div by zero
 	let pos = state.position.min(total);
 	let msg = &state.message;
-	let elapsed = state.start.elapsed();
-	let per_sec = if elapsed.as_secs_f64() > 0.0 {
-		pos as f64 / elapsed.as_secs_f64()
-	} else {
-		0.0
-	};
-	let eta_secs = if pos > 0 {
-		elapsed.as_secs_f64() * ((total - pos) as f64 / (pos as f64)).max(0.0)
-	} else {
-		0.0
-	};
-
 	let percent =
 		float_to_int::<f64, u64>((pos as f64 * 100.0 / total as f64).floor()).expect("percent in 0..=100 fits in u64");
-	let per_sec_str = format_rate(per_sec);
-	let eta_str = format_eta(Duration::from_secs_f64(eta_secs));
+	let per_sec_str = format_rate(state.speed);
+	let eta_str = state.remaining_time().map_or_else(|| "--".to_string(), format_eta);
 
 	let get_line = |bar_str| format!("{msg}▕{bar_str}▏{pos}/{total} ({percent:>3}%) {per_sec_str:>5} {eta_str:>5}");
 
@@ -854,6 +880,7 @@ mod tests {
 			position: 50,
 			total: 100,
 			start: now,
+			speed: 5.0,
 			next_draw: now,
 			next_emit: now,
 			finished: false,
@@ -868,6 +895,23 @@ mod tests {
 			assert_eq!(text.chars().count(), width, "{text:?}");
 			assert_eq!(percent, 50);
 		}
+	}
+
+	#[test]
+	fn a_frame_shows_the_recent_speed_and_the_time_it_leaves() {
+		let mut state = state("converting tiles");
+		assert!(render(&state, 80).0.ends_with("50/100 ( 50%)   5/s   10s"));
+		state.speed = 0.0;
+		assert!(render(&state, 80).0.ends_with("50/100 ( 50%)   0/s    --"));
+	}
+
+	#[test]
+	fn a_finished_bar_has_the_average_speed_of_the_run() {
+		let handle = ProgressHandle::new(ProgressId(1), "Test".to_string(), 100, EventBus::new(), true);
+		handle.state.lock().start -= Duration::from_secs(10);
+		handle.finish();
+		let speed = handle.state.lock().speed;
+		assert!((9.0..=10.0).contains(&speed), "{speed}");
 	}
 
 	#[test]

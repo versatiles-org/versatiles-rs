@@ -13,6 +13,7 @@
 
 mod factory;
 mod handle;
+mod speed;
 mod types;
 
 pub use factory::ProgressFactory;

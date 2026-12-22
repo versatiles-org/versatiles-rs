@@ -1,6 +1,6 @@
 use std::{
 	ops::Div,
-	time::{Duration, SystemTime, UNIX_EPOCH},
+	time::{SystemTime, UNIX_EPOCH},
 };
 
 use napi_derive::napi;
@@ -35,7 +35,8 @@ pub struct ProgressData {
 
 	/// Processing speed in items per second
 	///
-	/// Average speed calculated from operation start.
+	/// Measured over the last five minutes, or since the start if that is less.
+	/// Once finished, the average of the whole operation.
 	/// Units match the operation (tiles/sec, bytes/sec, etc.).
 	///
 	/// **Example:** `1523.4` means 1523.4 items per second
@@ -44,7 +45,8 @@ pub struct ProgressData {
 	/// Estimated seconds until completion
 	///
 	/// Time remaining based on current speed and remaining items.
-	/// Returns `null` if insufficient data to estimate (early in operation).
+	/// Returns `null` if insufficient data to estimate: early in the operation,
+	/// or if nothing has progressed for five minutes.
 	///
 	/// **Example:** `45.2` means approximately 45 seconds remaining
 	pub estimated_seconds_remaining: Option<f64>,
@@ -77,17 +79,15 @@ pub struct ProgressData {
 
 impl From<&ProgressState> for ProgressData {
 	fn from(data: &ProgressState) -> Self {
-		let speed = data.position as f64 / data.start.elapsed().as_secs_f64();
-		let (estimated_seconds_remaining, eta) = if speed > 0.0 && data.position > data.total.div(1000) {
-			let remaining_secs = (data.total as f64 - data.position as f64) / speed;
-
+		let remaining = data.remaining_time().filter(|_| data.position > data.total.div(1000));
+		let (estimated_seconds_remaining, eta) = if let Some(remaining) = remaining {
 			// Calculate ETA by adding remaining time to current system time
 			let eta_ms = SystemTime::now()
-				.checked_add(Duration::from_secs_f64(remaining_secs))
+				.checked_add(remaining)
 				.and_then(|eta_time| eta_time.duration_since(UNIX_EPOCH).ok())
 				.map(|d| d.as_secs_f64() * 1000.0);
 
-			(Some(remaining_secs), eta_ms)
+			(Some(remaining.as_secs_f64()), eta_ms)
 		} else {
 			(None, None)
 		};
@@ -102,7 +102,7 @@ impl From<&ProgressState> for ProgressData {
 				data.position as f64 / data.total as f64 * 100.0
 			},
 			position: data.position as f64,
-			speed,
+			speed: data.speed,
 			total: data.total as f64,
 		}
 	}
@@ -147,13 +147,11 @@ mod tests {
 			position: 50,
 			total: 100,
 			start,
+			speed: 100.0,
 			next_draw: start,
 			next_emit: start,
 			finished: false,
 		};
-
-		// Sleep a tiny bit to ensure elapsed time > 0
-		std::thread::sleep(std::time::Duration::from_millis(10));
 
 		let progress_data = ProgressData::from(&state);
 
@@ -176,6 +174,7 @@ mod tests {
 			position: 0,
 			total: 0,
 			start,
+			speed: 0.0,
 			next_draw: start,
 			next_emit: start,
 			finished: false,
@@ -195,13 +194,11 @@ mod tests {
 			position: 0,
 			total: 100,
 			start,
+			speed: 0.0,
 			next_draw: start,
 			next_emit: start,
 			finished: false,
 		};
-
-		// Sleep to ensure elapsed time > 0
-		std::thread::sleep(std::time::Duration::from_millis(10));
 
 		let progress_data = ProgressData::from(&state);
 
@@ -216,15 +213,13 @@ mod tests {
 	#[test]
 	fn test_progress_data_conversion_with_completed() {
 		let start = Instant::now();
-		// Sleep to ensure elapsed time > 0
-		std::thread::sleep(std::time::Duration::from_millis(10));
-
 		let state = ProgressState {
 			id: ProgressId(1),
 			message: "Completed".to_string(),
 			position: 100,
 			total: 100,
 			start,
+			speed: 100.0,
 			next_draw: start,
 			next_emit: start,
 			finished: true,
@@ -249,6 +244,7 @@ mod tests {
 			position: 25,
 			total: 100,
 			start,
+			speed: 100.0,
 			next_draw: start,
 			next_emit: start,
 			finished: false,
@@ -260,9 +256,6 @@ mod tests {
 	#[test]
 	fn test_progress_data_conversion_below_threshold() {
 		let start = Instant::now();
-		// Sleep to ensure elapsed time > 0
-		std::thread::sleep(std::time::Duration::from_millis(10));
-
 		// Position is less than total/1000 (threshold check)
 		let state = ProgressState {
 			id: ProgressId(1),
@@ -270,6 +263,7 @@ mod tests {
 			position: 1, // 1 < 100000/1000 = 100
 			total: 100000,
 			start,
+			speed: 100.0,
 			next_draw: start,
 			next_emit: start,
 			finished: false,
@@ -288,15 +282,13 @@ mod tests {
 	#[test]
 	fn test_progress_data_conversion_large_numbers() {
 		let start = Instant::now();
-		// Sleep to ensure elapsed time > 0
-		std::thread::sleep(std::time::Duration::from_millis(50));
-
 		let state = ProgressState {
 			id: ProgressId(1),
 			message: "Processing many tiles".to_string(),
 			position: 5_000_000,
 			total: 10_000_000,
 			start,
+			speed: 100.0,
 			next_draw: start,
 			next_emit: start,
 			finished: false,
@@ -321,15 +313,13 @@ mod tests {
 	#[test]
 	fn test_progress_data_eta_calculation() {
 		let start = Instant::now();
-		// Sleep to ensure measurable elapsed time
-		std::thread::sleep(std::time::Duration::from_millis(100));
-
 		let state = ProgressState {
 			id: ProgressId(1),
 			message: "Testing ETA".to_string(),
 			position: 1000,
 			total: 2000,
 			start,
+			speed: 100.0,
 			next_draw: start,
 			next_emit: start,
 			finished: false,
@@ -350,39 +340,30 @@ mod tests {
 		}
 	}
 
+	/// The speed is the measured one, not position by time, and the time
+	/// remaining follows from it.
 	#[test]
-	fn test_progress_data_speed_calculation() {
+	fn test_progress_data_uses_the_measured_speed() {
 		let start = Instant::now();
-		// Sleep to get measurable elapsed time
-		std::thread::sleep(std::time::Duration::from_millis(100));
-
-		let state = ProgressState {
+		let mut state = ProgressState {
 			id: ProgressId(1),
 			message: "Speed test".to_string(),
 			position: 1000,
 			total: 5000,
 			start,
+			speed: 250.0,
 			next_draw: start,
 			next_emit: start,
 			finished: false,
 		};
+		let data = ProgressData::from(&state);
+		assert_relative_eq!(data.speed, 250.0);
+		assert_eq!(data.estimated_seconds_remaining, Some(16.0));
 
-		let progress_data = ProgressData::from(&state);
-
-		// Speed should be position / elapsed_time
-		// Note: Using a larger tolerance since timing can vary
-		let elapsed_secs = start.elapsed().as_secs_f64();
-		let expected_speed = 1000.0 / elapsed_secs;
-
-		// Speed should be within 10% of expected due to timing variations
-		let tolerance = expected_speed * 0.1;
-		assert!(
-			(progress_data.speed - expected_speed).abs() < tolerance,
-			"Speed {} not close to expected {} (tolerance: {})",
-			progress_data.speed,
-			expected_speed,
-			tolerance
-		);
+		state.speed = 0.0;
+		let data = ProgressData::from(&state);
+		assert_eq!(data.estimated_seconds_remaining, None);
+		assert_eq!(data.eta_timestamp, None);
 	}
 
 	#[test]
@@ -402,6 +383,7 @@ mod tests {
 				position: 50,
 				total: 100,
 				start,
+				speed: 100.0,
 				next_draw: start,
 				next_emit: start,
 				finished: false,
@@ -423,6 +405,7 @@ mod tests {
 			position: 0,
 			total: 1000,
 			start,
+			speed: 0.0,
 			next_draw: start,
 			next_emit: start,
 			finished: false,
@@ -437,6 +420,7 @@ mod tests {
 			position: 1000,
 			total: 1000,
 			start,
+			speed: 100.0,
 			next_draw: start,
 			next_emit: start,
 			finished: true,
@@ -451,6 +435,7 @@ mod tests {
 			position: 33,
 			total: 100,
 			start,
+			speed: 100.0,
 			next_draw: start,
 			next_emit: start,
 			finished: false,

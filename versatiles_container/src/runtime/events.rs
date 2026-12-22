@@ -304,6 +304,7 @@ mod tests {
 			position: 50,
 			total: 100,
 			start: std::time::Instant::now(),
+			speed: 1.0,
 			next_draw: std::time::Instant::now(),
 			next_emit: std::time::Instant::now(),
 			finished: false,
