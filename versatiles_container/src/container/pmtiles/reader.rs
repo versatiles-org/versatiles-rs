@@ -46,15 +46,22 @@
 //! Returns errors when the path is not absolute, the file cannot be read, the
 //! `PMTiles` header/directories cannot be parsed or decompressed, or a requested tile is missing.
 
-use std::{fmt::Debug, mem::size_of, path::Path, sync::Arc};
+use std::{
+	collections::{HashMap, HashSet},
+	fmt::Debug,
+	mem::size_of,
+	path::Path,
+	sync::Arc,
+};
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
+use futures::StreamExt;
 use moka::future::Cache;
 #[cfg(feature = "cli")]
 use versatiles_core::utils::PrettyPrint;
 use versatiles_core::{
-	Blob, ByteRange, GeoBBox, TileBBox, TileCompression, TileCoord, TileFormat, TileJSON, TilePyramid, TileStream,
+	Blob, ByteRange, GeoBBox, TileBBox, TileCompression, TileCoord, TileJSON, TilePyramid, TileStream,
 	compression::decompress,
 	io::{DataReader, DataReaderFile},
 	utils::HilbertIndex,
@@ -81,6 +88,14 @@ use crate::{
 /// the format produces in practice; three leaves room to spare and is the bound
 /// the tile-lookup path has always applied.
 const MAX_DIRECTORY_DEPTH: usize = 3;
+
+/// Tiles of up to this many bytes are kept after reading them. Such a tile
+/// shows a single color or nothing, and is often stored once for very many
+/// coordinates: millions of ocean tiles were as many requests (#358).
+const MAX_SMALL_TILE_BYTES: u64 = 1024;
+
+/// How many bytes of small tiles are kept.
+const SMALL_TILES_BYTES: u64 = 16 * 1024 * 1024;
 
 /// The error for a tile whose directory entry is nested deeper than
 /// [`MAX_DIRECTORY_DEPTH`]. The tile is in the file and cannot be reached, which
@@ -135,6 +150,9 @@ pub struct PMTilesReader {
 	/// Concurrent loads of the same range dedup automatically; distinct ranges
 	/// decompress in parallel.
 	pub leaves_cache: Cache<ByteRange, Arc<EntriesV3>>,
+	/// Small tiles by where they are stored, so that one shared by many
+	/// coordinates is read once. See [`MAX_SMALL_TILE_BYTES`].
+	small_tiles: Cache<ByteRange, Blob>,
 	/// Merged `TileJSON` metadata extracted from the `PMTiles` `metadata` range.
 	pub tilejson: TileJSON,
 	/// Runtime parameters (tile format, compression, tile pyramid) advertised by this reader.
@@ -266,6 +284,13 @@ impl PMTilesReader {
 					u32::try_from(bytes).unwrap_or(u32::MAX)
 				})
 				.build(),
+			small_tiles: Cache::builder()
+				.max_capacity(SMALL_TILES_BYTES)
+				.weigher(|_, blob: &Blob| {
+					// The entry itself takes about 128 bytes.
+					u32::try_from(blob.len().saturating_add(128)).unwrap_or(u32::MAX)
+				})
+				.build(),
 			tilejson,
 			metadata,
 			root_bytes_uncompressed,
@@ -280,56 +305,24 @@ impl PMTilesReader {
 		EntriesV3::from_blob(&self.root_bytes_uncompressed)
 	}
 
-	/// Internal helper to look up a tile by its Hilbert index.
-	///
-	/// Traverses up to three levels of PMTiles directories to locate the tile data.
-	/// Returns `Ok(None)` if the tile does not exist in the directory structure,
-	/// and an error if its entry is nested deeper than that.
-	#[expect(
-		clippy::too_many_arguments,
-		reason = "a private helper threading the directory-traversal state; grouping it would only move the list"
-	)]
-	async fn lookup_tile_by_id(
-		tile_id: u64,
-		data_reader: &DataReader,
-		root_entries: Arc<EntriesV3>,
-		leaves_cache: &Cache<ByteRange, Arc<EntriesV3>>,
-		leaves_bytes: &Arc<Blob>,
-		tile_data_offset: u64,
-		tile_compression: &TileCompression,
-		tile_format: &TileFormat,
-		internal_compression: &TileCompression,
-	) -> Result<Option<Tile>> {
-		let mut entries = root_entries;
-
-		for _depth in 0..MAX_DIRECTORY_DEPTH {
-			let Some(entry) = entries.find_tile(tile_id) else {
-				return Ok(None);
-			};
-
-			if entry.range.length > 0 {
-				if entry.run_length > 0 {
-					return Ok(Some(Tile::from_blob(
-						data_reader
-							.read_range(&entry.range.shifted_forward(tile_data_offset)?)
-							.await?,
-						*tile_compression,
-						*tile_format,
-					)));
-				}
-				entries = Self::load_leaf(entry.range, leaves_cache, leaves_bytes, *internal_compression).await?;
-			} else {
-				return Ok(None);
-			}
+	/// The bytes of the tile stored at `range`. A small one is read once, also
+	/// for requests at the same time, and then taken from the cache.
+	async fn read_tile(&self, range: ByteRange) -> Result<Blob> {
+		if range.length > MAX_SMALL_TILE_BYTES {
+			return self.data_reader.read_range(&range).await;
 		}
-		Err(too_deep())
+		self
+			.small_tiles
+			.try_get_with(range, self.data_reader.read_range(&range))
+			.await
+			.map_err(|e: Arc<anyhow::Error>| anyhow::anyhow!("{e:#}"))
 	}
 
 	/// Resolve a tile's byte range by Hilbert index without reading tile data.
 	///
-	/// Like `lookup_tile_by_id` but returns only the `ByteRange` (shifted to the
-	/// tile data section) instead of reading and wrapping the blob. Used by
-	/// `get_chunks` to collect ranges before coalescing into bulk reads.
+	/// Traverses up to three levels of `PMTiles` directories, and returns the
+	/// `ByteRange` shifted to the tile data section. Returns `Ok(None)` if the
+	/// tile does not exist, and an error if its entry is nested deeper than that.
 	async fn resolve_tile_range(
 		tile_id: u64,
 		root_entries: Arc<EntriesV3>,
@@ -491,8 +484,8 @@ impl PMTilesReader {
 		Ok(sizes)
 	}
 
-	/// Build read chunks by resolving tile byte ranges and coalescing nearby ones.
-	async fn get_chunks(&self, bbox: TileBBox) -> Result<Chunks> {
+	/// The tiles of `bbox` that exist, with the byte ranges of their data.
+	async fn tile_ranges(&self, bbox: TileBBox) -> Result<Vec<(TileCoord, ByteRange)>> {
 		let mut tile_ranges: Vec<(TileCoord, ByteRange)> = Vec::new();
 
 		// Collect coords first so the non-Send iterator is not held across await.
@@ -515,7 +508,7 @@ impl PMTilesReader {
 			}
 		}
 
-		Ok(Chunks::from_tile_ranges(tile_ranges))
+		Ok(tile_ranges)
 	}
 }
 
@@ -777,29 +770,67 @@ impl TileSource for PMTilesReader {
 	async fn tile(&self, coord: &TileCoord) -> Result<Option<Tile>> {
 		log::trace!("tile {coord:?}");
 		let tile_id = coord.get_hilbert_index()?;
-		Self::lookup_tile_by_id(
+		let range = Self::resolve_tile_range(
 			tile_id,
-			&self.data_reader,
 			Arc::clone(&self.root_entries),
 			&self.leaves_cache,
 			&self.leaves_bytes,
 			self.header.tile_data.offset,
-			self.metadata.tile_compression(),
-			self.metadata.tile_format(),
-			&self.internal_compression,
+			self.internal_compression,
 		)
-		.await
+		.await?;
+		let Some(range) = range else {
+			return Ok(None);
+		};
+		Ok(Some(Tile::from_blob(
+			self.read_tile(range).await?,
+			*self.metadata.tile_compression(),
+			*self.metadata.tile_format(),
+		)))
 	}
 
 	async fn tile_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, Tile>> {
 		log::trace!("pmtiles::tile_stream {bbox:?}");
 		let bbox = self.metadata.intersection_bbox(&bbox);
-		let chunks = self.get_chunks(bbox).await?;
-		Ok(chunks.stream(
-			Arc::clone(&self.data_reader),
-			*self.metadata.tile_compression(),
-			*self.metadata.tile_format(),
-			&self.runtime,
+		let compression = *self.metadata.tile_compression();
+		let format = *self.metadata.tile_format();
+
+		let mut known = Vec::new();
+		let mut unread = Vec::new();
+		// For each small tile not read yet, one of the coordinates it is for.
+		let mut small: HashMap<TileCoord, ByteRange> = HashMap::new();
+		let mut small_ranges: HashSet<ByteRange> = HashSet::new();
+		for (coord, range) in self.tile_ranges(bbox).await? {
+			if range.length <= MAX_SMALL_TILE_BYTES {
+				if let Some(blob) = self.small_tiles.get(&range).await {
+					known.push((coord, Tile::from_blob(blob, compression, format)));
+					continue;
+				}
+				if small_ranges.insert(range) {
+					small.insert(coord, range);
+				}
+			}
+			unread.push((coord, range));
+		}
+
+		let read =
+			Chunks::from_tile_ranges(unread).stream(Arc::clone(&self.data_reader), compression, format, &self.runtime);
+		let small = Arc::new(small);
+		let cache = self.small_tiles.clone();
+		let read = read.inner.then(move |(coord, mut tile)| {
+			let range = small.get(&coord).copied();
+			let cache = cache.clone();
+			async move {
+				if let Some(range) = range
+					&& let Ok(blob) = tile.as_blob(&compression)
+				{
+					cache.insert(range, blob.clone()).await;
+				}
+				(coord, tile)
+			}
+		});
+		Ok(TileStream::from_stream(
+			futures::stream::iter(known).chain(read).boxed(),
 		))
 	}
 
@@ -1027,8 +1058,8 @@ mod tests {
 	}
 
 	/// The same self-referential directory, met by the tile lookups and the walk.
-	/// One lookup used to say "not found" without context, the other to drop the
-	/// tile as a gap; all three now say what the pyramid walk says.
+	/// The lookup used to drop the tile as a gap; both now say what the pyramid
+	/// walk says.
 	#[tokio::test]
 	async fn the_tile_lookups_refuse_a_self_referential_leaf_directory() -> Result<()> {
 		let mut blob = leaf_pointer_dir(5)?;
@@ -1043,31 +1074,15 @@ mod tests {
 		let root = Arc::new(super::super::types::EntriesV3::from_blob(&blob)?);
 		let leaves = Arc::new(blob.clone());
 		let cache = Cache::builder().build();
-		let data_reader: DataReader = Box::new(versatiles_core::io::DataReaderBlob::from(blob));
 
 		let range =
 			PMTilesReader::resolve_tile_range(0, Arc::clone(&root), &cache, &leaves, 0, TileCompression::Uncompressed)
 				.await
-				.expect_err("the stream path must not drop the tile as a gap");
+				.expect_err("the lookup must not drop the tile as a gap");
 		assert!(
 			format!("{range:#}").contains("nest more than 3 levels deep"),
 			"{range:#}"
 		);
-
-		let tile = PMTilesReader::lookup_tile_by_id(
-			0,
-			&data_reader,
-			Arc::clone(&root),
-			&cache,
-			&leaves,
-			0,
-			&TileCompression::Uncompressed,
-			&TileFormat::MVT,
-			&TileCompression::Uncompressed,
-		)
-		.await
-		.expect_err("the tile path must say why");
-		assert!(format!("{tile:#}").contains("nest more than 3 levels deep"), "{tile:#}");
 
 		let walk = PMTilesReader::tiles_in_id_range(0, 100, root, &cache, &leaves, 0, TileCompression::Uncompressed)
 			.await
@@ -1298,6 +1313,65 @@ mod tests {
 			let tile = h.await.unwrap().expect("tile should exist");
 			assert!(!tile.into_blob(&TileCompression::Gzip)?.is_empty());
 		}
+		Ok(())
+	}
+
+	/// A reader that counts how often it is asked for bytes.
+	#[derive(Debug)]
+	struct CountingReader {
+		inner: DataReader,
+		reads: Arc<std::sync::atomic::AtomicUsize>,
+	}
+
+	#[async_trait]
+	impl versatiles_core::io::DataReaderTrait for CountingReader {
+		async fn read_range(&self, range: &ByteRange) -> Result<Blob> {
+			self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			self.inner.read_range(range).await
+		}
+		async fn read_all(&self) -> Result<Blob> {
+			self.inner.read_all().await
+		}
+		fn name(&self) -> &str {
+			"counting"
+		}
+	}
+
+	/// A file whose tiles are all the same, and so stored once, is read once,
+	/// one tile at a time as well as in a stream (#358).
+	#[rstest::rstest]
+	#[case::tile_by_tile(false)]
+	#[case::as_streams(true)]
+	#[tokio::test]
+	async fn a_small_tile_shared_by_many_coordinates_is_read_once(#[case] streamed: bool) -> Result<()> {
+		use std::sync::atomic::{AtomicUsize, Ordering};
+
+		use crate::{MockReader, MockReaderProfile, PMTilesWriter, TilesWriter};
+
+		let file = assert_fs::NamedTempFile::new("same.pmtiles")?;
+		let source = MockReader::new_mock_profile(MockReaderProfile::Png)?;
+		PMTilesWriter::write_to_path(&source, file.path(), TilesRuntime::new_silent()).await?;
+
+		let reads = Arc::new(AtomicUsize::new(0));
+		let counting = CountingReader {
+			inner: DataReaderFile::open(file.path())?,
+			reads: Arc::clone(&reads),
+		};
+		let reader = PMTilesReader::open_data(Box::new(counting), TilesRuntime::new_silent()).await?;
+		let opening = reads.load(Ordering::SeqCst);
+
+		let level = reader.tile_pyramid().await?.level_max().unwrap();
+		let bbox = reader.tile_pyramid().await?.level_ref(level).to_bbox();
+		let mut tiles = 0;
+		for part in bbox.iter_grid(1) {
+			if streamed {
+				tiles += reader.tile_stream(part).await?.to_vec().await.len();
+			} else if reader.tile(&part.min_tile()?).await?.is_some() {
+				tiles += 1;
+			}
+		}
+		assert!(tiles > 1, "the level holds {tiles} tiles");
+		assert_eq!(reads.load(Ordering::SeqCst) - opening, 1);
 		Ok(())
 	}
 

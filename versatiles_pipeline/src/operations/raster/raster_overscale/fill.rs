@@ -29,6 +29,7 @@ use versatiles_core::{
 use versatiles_image::DynamicImage;
 
 use super::{mask::Mask, region::FillRegion, scale::Scaling};
+use crate::helpers::tile_boxes::boxes_covering;
 
 /// A request for more tiles than this along one edge is answered box by box,
 /// so that what has to be remembered about a box stays small.
@@ -42,6 +43,14 @@ const MAX_MASKED_TILES: u64 = 64;
 /// How many tiles are created from one source tile in one go. Small, because
 /// every one of them is a decoded image until something encodes it.
 const TILES_PER_TASK: usize = 16;
+
+/// Source tiles are read in blocks of this many along one edge. Three such
+/// blocks are held at a time, which has to fit into [`ENCODED_BYTES`]:
+/// a tile dropped from there is read again.
+const SOURCE_BLOCK_SIZE: u32 = 16;
+
+/// How many blocks of source tiles are read at once.
+const SOURCE_BLOCKS_READING: usize = 4;
 
 /// Encoded tiles kept between their mask and their image, in bytes.
 const ENCODED_BYTES: u64 = 256 * 1024 * 1024;
@@ -93,6 +102,36 @@ impl Debug for FillOverscale {
 			.field("level_max", &self.level_max)
 			.field("scaling", &self.scaling)
 			.finish_non_exhaustive()
+	}
+}
+
+/// A tile of the source as it is kept: with its mask, and with what its image
+/// can be had from without reading it again.
+struct SourceTile {
+	mask: Mask,
+	content: SourceContent,
+}
+
+enum SourceContent {
+	/// Not decoded, as its header or the metadata settled the mask.
+	Encoded(Tile),
+	Decoded(DynamicImage),
+}
+
+impl SourceTile {
+	/// Decodes `tile` only if whether it is opaque is still open.
+	fn new(mut tile: Tile, never_transparent: bool) -> Result<Self> {
+		if never_transparent || tile.is_opaque()? {
+			return Ok(Self {
+				mask: Mask::Full,
+				content: SourceContent::Encoded(tile),
+			});
+		}
+		let image = tile.into_image()?;
+		Ok(Self {
+			mask: Mask::from_image(&image),
+			content: SourceContent::Decoded(image),
+		})
 	}
 }
 
@@ -239,6 +278,7 @@ impl FillOverscale {
 			budget = rest;
 
 			let coords: Vec<TileCoord> = tiles.iter_coords().collect();
+			self.read_ahead(coords.clone()).await?;
 			let mut masks = Vec::new();
 			for coord in &coords {
 				if let Some(mask) = self.mask(*coord).await? {
@@ -351,21 +391,65 @@ impl FillOverscale {
 					if let Some(image) = self.images.get(&coord).await {
 						return Ok(image.map(|image| Arc::new(Mask::from_image(&image))));
 					}
-					let Some(mut tile) = self.source.tile(&coord).await? else {
+					let Some(tile) = self.source.tile(&coord).await? else {
 						return Ok(None);
 					};
-					if self.never_transparent() || tile.is_opaque()? {
-						// Kept for the image, which is likely wanted next.
-						self.encoded.insert(coord, Arc::new(tile)).await;
-						return Ok(Some(Arc::new(Mask::Full)));
-					}
-					let image = Arc::new(tile.into_image()?);
-					let mask = Mask::from_image(&image);
-					self.images.insert(coord, Some(image)).await;
-					Ok(Some(Arc::new(mask)))
+					let tile = SourceTile::new(tile, self.never_transparent())?;
+					Ok(Some(self.keep(coord, tile).await))
 				})
 			})
 			.await
+	}
+
+	/// Keeps the content of a source tile for its image, which is likely
+	/// wanted next, and returns its mask.
+	async fn keep(&self, coord: TileCoord, tile: SourceTile) -> Arc<Mask> {
+		match tile.content {
+			SourceContent::Encoded(tile) => self.encoded.insert(coord, Arc::new(tile)).await,
+			SourceContent::Decoded(image) => self.images.insert(coord, Some(Arc::new(image))).await,
+		}
+		Arc::new(tile.mask)
+	}
+
+	/// Reads the source tiles `wanted`, all of one level, in as few requests
+	/// as their arrangement allows, and keeps them for [`mask`](Self::mask)
+	/// and [`image`](Self::image) (#358).
+	///
+	/// Only a head start: a tile that does not arrive or cannot be used is
+	/// left to those two, which read it by itself and say what is wrong.
+	async fn read_ahead(&self, wanted: Vec<TileCoord>) -> Result<()> {
+		if wanted.len() < 2 {
+			return Ok(());
+		}
+		let mut blocks: HashMap<(u32, u32), Vec<TileCoord>> = HashMap::new();
+		for coord in wanted {
+			let block = (coord.x / SOURCE_BLOCK_SIZE, coord.y / SOURCE_BLOCK_SIZE);
+			blocks.entry(block).or_default().push(coord);
+		}
+		let mut boxes = Vec::new();
+		for coords in blocks.into_values() {
+			boxes.extend(boxes_covering(&coords)?);
+		}
+		stream::iter(boxes.into_iter().map(Ok))
+			.try_for_each_concurrent(SOURCE_BLOCKS_READING, |bbox| self.read_box(bbox))
+			.await
+	}
+
+	/// Reads the source tiles in `bbox` with one request to the source.
+	async fn read_box(&self, bbox: TileBBox) -> Result<()> {
+		let never_transparent = self.never_transparent();
+		let mut tiles = self
+			.source
+			.tile_stream(bbox)
+			.await?
+			.map_parallel_try(move |_, tile| SourceTile::new(tile, never_transparent));
+		while let Some((coord, tile)) = tiles.next().await {
+			if let Ok(tile) = tile {
+				let mask = self.keep(coord, tile).await;
+				self.masks.insert(coord, Some(mask)).await;
+			}
+		}
+		Ok(())
 	}
 
 	/// Cuts the area of `coord` out of the source tile at `source_coord` and
@@ -466,6 +550,12 @@ impl FillOverscale {
 			}
 
 			let cells: HashSet<TileCoord> = candidates.iter().map(|(cell, _)| *cell).collect();
+			let unread = cells
+				.iter()
+				.filter(|&cell| !self.masks.contains_key(cell) && !self.images.contains_key(cell))
+				.copied()
+				.collect();
+			self.read_ahead(unread).await?;
 			let masks: HashMap<TileCoord, Option<Arc<Mask>>> = stream::iter(cells)
 				.map(|cell| async move { self.mask(cell).await.map(|mask| (cell, mask)) })
 				.buffer_unordered(ConcurrencyLimits::default().io_bound)
@@ -517,22 +607,50 @@ impl FillOverscale {
 			recorder.lock().expect("poisoned mutex").insert(coord);
 		});
 
+		// In parts that are created from one block of source tiles each, so that
+		// the tiles read for their masks are still there for their images. One
+		// part is read while the one before it is created.
 		let this = self.clone();
+		let size = self.part_size(&bbox);
 		let created = stream::once(async move {
 			let natives = std::mem::take(&mut *arrived.lock().expect("poisoned mutex"));
-			match this.created_stream(bbox, &natives).await {
-				Ok(stream) => stream.inner,
-				Err(error) => {
-					this
-						.runtime
-						.record_error(&format!("{} creating tiles in {bbox:?}", this.name), &error);
-					TileStream::empty().inner
-				}
-			}
+			let natives = Arc::new(natives);
+			let parts: Vec<TileBBox> = bbox.iter_grid(size).collect();
+			stream::iter(parts)
+				.map(move |part| {
+					let this = this.clone();
+					let natives = Arc::clone(&natives);
+					async move {
+						match this.created_stream(part, &natives).await {
+							Ok(stream) => stream.inner,
+							Err(error) => {
+								this
+									.runtime
+									.record_error(&format!("{} creating tiles in {part:?}", this.name), &error);
+								TileStream::empty().inner
+							}
+						}
+					}
+				})
+				.buffered(2)
+				.flatten()
 		})
 		.flatten();
 
 		Ok(TileStream::from_stream(Box::pin(natives.inner.chain(created))))
+	}
+
+	/// How large the parts of `bbox` are, along one edge, that are created from
+	/// one block of source tiles, at the highest level the source has there.
+	fn part_size(&self, bbox: &TileBBox) -> u32 {
+		let level = bbox.level();
+		(self.level_min..level)
+			.rev()
+			.find(|&below| self.native.level_ref(below).intersects_bbox(&bbox.at_level(below)))
+			.and_then(|below| 1u32.checked_shl(u32::from(level - below)))
+			.map_or(MAX_BOX_SIZE, |scale| {
+				scale.saturating_mul(SOURCE_BLOCK_SIZE).min(MAX_BOX_SIZE)
+			})
 	}
 
 	/// The tiles that have to be created in `bbox`, given the ones the source
@@ -541,6 +659,16 @@ impl FillOverscale {
 		let mut by_source: HashMap<TileCoord, Vec<TileCoord>> = HashMap::new();
 		for (coord, source_coord) in self.resolve(bbox, natives).await? {
 			by_source.entry(source_coord).or_default().push(coord);
+		}
+		// Masks are kept longer than tiles, so a tile may have to come again.
+		let mut unread: HashMap<u8, Vec<TileCoord>> = HashMap::new();
+		for coord in by_source.keys() {
+			if !self.images.contains_key(coord) && !self.encoded.contains_key(coord) {
+				unread.entry(coord.level).or_default().push(*coord);
+			}
+		}
+		for coords in unread.into_values() {
+			self.read_ahead(coords).await?;
 		}
 		let tasks: Vec<(TileCoord, Vec<TileCoord>)> = by_source
 			.into_iter()
@@ -786,6 +914,8 @@ mod tests {
 		metadata: TileSourceMetadata,
 		tilejson: TileJSON,
 		reads: Arc<Mutex<HashMap<TileCoord, u32>>>,
+		/// Calls of `tile` and `tile_stream`.
+		requests: Arc<std::sync::atomic::AtomicUsize>,
 	}
 
 	impl TestSource {
@@ -810,6 +940,7 @@ mod tests {
 				metadata,
 				tilejson,
 				reads: Arc::new(Mutex::new(HashMap::new())),
+				requests: Arc::default(),
 			}
 		}
 
@@ -835,10 +966,12 @@ mod tests {
 		}
 
 		async fn tile(&self, coord: &TileCoord) -> Result<Option<Tile>> {
+			self.requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 			Ok(self.read(coord))
 		}
 
 		async fn tile_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, Tile>> {
+			self.requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 			let coords: Vec<TileCoord> = self.tiles.keys().filter(|c| c.level == bbox.level()).copied().collect();
 			Ok(TileStream::from_vec(
 				coords
@@ -1245,6 +1378,92 @@ mod tests {
 		let reads = reads.lock().unwrap();
 		assert_eq!(reads.len(), 64, "every source tile is used");
 		assert!(reads.values().all(|&n| n == 1), "{reads:?}");
+		Ok(())
+	}
+
+	/// The source tiles behind a box are read together (#358): each used to
+	/// be a request of its own.
+	#[rstest::rstest]
+	#[case::one_block(8, 1)]
+	#[case::four_blocks(32, 4)]
+	#[tokio::test]
+	async fn a_stream_reads_its_source_tiles_together(#[case] size: u32, #[case] requests: usize) -> Result<()> {
+		let tiles = level_tiles(6, 0..=size - 1, 0..=size - 1);
+		let source = TestSource::new(
+			TileFormat::PNG,
+			tiles.into_iter().map(|c| (c, opaque(c))).collect(),
+			None,
+		);
+		let (reads, counter) = (Arc::clone(&source.reads), Arc::clone(&source.requests));
+		let op = fill(source, Some(7)).await;
+		reads.lock().unwrap().clear();
+		let before = counter.load(std::sync::atomic::Ordering::SeqCst);
+		// What building it read is forgotten, or it would not be read again.
+		op.masks.invalidate_all();
+		op.images.invalidate_all();
+		op.encoded.invalidate_all();
+
+		let last = size * 2 - 1;
+		let created = op.tile_stream(TileBBox::from_min_and_max(7, 0, 0, last, last)?).await?;
+		assert_eq!(created.to_vec().await.len(), (size * size * 4) as usize);
+		assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst) - before, requests);
+		assert!(reads.lock().unwrap().values().all(|&n| n == 1));
+		Ok(())
+	}
+
+	/// Counts how often a file is read.
+	#[derive(Debug)]
+	struct CountingReader {
+		inner: versatiles_core::io::DataReader,
+		reads: Arc<std::sync::atomic::AtomicUsize>,
+	}
+
+	#[async_trait]
+	impl versatiles_core::io::DataReaderTrait for CountingReader {
+		async fn read_range(&self, range: &versatiles_core::ByteRange) -> Result<versatiles_core::Blob> {
+			self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+			self.inner.read_range(range).await
+		}
+		async fn read_all(&self) -> Result<versatiles_core::Blob> {
+			self.inner.read_all().await
+		}
+		fn name(&self) -> &str {
+			"counting"
+		}
+	}
+
+	/// Open sea: 256 tiles stored as one in a PMTiles file. Creating the level
+	/// above them in small boxes, as `dem_contour` asks for it, reads that one
+	/// tile once; it used to be read for each of the 256 (#358).
+	#[tokio::test]
+	async fn parents_that_are_all_the_same_tile_are_read_once() -> Result<()> {
+		use versatiles_container::{PMTilesReader, PMTilesWriter, TilesWriter};
+
+		let sea = DynamicImage::from_fn(8, 8, |_, _| [1u8, 134, 160]);
+		let tiles = level_tiles(6, 0..=15, 0..=15);
+		let source = TestSource::new(
+			TileFormat::PNG,
+			tiles.into_iter().map(|c| (c, sea.clone())).collect(),
+			None,
+		);
+		let file = assert_fs::NamedTempFile::new("sea.pmtiles")?;
+		PMTilesWriter::write_to_path(&source, file.path(), TilesRuntime::new_silent()).await?;
+
+		let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let counting = CountingReader {
+			inner: versatiles_core::io::DataReaderFile::open(file.path())?,
+			reads: Arc::clone(&reads),
+		};
+		let source = PMTilesReader::open_data(Box::new(counting), TilesRuntime::new_silent()).await?;
+		let opening = reads.load(std::sync::atomic::Ordering::SeqCst);
+
+		let op = FillOverscale::new(Box::new(source), Some(7), TilesRuntime::new_silent()).await?;
+		let mut created = 0;
+		for part in TileBBox::from_min_and_max(7, 0, 0, 31, 31)?.iter_grid(8) {
+			created += op.tile_stream(part).await?.to_vec().await.len();
+		}
+		assert_eq!(created, 1024);
+		assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst) - opening, 1);
 		Ok(())
 	}
 

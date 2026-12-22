@@ -27,7 +27,7 @@ use versatiles_core::{CancelToken, ConcurrencyLimits, SharedWork, TileBBox, Tile
 use versatiles_derive::context;
 
 use super::encoding::{DemEncoding, decode_elevation};
-use crate::helpers::source_tile_size::source_tile_size;
+use crate::helpers::{source_tile_size::source_tile_size, tile_boxes::boxes_covering};
 
 /// Decoded heights the cache may hold, in bytes: the chunks held, with room
 /// to spare.
@@ -601,7 +601,7 @@ impl Neighbourhood {
 		}
 
 		let (encoding, border) = (inner.encoding, inner.border);
-		try_join_all(strips(&unread)?.into_iter().map(|strip| async move {
+		try_join_all(boxes_covering(&unread)?.into_iter().map(|strip| async move {
 			let mut decoded = inner
 				.source
 				.tile_stream(strip)
@@ -716,44 +716,6 @@ impl Neighbourhood {
 			.flat_map(stream::iter);
 		TileStream::from_stream(Box::pin(tiles))
 	}
-}
-
-/// Boxes that cover `coords` and nothing else: runs side by side in a row,
-/// then runs one above the other in a column for the rest. The ring of a
-/// chunk comes out as up to four strips.
-fn strips(coords: &[TileCoord]) -> Result<Vec<TileBBox>> {
-	let mut sorted = coords.to_vec();
-	sorted.sort_by_key(|coord| (coord.level, coord.y, coord.x));
-	sorted.dedup();
-
-	let mut strips = Vec::new();
-	let mut single = Vec::new();
-	for run in sorted.chunk_by(|a, b| a.level == b.level && a.y == b.y && a.x + 1 == b.x) {
-		let (first, last) = (run[0], run[run.len() - 1]);
-		if run.len() > 1 {
-			strips.push(TileBBox::from_min_and_max(
-				first.level,
-				first.x,
-				first.y,
-				last.x,
-				last.y,
-			)?);
-		} else {
-			single.push(first);
-		}
-	}
-	single.sort_by_key(|coord| (coord.level, coord.x, coord.y));
-	for run in single.chunk_by(|a, b| a.level == b.level && a.x == b.x && a.y + 1 == b.y) {
-		let (first, last) = (run[0], run[run.len() - 1]);
-		strips.push(TileBBox::from_min_and_max(
-			first.level,
-			first.x,
-			first.y,
-			last.x,
-			last.y,
-		)?);
-	}
-	Ok(strips)
 }
 
 #[cfg(test)]
@@ -980,7 +942,7 @@ mod tests {
 	#[test]
 	fn the_ring_of_a_chunk_comes_out_as_four_strips() -> Result<()> {
 		let chunk = TileBBox::from_min_and_max(8, 16, 16, 31, 31)?;
-		let mut strips: Vec<String> = strips(&Neighbourhood::ring(&chunk))?
+		let mut strips: Vec<String> = boxes_covering(&Neighbourhood::ring(&chunk))?
 			.into_iter()
 			.map(|strip| {
 				format!(

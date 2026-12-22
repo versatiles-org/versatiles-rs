@@ -20,6 +20,7 @@ pub mod separator;
 pub mod source_tile_size;
 #[cfg(test)]
 pub mod test_server;
+pub mod tile_boxes;
 pub mod tile_error_monitor;
 pub mod tile_format_subset;
 pub mod tile_resize;
