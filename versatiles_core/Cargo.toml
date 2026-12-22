@@ -19,7 +19,7 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
-brotli = { version = "9.1.5", default-features = false, features = ["std"] }
+brotli = { version = "9.1.6", default-features = false, features = ["std"] }
 byteorder = { workspace = true, features = [] }
 csv.workspace = true
 dashmap.workspace = true

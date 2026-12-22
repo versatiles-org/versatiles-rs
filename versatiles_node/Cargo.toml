@@ -19,7 +19,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 anyhow.workspace = true
-ctor = "1.0.14"
+ctor = "1.0.15"
 env_logger.workspace = true
 log.workspace = true
 napi = { version = "3.17.0", features = ["async", "napi5"] }
