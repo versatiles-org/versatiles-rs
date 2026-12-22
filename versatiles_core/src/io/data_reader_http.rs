@@ -33,7 +33,7 @@ use std::{
 	fmt,
 	path::PathBuf,
 	str,
-	sync::{Arc, LazyLock, OnceLock, atomic::AtomicU64},
+	sync::{Arc, LazyLock, OnceLock},
 	time::Duration,
 };
 
@@ -43,11 +43,14 @@ use dashmap::DashMap;
 use percent_encoding::percent_decode_str;
 use regex::{Regex, RegexBuilder};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
-use tokio::{sync::Semaphore, time::sleep};
+use tokio::{
+	sync::{OwnedSemaphorePermit, Semaphore},
+	time::sleep,
+};
 
 use super::{
 	DataReaderTrait, MissingHttpPassword, http_credentials,
-	network_reader::{NetworkReader, SmallerRangeWontHelp},
+	network_reader::{NetworkReader, RETRIES_BEFORE_SPLIT, RequestLimit, SmallerRangeWontHelp},
 	retry::env_u64,
 };
 use crate::{Blob, ByteRange};
@@ -157,7 +160,7 @@ fn verify_content_range(response: &reqwest::Response, range: &ByteRange) -> Resu
 /// (e.g. via `buffer_unordered` in tile-chunk streaming) AND when multiple
 /// `DataReaderHttp` instances point at the same origin (e.g. stacking many
 /// PMTiles from one server). Prevents 429/503 responses from origins with
-/// per-IP rate limits and keeps the adaptive `max_request_bytes` splitter
+/// per-IP rate limits and keeps the adaptive [`RequestLimit`] splitter
 /// from misinterpreting overload as oversize.
 ///
 /// 8 is a conservative default chosen to work well with self-hosted origins
@@ -201,7 +204,7 @@ pub struct DataReaderHttp {
 	netrc_file: Option<PathBuf>,
 	/// What `netrc_file` has for `username`, read at the first request.
 	netrc_password: OnceLock<Option<String>>,
-	max_request_bytes: AtomicU64,
+	request_limit: RequestLimit,
 	in_flight: Arc<Semaphore>,
 }
 
@@ -269,7 +272,7 @@ impl TryFrom<&Url> for DataReaderHttp {
 			username,
 			password,
 			netrc_password: OnceLock::new(),
-			max_request_bytes: AtomicU64::new(u64::MAX),
+			request_limit: RequestLimit::default(),
 			in_flight,
 		})
 	}
@@ -344,8 +347,78 @@ impl DataReaderHttp {
 	}
 }
 
+/// Ranges smaller than this are not split because their connection is dropped:
+/// their size is not what a server or proxy objects to.
+const MIN_SPLIT_AFTER_DROPS: u64 = 64 * 1024;
+
+/// Whether the same request may succeed when it is sent again.
+///
+/// That is any failure of the connection, whenever it happens. reqwest reports
+/// one that is dropped before the response as a request error, and one that is
+/// dropped within the body as a decode error, so this names what is final
+/// instead: a refused certificate, a request that cannot be built, and a
+/// redirect that leads nowhere.
 fn is_retryable_error(err: &reqwest::Error) -> bool {
-	(err.is_connect() && !super::is_certificate_error(err)) || err.is_timeout() || err.is_body()
+	!(super::is_certificate_error(err) || err.is_builder() || err.is_redirect())
+}
+
+/// Whether `err` is an established connection that broke, which a server or
+/// proxy that cuts off long transfers also causes.
+fn is_dropped_connection(err: &reqwest::Error) -> bool {
+	!err.is_connect() && !err.is_timeout()
+}
+
+/// Decides how often one range is read again before giving up on its size.
+struct RangeRetries {
+	max_retries: u32,
+	/// Retries after a failure that a smaller range may avoid.
+	before_split: u32,
+	/// How often the connection was dropped.
+	drops: u32,
+	/// Whether the range is larger than the last size known to work.
+	is_probe: bool,
+}
+
+impl RangeRetries {
+	/// For a range of `length` bytes, read at most `max_retries` times more.
+	fn new(length: u64, limit: &RequestLimit, max_retries: u32) -> Self {
+		let is_probe = limit.is_probe(length);
+		Self {
+			max_retries,
+			before_split: if is_probe || length >= MIN_SPLIT_AFTER_DROPS {
+				max_retries.min(RETRIES_BEFORE_SPLIT)
+			} else {
+				max_retries
+			},
+			drops: 0,
+			is_probe,
+		}
+	}
+
+	/// Whether to try again after `err` ended attempt number `attempt`,
+	/// counted from 0. Counts the dropped connections among the errors.
+	fn after_error(&mut self, err: &reqwest::Error, attempt: u32) -> bool {
+		if !is_retryable_error(err) || attempt >= self.max_retries {
+			return false;
+		}
+		!is_dropped_connection(err) || self.after_drop()
+	}
+
+	/// Counts a dropped connection, and tells whether to try again.
+	fn after_drop(&mut self) -> bool {
+		self.drops = self.drops.saturating_add(1);
+		self.drops <= self.before_split
+	}
+
+	/// Whether to try again after a server error ended attempt `attempt`.
+	fn after_server_error(&self, attempt: u32) -> bool {
+		attempt
+			< if self.is_probe {
+				self.before_split
+			} else {
+				self.max_retries
+			}
+	}
 }
 
 /// Describe a response whose status is not `206`, marking it when splitting the
@@ -400,6 +473,14 @@ fn describe_error(err: &reqwest::Error) -> String {
 }
 
 impl DataReaderHttp {
+	/// Waits until another request may be sent; it may run while this is held.
+	async fn permit(&self) -> OwnedSemaphorePermit {
+		Arc::clone(&self.in_flight)
+			.acquire_owned()
+			.await
+			.expect("in-flight semaphore is never closed")
+	}
+
 	/// Single-range read with retry/backoff, reporting each received chunk to `on_bytes`.
 	async fn try_read_range_impl(&self, range: &ByteRange, on_bytes: &(dyn Fn(u64) + Sync)) -> Result<Blob> {
 		// `last()` is checked: the range comes from a container header, and an
@@ -412,9 +493,11 @@ impl DataReaderHttp {
 		let total_attempts = max_retries.saturating_add(1);
 		let url = &self.url;
 		let len = range.length;
+		let mut retries = RangeRetries::new(len, &self.request_limit, max_retries);
 
 		for attempt in 0..=max_retries {
-			let attempt_label = format!("attempt {}/{total_attempts}", attempt.saturating_add(1));
+			let attempts = attempt.saturating_add(1);
+			let attempt_label = format!("attempt {attempts}/{total_attempts}");
 
 			if let Some(retry) = attempt.checked_sub(1) {
 				let backoff = policy.backoff(retry);
@@ -426,12 +509,7 @@ impl DataReaderHttp {
 
 			// Acquire INSIDE the loop so retry backoff sleeps don't hold the permit,
 			// and so a fatal failure releases the permit before bail!.
-			let _permit = self
-				.in_flight
-				.clone()
-				.acquire_owned()
-				.await
-				.expect("in-flight semaphore is never closed");
+			let _permit = self.permit().await;
 
 			let response = match self
 				.apply_auth(self.client.get(self.url.clone()))
@@ -440,7 +518,7 @@ impl DataReaderHttp {
 				.await
 			{
 				Ok(r) => r,
-				Err(e) if is_retryable_error(&e) && attempt < max_retries => {
+				Err(e) if retries.after_error(&e, attempt) => {
 					log::warn!(
 						"HTTP read {range} from '{url}': {} ({attempt_label}), will retry",
 						describe_error(&e)
@@ -455,14 +533,14 @@ impl DataReaderHttp {
 				}
 				Err(e) => {
 					bail!(
-						"could not read {range} ({len} bytes) from '{url}': {} — gave up after {total_attempts} attempts",
+						"could not read {range} ({len} bytes) from '{url}': {} — gave up after {attempts} attempts",
 						describe_error(&e)
 					)
 				}
 			};
 
 			let status = response.status();
-			if status.is_server_error() && attempt < max_retries {
+			if status.is_server_error() && retries.after_server_error(attempt) {
 				log::warn!("HTTP read {range} from '{url}': server returned {status} ({attempt_label}), will retry");
 				continue;
 			}
@@ -473,7 +551,7 @@ impl DataReaderHttp {
 					len,
 					url,
 					status,
-					total_attempts,
+					attempts,
 					self.missing_password(status),
 				));
 			}
@@ -485,7 +563,7 @@ impl DataReaderHttp {
 			// many bytes actually follow it.
 			let bytes = match read_body_limited(response, range.length, on_bytes).await {
 				Ok(b) => b,
-				Err(BodyError::Transport(e)) if is_retryable_error(&e) && attempt < max_retries => {
+				Err(BodyError::Transport(e)) if retries.after_error(&e, attempt) => {
 					log::warn!(
 						"HTTP read {range} from '{url}': error reading body: {} ({attempt_label}), will retry",
 						describe_error(&e)
@@ -493,7 +571,7 @@ impl DataReaderHttp {
 					continue;
 				}
 				Err(BodyError::Transport(e)) => bail!(
-					"could not read {range} ({len} bytes) from '{url}': error reading body: {} — gave up after {total_attempts} attempts",
+					"could not read {range} ({len} bytes) from '{url}': error reading body: {} — gave up after {attempts} attempts",
 					describe_error(&e)
 				),
 				// Marked: a peer that sends more than it was asked for does so
@@ -540,8 +618,8 @@ impl NetworkReader for DataReaderHttp {
 		self.try_read_range_impl(range, on_bytes).await
 	}
 
-	fn max_request_bytes(&self) -> &AtomicU64 {
-		&self.max_request_bytes
+	fn request_limit(&self) -> &RequestLimit {
+		&self.request_limit
 	}
 }
 
@@ -568,7 +646,8 @@ impl DataReaderTrait for DataReaderHttp {
 		let url = &self.url;
 
 		for attempt in 0..=max_retries {
-			let attempt_label = format!("attempt {}/{total_attempts}", attempt.saturating_add(1));
+			let attempts = attempt.saturating_add(1);
+			let attempt_label = format!("attempt {attempts}/{total_attempts}");
 
 			if let Some(retry) = attempt.checked_sub(1) {
 				let backoff = policy.backoff(retry);
@@ -576,12 +655,7 @@ impl DataReaderTrait for DataReaderHttp {
 				sleep(backoff).await;
 			}
 
-			let _permit = self
-				.in_flight
-				.clone()
-				.acquire_owned()
-				.await
-				.expect("in-flight semaphore is never closed");
+			let _permit = self.permit().await;
 
 			let response = match self.apply_auth(self.client.get(self.url.clone())).send().await {
 				Ok(r) => r,
@@ -596,7 +670,7 @@ impl DataReaderTrait for DataReaderHttp {
 					bail!("could not read from '{url}': {}", describe_error(&e))
 				}
 				Err(e) => bail!(
-					"could not read from '{url}': {} — gave up after {total_attempts} attempts",
+					"could not read from '{url}': {} — gave up after {attempts} attempts",
 					describe_error(&e)
 				),
 			};
@@ -630,7 +704,7 @@ impl DataReaderTrait for DataReaderHttp {
 				}
 				Err(BodyError::Transport(e)) => {
 					bail!(
-						"could not read from '{url}': error reading body: {} — gave up after {total_attempts} attempts",
+						"could not read from '{url}': error reading body: {} — gave up after {attempts} attempts",
 						describe_error(&e)
 					)
 				}
@@ -944,6 +1018,98 @@ mod body_limit_tests {
 
 		let message = format!("{error:#}");
 		assert!(message.contains("overflows u64"), "unhelpful message: {message}");
+	}
+
+	/// Serves ranges of `data`, but drops the connection of the first `drops`
+	/// requests, after sending the first `sent` bytes of the response. Returns
+	/// the lengths asked for.
+	async fn serve_with_drops(data: Vec<u8>, drops: usize, sent: usize) -> (Url, Arc<std::sync::Mutex<Vec<usize>>>) {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let lengths = Arc::new(std::sync::Mutex::new(Vec::new()));
+		let log = Arc::clone(&lengths);
+
+		tokio::spawn(async move {
+			while let Ok((mut socket, _)) = listener.accept().await {
+				let mut request = Vec::new();
+				while !request.ends_with(b"\r\n\r\n") {
+					let Ok(byte) = socket.read_u8().await else { break };
+					request.push(byte);
+				}
+				let request = String::from_utf8(request).unwrap().to_lowercase();
+				let range = request
+					.lines()
+					.find_map(|line| line.strip_prefix("range: bytes="))
+					.and_then(|range| range.split_once('-'));
+				let (mut response, length) = if let Some((first, last)) = range {
+					let (first, last): (usize, usize) = (first.parse().unwrap(), last.parse().unwrap());
+					let content_range = format!("bytes {first}-{last}/{}", data.len());
+					(partial_response(&content_range, &data[first..=last]), last - first + 1)
+				} else {
+					let mut head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", data.len()).into_bytes();
+					head.extend_from_slice(&data);
+					(head, data.len())
+				};
+				let n = {
+					let mut log = log.lock().unwrap();
+					log.push(length);
+					log.len()
+				};
+				if n <= drops {
+					response.truncate(sent);
+				}
+				// One request per connection, whether dropped or not.
+				let _ = socket.write_all(&response).await;
+				let _ = socket.shutdown().await;
+			}
+		});
+
+		(Url::parse(&format!("http://{addr}/x")).unwrap(), lengths)
+	}
+
+	/// A dropped connection says nothing about the size of the request, so the
+	/// range is asked for again as it is, and so are all later ones (#357).
+	#[rstest::rstest]
+	#[case::before_the_response(0)]
+	#[case::in_the_header(20)]
+	#[case::in_the_body(2000)]
+	#[tokio::test]
+	async fn a_dropped_connection_does_not_shrink_requests(#[case] sent: usize) {
+		let data = vec![7u8; 10_000];
+		let (url, lengths) = serve_with_drops(data.clone(), 2, sent).await;
+		let reader = DataReaderHttp::try_from(&url).unwrap();
+
+		for _ in 0..3 {
+			let blob = reader.read_range(&ByteRange::new(0, 10_000)).await.unwrap();
+			assert_eq!(blob.as_slice(), data.as_slice());
+		}
+
+		assert_eq!(*lengths.lock().unwrap(), vec![10_000; 5]);
+		assert_eq!(reader.request_limit.max(), u64::MAX);
+	}
+
+	#[tokio::test]
+	async fn read_all_is_retried_after_a_dropped_connection() {
+		let data = vec![7u8; 10_000];
+		let (url, _) = serve_with_drops(data.clone(), 2, 2000).await;
+		let reader = DataReaderHttp::try_from(&url).unwrap();
+		assert_eq!(reader.read_all().await.unwrap().as_slice(), data.as_slice());
+	}
+
+	#[test]
+	fn only_a_large_range_is_split_early_after_drops() {
+		let retries_after_drops = |length, max_retries| {
+			let mut retries = RangeRetries::new(length, &RequestLimit::default(), max_retries);
+			(0..100).take_while(|_| retries.after_drop()).count()
+		};
+		assert_eq!(retries_after_drops(MIN_SPLIT_AFTER_DROPS, 32), 3);
+		assert_eq!(retries_after_drops(MIN_SPLIT_AFTER_DROPS - 1, 32), 32);
+		assert_eq!(retries_after_drops(u64::MAX, 1), 1);
+
+		// A server error at a size not in doubt gets all retries.
+		let retries = RangeRetries::new(u64::MAX, &RequestLimit::default(), 32);
+		assert!(retries.after_server_error(31));
+		assert!(!retries.after_server_error(32));
 	}
 
 	/// A response that matches what was asked for still reads normally.

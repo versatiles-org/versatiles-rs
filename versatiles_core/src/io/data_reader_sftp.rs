@@ -1,13 +1,14 @@
-use std::{
-	path::Path,
-	sync::{Arc, atomic::AtomicU64},
-};
+use std::{path::Path, sync::Arc};
 
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use reqwest::Url;
 
-use super::{DataReaderTrait, network_reader::NetworkReader, sftp_pool, sftp_utils};
+use super::{
+	DataReaderTrait,
+	network_reader::{NetworkReader, RETRIES_BEFORE_SPLIT, RequestLimit},
+	sftp_pool, sftp_utils,
+};
 use crate::{Blob, ByteRange};
 
 /// A struct that provides reading capabilities from a remote file via SFTP.
@@ -22,7 +23,7 @@ pub struct DataReaderSftp {
 	file_id: u64,
 	size: u64,
 	name: String,
-	max_request_bytes: AtomicU64,
+	request_limit: RequestLimit,
 }
 
 impl std::fmt::Debug for DataReaderSftp {
@@ -52,7 +53,7 @@ impl DataReaderSftp {
 			file_id,
 			size,
 			name,
-			max_request_bytes: AtomicU64::new(u64::MAX),
+			request_limit: RequestLimit::default(),
 		})
 	}
 }
@@ -80,7 +81,11 @@ impl DataReaderSftp {
 	/// Single-range read with retry/backoff/reconnect.
 	async fn try_read_range_impl(&self, range: &ByteRange) -> Result<Blob> {
 		let policy = super::retry::policy();
-		let max_retries = policy.max_retries;
+		let max_retries = if self.request_limit.is_probe(range.length) {
+			policy.max_retries.min(RETRIES_BEFORE_SPLIT)
+		} else {
+			policy.max_retries
+		};
 		let total_attempts = max_retries.saturating_add(1);
 		let name = &self.name;
 		let len = range.length;
@@ -139,8 +144,8 @@ impl NetworkReader for DataReaderSftp {
 		Ok(blob)
 	}
 
-	fn max_request_bytes(&self) -> &AtomicU64 {
-		&self.max_request_bytes
+	fn request_limit(&self) -> &RequestLimit {
+		&self.request_limit
 	}
 }
 

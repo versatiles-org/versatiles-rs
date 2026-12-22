@@ -1,6 +1,6 @@
 use std::{
 	fmt,
-	sync::atomic::{AtomicU64, Ordering},
+	sync::{Mutex, MutexGuard},
 };
 
 use anyhow::Result;
@@ -39,12 +39,123 @@ fn splitting_could_help(error: &anyhow::Error) -> bool {
 	error.downcast_ref::<SmallerRangeWontHelp>().is_none()
 }
 
+/// How often a read is retried before a smaller range is tried instead, where
+/// the size of the range may be what fails: a large range whose connection
+/// keeps being dropped, or one larger than the last size known to work.
+pub(crate) const RETRIES_BEFORE_SPLIT: u32 = 3;
+
+/// Successful reads near the limit it takes to double it, at first.
+const SUCCESSES_TO_GROW: u32 = 16;
+
+/// The most successful reads it can come to take.
+const MAX_SUCCESSES_TO_GROW: u32 = 4096;
+
+/// The largest range a reader asks for in one request, learned from failures.
+///
+/// Lowered to half of a range that could not be read, and doubled again after
+/// enough successful reads near the limit: a failure can also be an outage,
+/// which must not slow down the rest of the run (#357). Each time a doubled
+/// limit turns out too large, the next attempt takes twice as many reads,
+/// until a size that failed works again.
+#[derive(Debug)]
+pub(crate) struct RequestLimit(Mutex<LimitState>);
+
+#[derive(Debug)]
+struct LimitState {
+	/// Larger ranges are split without asking.
+	max: u64,
+	/// Up to this size, nothing speaks against the size of a range. Between
+	/// this and `max`, a range tests whether the limit can grow.
+	trusted: u64,
+	/// The smallest size that failed and has not worked since.
+	failed: u64,
+	/// Successful reads near `max` since it last changed.
+	successes: u32,
+	/// How many of them it takes to double `max`.
+	successes_to_grow: u32,
+}
+
+impl Default for RequestLimit {
+	fn default() -> Self {
+		Self::new(u64::MAX)
+	}
+}
+
+impl RequestLimit {
+	/// A limit that starts at `max` bytes.
+	fn new(max: u64) -> Self {
+		Self(Mutex::new(LimitState {
+			max,
+			trusted: max,
+			failed: u64::MAX,
+			successes: 0,
+			successes_to_grow: SUCCESSES_TO_GROW,
+		}))
+	}
+
+	fn state(&self) -> MutexGuard<'_, LimitState> {
+		self.0.lock().expect("poisoned mutex")
+	}
+
+	/// The largest range to ask for, in bytes.
+	pub(crate) fn max(&self) -> u64 {
+		self.state().max
+	}
+
+	/// Whether a range of `length` bytes is larger than the last size known to
+	/// work, so that a failure should soon lead to smaller ranges.
+	pub(crate) fn is_probe(&self, length: u64) -> bool {
+		length > self.state().trusted
+	}
+
+	/// Notes that a range of `length` bytes could not be read. Returns the new
+	/// limit if that lowers it.
+	fn failed(&self, length: u64) -> Option<u64> {
+		let mut state = self.state();
+		let max = (length / 2).max(1);
+		if max >= state.max {
+			return None;
+		}
+		if length > state.trusted {
+			state.successes_to_grow = state.successes_to_grow.saturating_mul(2).min(MAX_SUCCESSES_TO_GROW);
+		}
+		state.max = max;
+		state.trusted = state.trusted.min(max);
+		state.failed = state.failed.min(length);
+		state.successes = 0;
+		Some(max)
+	}
+
+	/// Notes that a range of `length` bytes was read. Returns the new limit if
+	/// that raises it.
+	fn succeeded(&self, length: u64) -> Option<u64> {
+		let mut state = self.state();
+		// A range far below the limit says nothing about a larger one. One
+		// above it was asked for before the limit was lowered.
+		if state.max == u64::MAX || length > state.max || length <= state.max / 2 {
+			return None;
+		}
+		state.trusted = state.trusted.max(length);
+		if length >= state.failed {
+			state.failed = u64::MAX;
+			state.successes_to_grow = SUCCESSES_TO_GROW;
+		}
+		state.successes = state.successes.saturating_add(1);
+		if state.successes < state.successes_to_grow {
+			return None;
+		}
+		state.max = state.max.saturating_mul(2);
+		state.successes = 0;
+		Some(state.max)
+	}
+}
+
 /// Trait for network-based data readers (HTTP, SFTP, cloud storage, etc.)
 /// that need retry logic and adaptive range splitting.
 ///
 /// Implementors provide `try_read_range` (single attempt with retries) and
-/// `max_request_bytes` (atomic size limit). The default `network_read_range`
-/// handles proactive splitting and learning from failures.
+/// `request_limit` (adaptive size limit). The default `network_read_range`
+/// handles proactive splitting and learning from failures and successes.
 #[async_trait]
 pub(crate) trait NetworkReader: DataReaderTrait {
 	/// Attempt to read the given range, with internal retry/backoff logic,
@@ -53,13 +164,14 @@ pub(crate) trait NetworkReader: DataReaderTrait {
 	async fn try_read_range(&self, range: &ByteRange, on_bytes: &(dyn Fn(u64) + Sync)) -> Result<Blob>;
 
 	/// Returns the adaptive maximum request size.
-	fn max_request_bytes(&self) -> &AtomicU64;
+	fn request_limit(&self) -> &RequestLimit;
 
 	/// Reads a range with adaptive splitting.
 	///
 	/// Proactively splits ranges that exceed a learned size limit.
 	/// On failure, splits the range in half and reads each half separately,
-	/// recording the failure so future large ranges split proactively.
+	/// recording the failure so future large ranges split proactively, until
+	/// enough successful reads raise the limit again.
 	/// Received bytes are reported to `on_bytes`.
 	async fn network_read_range(&self, range: &ByteRange, on_bytes: &(dyn Fn(u64) + Sync)) -> Result<Blob> {
 		log::trace!("network_read_range {range} ({} bytes)", range.length);
@@ -71,7 +183,7 @@ pub(crate) trait NetworkReader: DataReaderTrait {
 		}
 
 		// Proactive split: skip try_read_range entirely for ranges we know are too large
-		if range.length > self.max_request_bytes().load(Ordering::Relaxed) && range.length > 1 {
+		if range.length > self.request_limit().max() && range.length > 1 {
 			log::trace!(
 				"proactively splitting range {range} ({} bytes) based on previous failures",
 				range.length
@@ -80,15 +192,23 @@ pub(crate) trait NetworkReader: DataReaderTrait {
 		}
 
 		match self.try_read_range(range, on_bytes).await {
-			Ok(blob) => Ok(blob),
+			Ok(blob) => {
+				if let Some(limit) = self.request_limit().succeeded(range.length) {
+					log::debug!("'{}': raising the size limit of requests to {limit} bytes", self.name());
+				}
+				Ok(blob)
+			}
 			Err(e) if range.length <= 1 || !splitting_could_help(&e) => Err(e),
 			Err(e) => {
 				// Learn from failure: future ranges this large should split proactively
-				self.max_request_bytes().fetch_min(range.length / 2, Ordering::Relaxed);
-				log::debug!(
-					"splitting failed range {range} ({} bytes) into two halves: {e}",
-					range.length
-				);
+				if let Some(limit) = self.request_limit().failed(range.length) {
+					log::warn!("lowering the size limit of requests to {limit} bytes for now: {e:#}");
+				} else {
+					log::debug!(
+						"splitting failed range {range} ({} bytes) into two halves: {e:#}",
+						range.length
+					);
+				}
 				self.split_and_read(range, on_bytes).await
 			}
 		}
@@ -127,7 +247,7 @@ mod tests {
 		fmt,
 		sync::{
 			Arc,
-			atomic::{AtomicU64, AtomicUsize, Ordering as AtomicOrdering},
+			atomic::{AtomicUsize, Ordering as AtomicOrdering},
 		},
 		time::Duration,
 	};
@@ -138,7 +258,7 @@ mod tests {
 	struct PeakState {
 		in_flight: AtomicUsize,
 		max_in_flight: AtomicUsize,
-		max_request: AtomicU64,
+		max_request: RequestLimit,
 	}
 
 	struct PeakNetReader {
@@ -174,7 +294,7 @@ mod tests {
 			self.state.in_flight.fetch_sub(1, AtomicOrdering::SeqCst);
 			Ok(Blob::from(vec![0u8; usize::try_from(range.length).unwrap()]))
 		}
-		fn max_request_bytes(&self) -> &AtomicU64 {
+		fn request_limit(&self) -> &RequestLimit {
 			&self.state.max_request
 		}
 	}
@@ -184,7 +304,7 @@ mod tests {
 		let state = Arc::new(PeakState {
 			in_flight: AtomicUsize::new(0),
 			max_in_flight: AtomicUsize::new(0),
-			max_request: AtomicU64::new(u64::MAX),
+			max_request: RequestLimit::default(),
 		});
 		let reader = PeakNetReader {
 			state: Arc::clone(&state),
@@ -202,7 +322,7 @@ mod tests {
 	/// A reader that always fails, counting how often it was asked.
 	struct FailingReader {
 		calls: AtomicUsize,
-		max_request: AtomicU64,
+		max_request: RequestLimit,
 		splittable: bool,
 	}
 
@@ -236,7 +356,7 @@ mod tests {
 				error.context(SmallerRangeWontHelp)
 			})
 		}
-		fn max_request_bytes(&self) -> &AtomicU64 {
+		fn request_limit(&self) -> &RequestLimit {
 			&self.max_request
 		}
 	}
@@ -248,7 +368,7 @@ mod tests {
 	async fn an_unfixable_error_is_not_split() {
 		let reader = FailingReader {
 			calls: AtomicUsize::new(0),
-			max_request: AtomicU64::new(u64::MAX),
+			max_request: RequestLimit::default(),
 			splittable: false,
 		};
 
@@ -267,7 +387,7 @@ mod tests {
 	async fn a_plain_error_still_splits() {
 		let reader = FailingReader {
 			calls: AtomicUsize::new(0),
-			max_request: AtomicU64::new(u64::MAX),
+			max_request: RequestLimit::default(),
 			splittable: true,
 		};
 
@@ -280,13 +400,106 @@ mod tests {
 		);
 	}
 
+	/// A server that rejects requests above `max_length` until it is lifted.
+	#[derive(Debug)]
+	struct CappedReader {
+		max_length: AtomicUsize,
+		rejected: AtomicUsize,
+		limit: RequestLimit,
+	}
+
+	#[async_trait]
+	impl DataReaderTrait for CappedReader {
+		async fn read_range(&self, range: &ByteRange) -> Result<Blob> {
+			self.network_read_range(range, &|_| {}).await
+		}
+		async fn read_all(&self) -> Result<Blob> {
+			unreachable!("CappedReader only used for read_range")
+		}
+		fn name(&self) -> &str {
+			"capped"
+		}
+	}
+
+	#[async_trait]
+	impl NetworkReader for CappedReader {
+		async fn try_read_range(&self, range: &ByteRange, _on_bytes: &(dyn Fn(u64) + Sync)) -> Result<Blob> {
+			let length = usize::try_from(range.length)?;
+			if length > self.max_length.load(AtomicOrdering::SeqCst) {
+				self.rejected.fetch_add(1, AtomicOrdering::SeqCst);
+				anyhow::bail!("too large");
+			}
+			Ok(Blob::from(vec![0u8; length]))
+		}
+		fn request_limit(&self) -> &RequestLimit {
+			&self.limit
+		}
+	}
+
+	/// The limit is learned from a rejection, kept while the server goes on
+	/// rejecting, and gone soon after it stops (#357).
+	#[tokio::test]
+	async fn the_limit_recovers_after_a_rejection() {
+		let reader = CappedReader {
+			max_length: AtomicUsize::new(1000),
+			rejected: AtomicUsize::new(0),
+			limit: RequestLimit::default(),
+		};
+		let range = ByteRange::new(0, 4096);
+
+		for _ in 0..1000 {
+			assert_eq!(reader.read_range(&range).await.unwrap().len(), 4096);
+		}
+		let rejected = reader.rejected.load(AtomicOrdering::SeqCst);
+		assert!(
+			rejected < 40,
+			"{rejected} requests were rejected while learning the limit"
+		);
+		assert!(reader.limit.max() < 4096);
+
+		reader.max_length.store(usize::MAX, AtomicOrdering::SeqCst);
+		for _ in 0..3000 {
+			reader.read_range(&range).await.unwrap();
+		}
+		assert!(reader.limit.max() >= 4096, "stuck at {}", reader.limit.max());
+		assert_eq!(reader.rejected.load(AtomicOrdering::SeqCst), rejected);
+	}
+
+	#[test]
+	fn the_limit_grows_only_on_reads_near_it() {
+		let limit = RequestLimit::default();
+		assert_eq!(limit.failed(2000), Some(1000));
+		assert_eq!(
+			limit.failed(2000),
+			None,
+			"a second failure of that size changes nothing"
+		);
+		for _ in 0..1000 {
+			assert_eq!(limit.succeeded(500), None);
+			assert_eq!(limit.succeeded(2000), None);
+		}
+		for _ in 1..SUCCESSES_TO_GROW {
+			assert_eq!(limit.succeeded(1000), None);
+		}
+		assert_eq!(limit.succeeded(1000), Some(2000));
+		assert!(!limit.is_probe(1000));
+		assert!(limit.is_probe(1001));
+
+		// Too large after all: the next attempt takes twice as many reads.
+		assert_eq!(limit.failed(2000), Some(1000));
+		for _ in 1..SUCCESSES_TO_GROW * 2 {
+			assert_eq!(limit.succeeded(1000), None);
+		}
+		assert_eq!(limit.succeeded(1000), Some(2000));
+	}
+
 	#[tokio::test]
 	async fn split_and_read_runs_halves_concurrently() {
 		let state = Arc::new(PeakState {
 			in_flight: AtomicUsize::new(0),
 			max_in_flight: AtomicUsize::new(0),
 			// Force proactive split: any range > 10 bytes splits before issuing.
-			max_request: AtomicU64::new(10),
+			max_request: RequestLimit::new(10),
 		});
 		let reader = PeakNetReader {
 			state: Arc::clone(&state),
