@@ -1,6 +1,7 @@
 use std::{
+	io::IsTerminal,
 	sync::{
-		Arc, Once,
+		Arc, Once, Weak,
 		atomic::{AtomicBool, Ordering},
 	},
 	time::{Duration, Instant},
@@ -10,6 +11,9 @@ use parking_lot::Mutex;
 use versatiles_core::utils::float_to_int;
 
 use crate::{EventBus, ProgressId, ProgressState};
+
+/// How often a bar looks whether the terminal was resized.
+const RESIZE_CHECK: Duration = Duration::from_millis(200);
 
 /// Set to `true` once we detect we are running inside a tmux session.
 /// Written once in `install_osc_reset_hooks`; read (with Relaxed ordering)
@@ -172,27 +176,47 @@ pub fn release_terminal_reset_signals() {
 /// bar's numbers to the other's. A bar that doesn't hold the line still emits
 /// its events; only the terminal doesn't show it.
 #[derive(Clone, Default)]
-pub(crate) struct TerminalLine(Arc<Mutex<Option<u32>>>);
+pub(crate) struct TerminalLine(Arc<Mutex<LineState>>);
+
+#[derive(Default)]
+struct LineState {
+	/// The bar that holds the line.
+	owner: Option<u32>,
+	/// The frame on the line, unless its bar has finished: other output may
+	/// have followed since.
+	frame: Option<Frame>,
+}
+
+/// The size of a frame that was drawn.
+#[derive(Clone, Copy)]
+struct Frame {
+	/// Columns the frame takes up.
+	columns: usize,
+	/// Width of the terminal it was drawn for.
+	terminal_width: usize,
+}
 
 impl TerminalLine {
 	/// Whether bar `id` may draw: it holds the line, or takes it because it is free.
 	fn claim(&self, id: u32) -> bool {
-		let mut owner = self.0.lock();
-		match *owner {
-			None => {
-				*owner = Some(id);
-				true
-			}
-			Some(current) => current == id,
-		}
+		*self.0.lock().owner.get_or_insert(id) == id
 	}
 
 	/// Frees the line if bar `id` holds it.
 	fn release(&self, id: u32) {
-		let mut owner = self.0.lock();
-		if *owner == Some(id) {
-			*owner = None;
+		let mut line = self.0.lock();
+		if line.owner == Some(id) {
+			*line = LineState::default();
 		}
+	}
+
+	/// Whether the terminal has another width than the frame was drawn for.
+	fn is_resized(&self, terminal_width: usize) -> bool {
+		self
+			.0
+			.lock()
+			.frame
+			.is_some_and(|frame| frame.terminal_width != terminal_width)
 	}
 }
 
@@ -202,6 +226,8 @@ impl TerminalLine {
 struct LineSeat {
 	id: u32,
 	line: TerminalLine,
+	/// Started with the first frame drawn. See [`watch_for_resize`].
+	watcher: Once,
 }
 
 impl Drop for LineSeat {
@@ -248,7 +274,11 @@ impl ProgressHandle {
 		// `install_terminal_reset_hooks`. Drawing a bar is not a reason to take
 		// over the host process's panic hook and signal handlers.
 		let start = Instant::now();
-		let seat = Arc::new(LineSeat { id: id.0, line });
+		let seat = Arc::new(LineSeat {
+			id: id.0,
+			line,
+			watcher: Once::new(),
+		});
 		let handle = Self {
 			state: Arc::new(Mutex::new(ProgressState {
 				id,
@@ -359,52 +389,131 @@ impl ProgressHandle {
 		if state.next_draw > Instant::now() && !state.finished {
 			return;
 		}
-		state.next_draw = Instant::now() + Duration::from_millis(500);
-
-		let total = state.total.max(1); // avoid div by zero
-		let pos = state.position.min(total);
-		let msg = &state.message;
-		let elapsed = state.start.elapsed();
-		let per_sec = if elapsed.as_secs_f64() > 0.0 {
-			pos as f64 / elapsed.as_secs_f64()
-		} else {
-			0.0
-		};
-		let eta_secs = if pos > 0 {
-			elapsed.as_secs_f64() * ((total - pos) as f64 / (pos as f64)).max(0.0)
-		} else {
-			0.0
-		};
-
-		let percent =
-			float_to_int::<f64, u64>((pos as f64 * 100.0 / total as f64).floor()).expect("percent in 0..=100 fits in u64");
-		let per_sec_str = format_rate(per_sec);
-		let eta_str = format_eta(Duration::from_secs_f64(eta_secs));
-
-		let get_line = |bar_str| format!("{msg}▕{bar_str}▏{pos}/{total} ({percent:>3}%) {per_sec_str:>5} {eta_str:>5}");
-
-		// Saturating: a terminal narrower than the text around the bar used to
-		// underflow here — a panic in a debug build, a huge bar in a release one.
-		let available_bar_width = terminal_width().saturating_sub(get_line("").chars().count());
-		let bar_str = make_bar(pos, total, available_bar_width);
-		let line = get_line(&bar_str);
-
-		use std::io::Write;
-		let mut output = std::io::stderr();
-		// stderr write errors are non-fatal: progress is best-effort UI.
-		// If the user piped stderr into a closed reader (e.g. `head -1`),
-		// dropping these writes is preferable to aborting the program.
-		if state.finished {
-			// Clear terminal progress indicator
-			let osc = osc_wrap("\x1b]9;4;0;\x07");
-			let _ = write!(output, "\r\x1b[2K{line}{osc}");
-		} else {
-			// Set terminal progress indicator (OSC 9;4)
-			let osc = osc_wrap(&format!("\x1b]9;4;1;{percent}\x07"));
-			let _ = write!(output, "\r\x1b[2K{line}{osc}");
-		}
-		let _ = output.flush();
+		draw(state, &self.seat.line);
+		self.seat.watcher.call_once(|| {
+			if std::io::stderr().is_terminal() {
+				watch_for_resize(Arc::downgrade(&self.state), Arc::downgrade(&self.seat));
+			}
+		});
 	}
+}
+
+/// Draws a bar again when the terminal is resized, in a thread that ends with
+/// the bar. Otherwise it would keep its old width until the next progress,
+/// which can take long.
+///
+/// Asks for the width rather than waiting for SIGWINCH: Windows has no such
+/// signal, and signal handlers are the application's to install.
+fn watch_for_resize(state: Weak<Mutex<ProgressState>>, seat: Weak<LineSeat>) {
+	let watch = move || {
+		loop {
+			std::thread::sleep(RESIZE_CHECK);
+			let Some(state) = state.upgrade() else { return };
+			let mut state = state.lock();
+			if state.finished {
+				return;
+			}
+			let Some(seat) = seat.upgrade() else { return };
+			if seat.line.is_resized(terminal_width()) {
+				draw(&mut state, &seat.line);
+			}
+		}
+	};
+	// Without the thread, the bar still adapts with the next progress.
+	let _ = std::thread::Builder::new()
+		.name("progress-resize".to_string())
+		.spawn(watch);
+}
+
+/// Draws the bar on `line`, over the frame that is there, at the width the
+/// terminal has now.
+fn draw(state: &mut ProgressState, line: &TerminalLine) {
+	use std::io::Write;
+
+	state.next_draw = Instant::now() + Duration::from_millis(500);
+
+	let terminal_width = terminal_width();
+	let (text, percent) = render(state, terminal_width);
+	let mut line = line.0.lock();
+	let clear = clear_frame(line.frame, terminal_width, rewraps_lines());
+	line.frame = Some(Frame {
+		columns: text.chars().count(),
+		terminal_width,
+	});
+
+	let osc = osc_wrap(&if state.finished {
+		// Clear terminal progress indicator
+		"\x1b]9;4;0;\x07".to_string()
+	} else {
+		// Set terminal progress indicator (OSC 9;4)
+		format!("\x1b]9;4;1;{percent}\x07")
+	});
+	// stderr write errors are non-fatal: progress is best-effort UI.
+	// If the user piped stderr into a closed reader (e.g. `head -1`),
+	// dropping these writes is preferable to aborting the program.
+	let mut output = std::io::stderr();
+	let _ = write!(output, "{clear}{text}{osc}");
+	let _ = output.flush();
+}
+
+/// The escape sequence that clears `frame` and puts the cursor at its start.
+///
+/// A terminal that became narrower has wrapped the frame onto several rows,
+/// with the cursor in the last one, if it `rewraps` lines.
+fn clear_frame(frame: Option<Frame>, terminal_width: usize, rewraps: bool) -> String {
+	let rows = frame.map_or(1, |frame| frame.columns.div_ceil(terminal_width.max(1)));
+	if rows > 1 && rewraps {
+		format!("\x1b[{}A\r\x1b[J", rows - 1)
+	} else {
+		"\r\x1b[2K".to_string()
+	}
+}
+
+/// Whether the terminal wraps existing lines anew when it is resized. Nearly
+/// all do. In one that cuts them off instead, going up to clear the wrapped
+/// rows would erase the output above the bar.
+fn rewraps_lines() -> bool {
+	let is_set = |name| std::env::var_os(name).is_some();
+	if cfg!(windows) {
+		is_set("WT_SESSION")
+	} else {
+		// xterm itself, and GNU Screen.
+		!is_set("XTERM_VERSION") && !is_set("STY")
+	}
+}
+
+/// The bar as text of at most `terminal_width` columns, and its percentage.
+fn render(state: &ProgressState, terminal_width: usize) -> (String, u64) {
+	let total = state.total.max(1); // avoid div by zero
+	let pos = state.position.min(total);
+	let msg = &state.message;
+	let elapsed = state.start.elapsed();
+	let per_sec = if elapsed.as_secs_f64() > 0.0 {
+		pos as f64 / elapsed.as_secs_f64()
+	} else {
+		0.0
+	};
+	let eta_secs = if pos > 0 {
+		elapsed.as_secs_f64() * ((total - pos) as f64 / (pos as f64)).max(0.0)
+	} else {
+		0.0
+	};
+
+	let percent =
+		float_to_int::<f64, u64>((pos as f64 * 100.0 / total as f64).floor()).expect("percent in 0..=100 fits in u64");
+	let per_sec_str = format_rate(per_sec);
+	let eta_str = format_eta(Duration::from_secs_f64(eta_secs));
+
+	let get_line = |bar_str| format!("{msg}▕{bar_str}▏{pos}/{total} ({percent:>3}%) {per_sec_str:>5} {eta_str:>5}");
+
+	// Saturating: a terminal narrower than the text around the bar used to
+	// underflow here — a panic in a debug build, a huge bar in a release one.
+	let available_bar_width = terminal_width.saturating_sub(get_line("").chars().count());
+	let bar_str = make_bar(pos, total, available_bar_width);
+	// Cut off where it doesn't fit: a line that wraps scrolls the terminal with
+	// every update.
+	let line = get_line(&bar_str).chars().take(terminal_width).collect();
+	(line, percent)
 }
 
 fn format_rate(per_sec: f64) -> String {
@@ -450,9 +559,11 @@ fn format_eta(d: Duration) -> String {
 	}
 }
 
-// Determine terminal width (rough heuristic: prefer $COLUMNS; fallback 80)
+/// The width of the terminal right now, or 80 if there is none. That of stderr
+/// first, which is where the bar is drawn.
 fn terminal_width() -> usize {
-	if let Some((width, _)) = terminal_size::terminal_size() {
+	let size = terminal_size::terminal_size_of(std::io::stderr()).or_else(terminal_size::terminal_size);
+	if let Some((width, _)) = size {
 		return width.0.max(10) as usize;
 	}
 	80
@@ -574,7 +685,7 @@ mod tests {
 	}
 
 	fn holder(line: &TerminalLine) -> Option<u32> {
-		*line.0.lock()
+		line.0.lock().owner
 	}
 
 	/// A bar that starts inside a running one, as a container reader's does
@@ -733,6 +844,63 @@ mod tests {
 			let state2 = handle2.state.lock();
 			assert_eq!(state2.position, 75);
 		}
+	}
+
+	fn state(message: &str) -> ProgressState {
+		let now = Instant::now();
+		ProgressState {
+			id: ProgressId(1),
+			message: message.to_string(),
+			position: 50,
+			total: 100,
+			start: now,
+			next_draw: now,
+			next_emit: now,
+			finished: false,
+		}
+	}
+
+	#[test]
+	fn a_frame_fills_the_terminal_and_never_wraps() {
+		let state = state("converting tiles");
+		for width in [10, 20, 40, 41, 80, 200] {
+			let (text, percent) = render(&state, width);
+			assert_eq!(text.chars().count(), width, "{text:?}");
+			assert_eq!(percent, 50);
+		}
+	}
+
+	#[test]
+	fn a_frame_that_was_wrapped_is_cleared_completely() {
+		let frame = Some(Frame {
+			columns: 100,
+			terminal_width: 100,
+		});
+		let one_row = "\r\x1b[2K";
+		assert_eq!(clear_frame(None, 50, true), one_row);
+		assert_eq!(clear_frame(frame, 100, true), one_row);
+		assert_eq!(clear_frame(frame, 200, true), one_row);
+		assert_eq!(clear_frame(frame, 99, true), "\x1b[1A\r\x1b[J");
+		assert_eq!(clear_frame(frame, 50, true), "\x1b[1A\r\x1b[J");
+		assert_eq!(clear_frame(frame, 30, true), "\x1b[3A\r\x1b[J");
+		assert_eq!(
+			clear_frame(frame, 30, false),
+			one_row,
+			"the rows above are not the bar's"
+		);
+	}
+
+	/// Whatever was printed after a finished bar must not be cleared with it.
+	#[test]
+	fn a_finished_bar_leaves_no_frame_to_clear() {
+		let line = TerminalLine::default();
+		let first = bar(1, &line, false);
+		let width = terminal_width();
+		assert!(!line.is_resized(width));
+		assert!(line.is_resized(width + 1));
+		first.finish();
+		assert!(line.0.lock().frame.is_none());
+		assert!(!line.is_resized(width + 1));
 	}
 
 	// Helper function tests
