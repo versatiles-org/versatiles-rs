@@ -2,14 +2,15 @@
 
 use super::noise::{Fractal, Gullies, smoothstep};
 
-/// Bends the continents, so that they do not look like blobs.
+/// Bends the continents, so that they do not look like blobs. A higher gain would
+/// stretch some coasts into parallel streaks.
 const WARP: [Fractal; 3] = [warp(1), warp(2), warp(3)];
 
 const fn warp(stream: u64) -> Fractal {
 	Fractal {
 		stream,
 		frequency: 1.7,
-		gain: 0.5,
+		gain: 0.38,
 		octaves: 5,
 	}
 }

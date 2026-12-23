@@ -1,5 +1,7 @@
 //! What the planet looks like from above: its climate, and what follows from it.
 
+use std::f64::consts::FRAC_1_SQRT_2;
+
 use super::{
 	biomes::biome_at,
 	colors::{Color, gradient, mix, rgb},
@@ -184,13 +186,13 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	let moisture = climate + 0.13 * vegetation + 0.08 * groves + 0.08 * gully + 0.25 * shade;
 
 	// From far away, a pixel holds many patches, so their edges blur.
-	let softness = (0.35 + 0.1 * (pixel_meters / 1000.0).log2()).clamp(0.35, 1.0);
+	let softness = (0.35 + 0.07 * (pixel_meters / 1000.0).log2()).clamp(0.12, 1.0);
 	let biome = biome_at(temperature + 2.0 * vegetation, moisture, softness);
 	let rock = rock_at(seed, position, pixel);
 
 	let soil = mix(biome.color, rock.soil, 0.7 * biome.bare);
 	let soil = soil.map(|v| v * (1.0 + 0.07 * vegetation + 0.05 * groves));
-	let color = biome.draw(seed, position, pixel, steepness, soil);
+	let color = biome.draw(seed, position, pixel, steepness, to_sun(position), soil);
 
 	let beach = smoothstep(1.0 - height / 5.0) * smoothstep(1.0 - steepness / 0.1);
 	let color = mix(color, SAND, 0.8 * beach);
@@ -204,6 +206,14 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 		color
 	};
 	mix(color, SNOW, snow)
+}
+
+/// Unit vector along the ground to the north-west, where the sun is.
+fn to_sun([x, y, z]: [f64; 3]) -> [f64; 3] {
+	let radius = x.hypot(y).max(1e-9);
+	let east = [-y / radius, x / radius, 0.0];
+	let north = [-z * x / radius, -z * y / radius, radius];
+	[0, 1, 2].map(|i| (north[i] - east[i]) * FRAC_1_SQRT_2)
 }
 
 /// Annual mean temperature at sea level in °C, by the sine of the latitude.

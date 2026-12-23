@@ -12,6 +12,7 @@ mod landforms;
 mod noise;
 mod surface;
 mod terrain;
+mod trees;
 
 use std::{f64::consts::PI, sync::Arc};
 

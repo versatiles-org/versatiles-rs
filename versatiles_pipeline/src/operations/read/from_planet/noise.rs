@@ -245,6 +245,26 @@ fn hash_corner(seed: u64, cell: [u64; 3], offset: [u8; 3]) -> u64 {
 	)
 }
 
+/// Calls `visit` for one random point in each of the 27 cells around a position:
+/// with the way from the point to the position, and three random numbers in 0..=1
+/// that belong to the point. So all points closer than 1 are visited.
+pub fn scattered(seed: u64, stream: u64, position: [f64; 3], mut visit: impl FnMut([f64; 3], [f64; 3])) {
+	let seed = mix(seed ^ mix(stream << 32));
+	let (cell, near) = split(position);
+	let first = cell.map(|v| v.wrapping_sub(1));
+	// Three random numbers of 21 bits.
+	let numbers = |bits: u64| [0, 21, 42].map(|shift| ((bits >> shift) & 0x1f_ffff) as f64 / f64::from(0x1f_ffff));
+	for index in 0..27u8 {
+		let offset = [index % 3, index / 3 % 3, index / 9];
+		let hash = hash_corner(seed, first, offset);
+		let point = numbers(hash);
+		let way = [0, 1, 2].map(|i| near[i] + 1.0 - f64::from(offset[i]) - point[i]);
+		if dot(way, way) < 1.0 {
+			visit(way, numbers(mix(hash)));
+		}
+	}
+}
+
 /// The ease of Perlin's noise, whose first two derivatives are 0 at both ends.
 fn fade(t: f64) -> f64 {
 	t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
