@@ -236,11 +236,18 @@ impl<'a> WaterFinder<'a> {
 		let steepness = steepness(landform);
 		let flooded = 300.0 * lake.map_or(0.0, |(share, _)| smoothstep((share - 0.25) / 0.2));
 		let (mut lower, mut upper) = (f64::MIN, f64::MAX);
+		let mut eroded = surface.height;
 		let mut channel: Option<(f64, Valley)> = None;
 		for valley in around.valleys(bent, reach) {
 			let side = valley.side(reach);
 			let bank = (valley.distance - valley.width / 2.0).max(0.0) * PLANET_RADIUS;
 			lower = lower.max(valley.floor() + 0.3 - 0.16 * side - flooded);
+			let limited = valley.erode(landform.height, surface.height, reach);
+			eroded = if surface.height < landform.height {
+				eroded.max(limited)
+			} else {
+				eroded.min(limited)
+			};
 			upper = upper.min(valley.level + 0.6 + 0.02 * bank + 1.7 * steepness * side);
 
 			let size = (valley.width * PLANET_RADIUS / 60.0).min(1.0).sqrt();
@@ -255,7 +262,7 @@ impl<'a> WaterFinder<'a> {
 				channel = Some((share, valley));
 			}
 		}
-		surface.height = surface.height.max(lower).min(upper);
+		surface.height = eroded.max(lower).min(upper);
 		if let Some((share, valley)) = channel {
 			let level = valley.level.min(surface.height);
 			surface.height += (level - surface.height) * share;
@@ -397,6 +404,25 @@ impl Valley {
 	fn side(&self, reach: f64) -> f64 {
 		let flat = 2.0 * self.width + 100.0 / PLANET_RADIUS;
 		(self.distance - flat).max(0.0) * PLANET_RADIUS / (1.0 - self.distance / reach).max(1e-9)
+	}
+
+	/// Height of `ground`, whose ridges and gullies go up and down from the large
+	/// form `landform`. Gullies are never deeper than the river, since no water could
+	/// have carved that, and both get smaller towards the bottom of the valley.
+	fn erode(&self, landform: f64, ground: f64, reach: f64) -> f64 {
+		if self.level <= 0.0 {
+			return ground;
+		}
+		let detail = ground - landform;
+		let above = landform - self.level;
+		let limit = if detail < 0.0 {
+			(above - 0.5).max(0.01)
+		} else {
+			above.abs() + 1.0
+		};
+		let limited = landform + detail.signum() * limit * (1.0 - (-detail.abs() / limit).exp());
+		let strength = 1.0 - smoothstep((self.distance / reach - 0.6) / 0.4);
+		ground + (limited - ground) * strength
 	}
 
 	/// What to raise the ground to, in meters. In the sea there is no need to.

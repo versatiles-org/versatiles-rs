@@ -513,6 +513,39 @@ mod tests {
 		}
 	}
 
+	/// The slopes of a valley have gullies, but none is deeper than the river, or
+	/// it would be a pond below sea level.
+	#[test]
+	fn rivers_do_not_leave_ponds_beside_them() {
+		let drainage = Arc::new(Drainage::new(&Terrain::new(42), 128));
+		let dry = renderer(42);
+		let wet = Renderer {
+			drainage: Some(drainage.clone()),
+			..renderer(42)
+		};
+		let mut rivers: Vec<_> = drainage
+			.rivers
+			.iter()
+			.filter(|(id, node)| (1.0..30.0).contains(&node.level) && !drainage.lakes.contains_key(id))
+			.collect();
+		rivers.sort_by_key(|(id, _)| **id);
+		let (mut land, mut ponds) = (0, 0);
+		for (_, node) in rivers.iter().step_by(rivers.len() / 12) {
+			let [x, y, z] = node.position.map(f64::from);
+			let coord = TileCoord::from_geo(y.atan2(x).to_degrees(), z.asin().to_degrees(), 10).unwrap();
+			let projection = Projection::new(&coord, 256);
+			let (dry, wet) = (dry.relief(&projection, 0), wet.relief(&projection, 0));
+			for (before, after) in dry.heights.iter().zip(&wet.heights) {
+				if *before > 5.0 {
+					land += 1;
+					ponds += u32::from(*after < 0.0);
+				}
+			}
+		}
+		let share = f64::from(ponds) / f64::from(land);
+		assert!(share < 0.001, "{share} of the land near rivers is below the sea");
+	}
+
 	#[tokio::test]
 	async fn rivers_are_optional() -> Result<()> {
 		for (vpl, expected) in [
