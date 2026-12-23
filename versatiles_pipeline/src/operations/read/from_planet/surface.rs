@@ -27,6 +27,15 @@ const VEGETATION: Fractal = Fractal {
 	octaves: 22,
 };
 
+/// Bays and tongues along the edges of the ice, from 600 km down to a few meters.
+/// A low gain, since the frayed edge of a high one looks like a cloud.
+const ICE: Fractal = Fractal {
+	stream: 24,
+	frequency: 10.0,
+	gain: 0.5,
+	octaves: 20,
+};
+
 /// Groves and clearings, from 3 km down to a few meters.
 const GROVES: Fractal = Fractal {
 	stream: 23,
@@ -47,8 +56,9 @@ const LAND: [(f64, [Color; 4]); 5] = [
 
 const ROCK: Color = rgb(0x7a7064);
 const SAND: Color = rgb(0xcdbd93);
-const SNOW: Color = rgb(0xf1f4f7);
-const SEA_ICE: Color = rgb(0xdfe8ee);
+// Not quite white, so that sunlit slopes can be brighter.
+const SNOW: Color = rgb(0xe6ebf0);
+const SEA_ICE: Color = rgb(0xcfdde7);
 
 /// Colours of the sea by depth in meters.
 const SEA: [(f64, Color); 5] = [
@@ -100,10 +110,14 @@ pub fn color(seed: u64, ground: &Ground) -> [u8; 3] {
 	let weather = WEATHER.smooth(seed, position, pixel);
 	let sea_temperature = sea_temperature(position[2], weather);
 	let vegetation = VEGETATION.smooth(seed, position, pixel);
+	let ice_edge = 4.0 * ICE.smooth(seed, position, pixel);
 
+	// Water hides the shape of its ground, and ice hides it completely.
+	let mut visible = 1.0;
 	let color = if height < 0.0 {
 		let water = gradient(&SEA, -height, mix);
-		let ice = smoothstep((-10.0 - sea_temperature + 3.0 * vegetation) / 3.0);
+		let ice = smoothstep((-9.0 - sea_temperature + ice_edge) / 0.15);
+		visible = 0.5 * (height / 40.0).exp() * (1.0 - ice);
 		mix(water, SEA_ICE, ice)
 	} else {
 		// The air cools by 6.5 °C per 1000 m.
@@ -133,12 +147,10 @@ pub fn color(seed: u64, ground: &Ground) -> [u8; 3] {
 		let land = mix(land, SAND, 0.8 * beach);
 		let land = mix(land, ROCK, smoothstep((steepness - 0.45) / 0.5));
 		// Snow slides off what is steep.
-		let snow = smoothstep((-8.0 - temperature + 2.0 * vegetation) / 5.0);
+		let snow = smoothstep((-9.0 - temperature + ice_edge) / 1.0);
 		mix(land, SNOW, snow * (1.0 - smoothstep((steepness - 0.8) / 0.6)))
 	};
 
-	// Water hides the shape of its ground.
-	let visible = if height < 0.0 { 0.5 * (height / 40.0).exp() } else { 1.0 };
 	let light = 1.0 + visible * (sunlight(ground) - 1.0);
 	#[expect(
 		clippy::cast_possible_truncation,
