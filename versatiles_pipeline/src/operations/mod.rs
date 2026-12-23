@@ -96,6 +96,7 @@ pub fn read_operation_factories() -> Vec<Box<dyn ReadOperationFactoryTrait>> {
 		Box::new(read::from_grid::Factory {}),
 		Box::new(read::from_h3::Factory {}),
 		Box::new(read::from_merged_vector::Factory {}),
+		Box::new(read::from_planet::Factory {}),
 		Box::new(read::from_stacked_raster::Factory {}),
 		Box::new(read::from_stacked::Factory {}),
 		Box::new(read::from_tile::Factory {}),

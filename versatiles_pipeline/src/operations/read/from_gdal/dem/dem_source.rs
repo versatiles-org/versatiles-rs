@@ -16,30 +16,7 @@ use super::{
 /// renders that list from the enum's own `variants()`. Two enums would be two
 /// lists that could drift.
 pub use crate::operations::dem::encoding::DemEncoding;
-
-/// Encode an elevation value (in meters) into an RGB triplet.
-///
-/// **Mapbox Terrain-RGB**: `raw = round((elevation + 10000) / 0.1)`
-/// **Terrarium**: `raw = round((elevation + 32768) * 256)`
-///
-/// Both clamp to `[0, 0x00FFFFFF]` (24-bit range).
-pub fn encode_elevation(elevation: f32, encoding: DemEncoding) -> [u8; 3] {
-	let raw = match encoding {
-		DemEncoding::Mapbox => ((f64::from(elevation) + 10000.0) * 10.0).round(),
-		DemEncoding::Terrarium => ((f64::from(elevation) + 32768.0) * 256.0).round(),
-	};
-	#[expect(
-		clippy::cast_possible_truncation,
-		clippy::cast_sign_loss,
-		reason = "clamped to 0..=0xFF_FFFF on the same line"
-	)]
-	let raw = (raw as i64).clamp(0, 0x00FF_FFFF) as u32;
-	[
-		((raw >> 16) & 0xFF) as u8,
-		((raw >> 8) & 0xFF) as u8,
-		(raw & 0xFF) as u8,
-	]
-}
+use crate::operations::dem::encoding::encode_elevation;
 
 /// Reproject the source dataset into a 2-band Float32 in-memory dataset
 /// covering the given bbox in Web Mercator (EPSG:3857).
@@ -203,7 +180,7 @@ fn elevation_image(
 		let [r, g, b] = if alpha == 0 {
 			none
 		} else {
-			encode_elevation(elev, encoding)
+			encode_elevation(f64::from(elev), encoding)
 		};
 		buf.extend_from_slice(&[r, g, b, alpha]);
 	}
@@ -384,65 +361,6 @@ mod tests {
 			let factory = DemDatasetFactory::new(bbox).factory();
 			futures::executor::block_on(DemSource::new_with_factory(factory, 1, 2, None))
 		}
-	}
-
-	#[test]
-	fn test_encode_elevation_mapbox() {
-		// 0m: raw = (0 + 10000) / 0.1 = 100000
-		let [r, g, b] = encode_elevation(0.0, DemEncoding::Mapbox);
-		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-		assert_eq!(raw, 100_000);
-
-		// 100m: raw = (100 + 10000) / 0.1 = 101000
-		let [r, g, b] = encode_elevation(100.0, DemEncoding::Mapbox);
-		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-		assert_eq!(raw, 101_000);
-
-		// -100m: raw = (-100 + 10000) / 0.1 = 99000
-		let [r, g, b] = encode_elevation(-100.0, DemEncoding::Mapbox);
-		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-		assert_eq!(raw, 99_000);
-
-		// 8848m (Everest): raw = (8848 + 10000) / 0.1 = 188480
-		let [r, g, b] = encode_elevation(8848.0, DemEncoding::Mapbox);
-		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-		assert_eq!(raw, 188_480);
-	}
-
-	#[test]
-	fn test_encode_elevation_terrarium() {
-		// 0m: raw = (0 + 32768) * 256 = 8388608
-		let [r, g, b] = encode_elevation(0.0, DemEncoding::Terrarium);
-		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-		assert_eq!(raw, 8_388_608);
-
-		// 100m: raw = (100 + 32768) * 256 = 8414208
-		let [r, g, b] = encode_elevation(100.0, DemEncoding::Terrarium);
-		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-		assert_eq!(raw, 8_414_208);
-
-		// -100m: raw = (-100 + 32768) * 256 = 8363008
-		let [r, g, b] = encode_elevation(-100.0, DemEncoding::Terrarium);
-		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-		assert_eq!(raw, 8_363_008);
-
-		// 8848m: raw = (8848 + 32768) * 256 = 10653696
-		let [r, g, b] = encode_elevation(8848.0, DemEncoding::Terrarium);
-		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-		assert_eq!(raw, 10_653_696);
-	}
-
-	#[test]
-	fn test_encode_elevation_clamping() {
-		// Very negative: should clamp to 0
-		let [r, g, b] = encode_elevation(-20000.0, DemEncoding::Mapbox);
-		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-		assert_eq!(raw, 0);
-
-		// Very high: should clamp to 0x00FFFFFF
-		let [r, g, b] = encode_elevation(2_000_000.0, DemEncoding::Mapbox);
-		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
-		assert_eq!(raw, 0x00FF_FFFF);
 	}
 
 	#[test]

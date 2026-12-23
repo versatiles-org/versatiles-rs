@@ -12,7 +12,7 @@ versatiles serve pipeline.vpl
 
 ## Operations
 
-**Read:** [`from_color`](#from_color) · [`from_container`](#from_container) · [`from_csv`](#from_csv) · [`from_debug`](#from_debug) · [`from_gdal_dem`](#from_gdal_dem) · [`from_gdal_raster`](#from_gdal_raster) · [`from_geo`](#from_geo) · [`from_grid`](#from_grid) · [`from_h3`](#from_h3) · [`from_merged_vector`](#from_merged_vector) · [`from_stacked`](#from_stacked) · [`from_stacked_raster`](#from_stacked_raster) · [`from_tile`](#from_tile) · [`from_tilejson`](#from_tilejson)
+**Read:** [`from_color`](#from_color) · [`from_container`](#from_container) · [`from_csv`](#from_csv) · [`from_debug`](#from_debug) · [`from_gdal_dem`](#from_gdal_dem) · [`from_gdal_raster`](#from_gdal_raster) · [`from_geo`](#from_geo) · [`from_grid`](#from_grid) · [`from_h3`](#from_h3) · [`from_merged_vector`](#from_merged_vector) · [`from_planet`](#from_planet) · [`from_stacked`](#from_stacked) · [`from_stacked_raster`](#from_stacked_raster) · [`from_tile`](#from_tile) · [`from_tilejson`](#from_tilejson)
 
 **Transform:** [`dem_colorize`](#dem_colorize) · [`dem_contour`](#dem_contour) · [`dem_hillshade`](#dem_hillshade) · [`dem_overscale`](#dem_overscale) · [`dem_overview`](#dem_overview) · [`dem_quantize`](#dem_quantize) · [`dem_slope`](#dem_slope) · [`dem_tile_resize`](#dem_tile_resize) · [`filter`](#filter) · [`meta_update`](#meta_update) · [`raster_flatten`](#raster_flatten) · [`raster_format`](#raster_format) · [`raster_levels`](#raster_levels) · [`raster_mask`](#raster_mask) · [`raster_overscale`](#raster_overscale) · [`raster_overview`](#raster_overview) · [`raster_tile_resize`](#raster_tile_resize) · [`remap_coords`](#remap_coords) · [`vector_branch`](#vector_branch) · [`vector_filter_features`](#vector_filter_features) · [`vector_filter_layers`](#vector_filter_layers) · [`vector_filter_properties`](#vector_filter_properties) · [`vector_mask`](#vector_mask) · [`vector_overzoom`](#vector_overzoom) · [`vector_reduce_to_style`](#vector_reduce_to_style) · [`vector_repair`](#vector_repair) · [`vector_update_properties`](#vector_update_properties)
 
@@ -396,6 +396,30 @@ Each output tile carries the features and properties of all the sources at that 
 ### Sources
 
 The sources to merge, all of which must provide vector tiles.
+
+---
+
+## from_planet
+
+Generates DEM tiles of an invented, Earth-sized planet.
+
+The planet has continents, a sea floor, mountain ranges and hills, computed from fractal noise when a tile is requested. It needs no data and covers the whole world at every zoom level. The same `seed` always gives the same planet within a version of VersaTiles; a new version may change it.
+
+The tiles contain heights, not colours. To see the planet, shade them:
+
+```vpl
+from_planet seed=42 | dem_hillshade ramp=default
+```
+
+Every zoom level can be generated, so set the highest one when converting to a file, for example with `filter level_max=6`.
+
+Noise knows nothing about water, so there are no rivers, and valleys may end in a hollow.
+
+### Parameters
+
+- _`seed`: u32 (optional)_ - Number that selects the planet. Defaults to `0`.
+- _`encoding`: DemEncoding (optional)_ - Values: `mapbox`, `terrarium`. How elevation is packed into the RGB channels. Defaults to `mapbox`.
+- _`tile_size`: TileSize (optional)_ - Values: `256`, `512`. Tile size in pixels. Defaults to `512`.
 
 ---
 

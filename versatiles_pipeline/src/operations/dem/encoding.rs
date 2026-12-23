@@ -33,6 +33,31 @@ pub fn decode_elevation(encoding: DemEncoding, [r, g, b]: [u8; 3]) -> f64 {
 	}
 }
 
+/// Encode an elevation value (in meters) into an RGB triplet.
+///
+/// **Mapbox Terrain-RGB**: `raw = round((elevation + 10000) / 0.1)`
+/// **Terrarium**: `raw = round((elevation + 32768) * 256)`
+///
+/// Both clamp to `[0, 0x00FFFFFF]` (24-bit range).
+#[must_use]
+pub fn encode_elevation(elevation: f64, encoding: DemEncoding) -> [u8; 3] {
+	let raw = match encoding {
+		DemEncoding::Mapbox => ((elevation + 10000.0) * 10.0).round(),
+		DemEncoding::Terrarium => ((elevation + 32768.0) * 256.0).round(),
+	};
+	#[expect(
+		clippy::cast_possible_truncation,
+		clippy::cast_sign_loss,
+		reason = "clamped to 0..=0xFF_FFFF on the same line"
+	)]
+	let raw = (raw as i64).clamp(0, 0x00FF_FFFF) as u32;
+	[
+		((raw >> 16) & 0xFF) as u8,
+		((raw >> 8) & 0xFF) as u8,
+		(raw & 0xFF) as u8,
+	]
+}
+
 /// Detect `DemEncoding` from a `TileSchema`.
 pub fn from_tile_schema(schema: Option<&TileSchema>) -> Result<DemEncoding> {
 	match schema {
@@ -106,6 +131,65 @@ mod tests {
 		assert!((decode_elevation(DemEncoding::Mapbox, [1, 134, 170]) - 1.0).abs() < 1e-9);
 		assert!((decode_elevation(DemEncoding::Terrarium, [128, 0, 0]) - 0.0).abs() < 1e-9);
 		assert!((decode_elevation(DemEncoding::Terrarium, [128, 1, 128]) - 1.5).abs() < 1e-9);
+	}
+
+	#[test]
+	fn test_encode_elevation_mapbox() {
+		// 0m: raw = (0 + 10000) / 0.1 = 100000
+		let [r, g, b] = encode_elevation(0.0, DemEncoding::Mapbox);
+		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+		assert_eq!(raw, 100_000);
+
+		// 100m: raw = (100 + 10000) / 0.1 = 101000
+		let [r, g, b] = encode_elevation(100.0, DemEncoding::Mapbox);
+		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+		assert_eq!(raw, 101_000);
+
+		// -100m: raw = (-100 + 10000) / 0.1 = 99000
+		let [r, g, b] = encode_elevation(-100.0, DemEncoding::Mapbox);
+		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+		assert_eq!(raw, 99_000);
+
+		// 8848m (Everest): raw = (8848 + 10000) / 0.1 = 188480
+		let [r, g, b] = encode_elevation(8848.0, DemEncoding::Mapbox);
+		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+		assert_eq!(raw, 188_480);
+	}
+
+	#[test]
+	fn test_encode_elevation_terrarium() {
+		// 0m: raw = (0 + 32768) * 256 = 8388608
+		let [r, g, b] = encode_elevation(0.0, DemEncoding::Terrarium);
+		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+		assert_eq!(raw, 8_388_608);
+
+		// 100m: raw = (100 + 32768) * 256 = 8414208
+		let [r, g, b] = encode_elevation(100.0, DemEncoding::Terrarium);
+		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+		assert_eq!(raw, 8_414_208);
+
+		// -100m: raw = (-100 + 32768) * 256 = 8363008
+		let [r, g, b] = encode_elevation(-100.0, DemEncoding::Terrarium);
+		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+		assert_eq!(raw, 8_363_008);
+
+		// 8848m: raw = (8848 + 32768) * 256 = 10653696
+		let [r, g, b] = encode_elevation(8848.0, DemEncoding::Terrarium);
+		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+		assert_eq!(raw, 10_653_696);
+	}
+
+	#[test]
+	fn test_encode_elevation_clamping() {
+		// Very negative: should clamp to 0
+		let [r, g, b] = encode_elevation(-20000.0, DemEncoding::Mapbox);
+		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+		assert_eq!(raw, 0);
+
+		// Very high: should clamp to 0x00FFFFFF
+		let [r, g, b] = encode_elevation(2_000_000.0, DemEncoding::Mapbox);
+		let raw = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+		assert_eq!(raw, 0x00FF_FFFF);
 	}
 
 	#[test]
