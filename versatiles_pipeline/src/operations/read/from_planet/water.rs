@@ -28,6 +28,14 @@ const fn bend(stream: u64) -> Fractal {
 	}
 }
 
+/// Coves and headlands of the lakes, from 4 km down to 15 m.
+const COVES: Fractal = Fractal {
+	stream: 53,
+	frequency: 1600.0,
+	gain: 0.55,
+	octaves: 9,
+};
+
 /// How far a valley reaches from its river, in cells.
 const REACH: f64 = 0.8;
 
@@ -68,8 +76,8 @@ pub struct Water {
 	pub share: f64,
 	/// Depth of the water in meters.
 	pub depth: f64,
-	/// Whether it is a lake instead of a river.
-	pub lake: bool,
+	/// From 0 for a river to 1 for a lake or the sea.
+	pub still: f64,
 	/// How much a river waters the land here, in 0..=1.
 	pub green: f64,
 }
@@ -156,6 +164,10 @@ impl<'a> WaterFinder<'a> {
 		let place = globe.locate(bent);
 		let around = self.around(place.cell);
 		let lake = around.lakes.as_ref().and_then(|lakes| lake_share(lakes, place.inside));
+		let lake = lake.map(|(share, level)| {
+			let coves = COVES.smooth(self.seed, position, pixel).clamp(-1.0, 1.0);
+			(share + 0.7 * share * (1.0 - share) * coves, level)
+		});
 		Some(Nearby { around, lake, bent })
 	}
 
@@ -169,12 +181,7 @@ impl<'a> WaterFinder<'a> {
 			return;
 		};
 		if let Some((share, level)) = lake {
-			landform.height = dam(
-				landform.height - 45.0 * smoothstep((share - 0.4) / 0.6),
-				share,
-				level,
-				4.0,
-			);
+			landform.height = shore(landform.height, share, level, 1.0);
 		}
 		let reach = REACH * self.drainage.globe.cell_width();
 		if pixel > reach / 2.0 {
@@ -214,12 +221,12 @@ impl<'a> WaterFinder<'a> {
 			return surface;
 		};
 		if let Some((share, level)) = lake {
-			surface.height = dam(ground, share, level, 0.5);
-			if share > 0.2 && surface.height < level {
+			surface.height = shore(ground, share, level, 1.7);
+			if share > SHORE {
 				surface.water = Water {
 					share: 1.0,
 					depth: level - surface.height,
-					lake: true,
+					still: 1.0,
 					green: 0.0,
 				};
 				surface.height = level;
@@ -269,6 +276,9 @@ impl<'a> WaterFinder<'a> {
 			// Where the river is below the sea, there is the sea.
 			if valley.level > 0.0 {
 				surface.water.share = share;
+				// Its water mixes with that of a lake or the sea it flows into.
+				let lake = lake.map_or(0.0, |(share, _)| smoothstep(share / SHORE));
+				surface.water.still = lake.max(1.0 - smoothstep(valley.level / 0.5));
 				surface.water.depth = (valley.width * PLANET_RADIUS / 30.0).clamp(1.0, 15.0);
 			}
 		}
@@ -436,11 +446,23 @@ fn steepness(landform: &Landform) -> f64 {
 	0.02 + 0.07 * (landform.hills / 400.0) + 0.45 * (landform.crags / 35.0).min(1.0)
 }
 
-/// Raises the ground around a lake to `freeboard` meters above it. `share` is that
-/// of the lake, 0.5 at about its shore.
-fn dam(ground: f64, share: f64, level: f64, freeboard: f64) -> f64 {
-	let strength = smoothstep(share / 0.2) * (1.0 - smoothstep((share - 0.35) / 0.1));
-	ground + (level + freeboard - ground).max(0.0) * strength
+/// The share of a lake at its shore.
+const SHORE: f64 = 0.42;
+
+/// Lets the ground slope down to a lake and on below its water, so that the shore
+/// is exactly where `share` is [`SHORE`]. If only the height decided, any hollow
+/// near a lake would be a puddle. `freedom` is how far the ground may deviate.
+fn shore(ground: f64, share: f64, level: f64, freedom: f64) -> f64 {
+	if share > SHORE {
+		// Shallow at the shore, however deep the hollow is.
+		let inside = share - SHORE;
+		return ground.clamp(level - 0.3 - 250.0 * inside, level - 0.3 - 40.0 * inside);
+	}
+	let away = SHORE - share;
+	// Both limits vanish towards the end of the lake's influence.
+	let lower = level + 0.3 + 20.0 * away - 80.0 * freedom * (0.15 - share).max(0.0) / share;
+	let slope = 170.0 * freedom * away / share;
+	smooth_min(ground.max(lower), level + 0.5 + slope, (0.5 * slope).clamp(0.1, 60.0)).max(lower)
 }
 
 /// The share of lakes at a place in the middle cell, blended between the middles
@@ -468,4 +490,30 @@ fn lake_share(lakes: &[Option<f64>; 9], inside: (f64, f64)) -> Option<(f64, f64)
 fn smooth_min(a: f64, b: f64, radius: f64) -> f64 {
 	let overlap = (1.0 - (a - b).abs() / radius).max(0.0);
 	a.min(b) - overlap * overlap * radius / 4.0
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_lake_has_one_shore_whatever_the_ground_is_like() {
+		for freedom in [1.0, 1.7] {
+			for ground in [-300.0, 95.0, 100.0, 105.0, 900.0] {
+				for i in 1..100 {
+					let share = f64::from(i) / 100.0;
+					let height = shore(ground, share, 100.0, freedom);
+					// Far from the lake, low ground may be low.
+					if share > 0.15 {
+						assert_eq!(height < 100.0, share > SHORE, "{ground} m at {share} became {height} m");
+					}
+				}
+				let far = shore(ground, 1e-4, 100.0, freedom);
+				assert!(
+					(far - ground).abs() < 1.0,
+					"{ground} m became {far} m far from the lake"
+				);
+			}
+		}
+	}
 }

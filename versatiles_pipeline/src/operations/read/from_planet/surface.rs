@@ -149,11 +149,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 		return SNOW;
 	}
 	let water_color = if water.share > 0.0 {
-		let open = if water.lake {
-			gradient(&SEA, water.depth + 8.0)
-		} else {
-			RIVER
-		};
+		let open = mix(RIVER, gradient(&SEA, water.depth + 8.0), water.still);
 		mix(open, SEA_ICE, snow)
 	} else {
 		RIVER
