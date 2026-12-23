@@ -1019,6 +1019,8 @@ mod tests {
 	const ENUM_FIELDS: &[(&str, &str, &[&str])] = &[
 		("from_color", "format", &["avif", "jpg", "png", "webp"]),
 		("from_debug", "format", &["mvt", "avif", "jpg", "png", "webp"]),
+		("from_planet", "output", &["dem", "rgb"]),
+		("from_planet", "encoding", &["mapbox", "terrarium"]),
 		("from_geo", "compression", &["none", "gzip", "brotli", "zstd"]),
 		("from_geo", "point_reduction", &["none", "drop_rate", "min_distance"]),
 		("from_csv", "compression", &["none", "gzip", "brotli", "zstd"]),

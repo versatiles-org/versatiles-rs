@@ -82,7 +82,8 @@ const GULLIES: Gullies = Gullies {
 /// from its details. About 760 m, so the large forms are at least 1.5 km wide.
 pub const COARSE_PIXEL: f64 = 1.2e-4;
 
-const PLANET_RADIUS: f64 = 6_371_000.0;
+/// In meters.
+pub const PLANET_RADIUS: f64 = 6_371_000.0;
 
 /// Moves the sea level against [`CONTINENTS`], for about a third of land.
 const LAND_BIAS: f64 = -0.13;
@@ -104,7 +105,7 @@ const PROFILE: [(f64, f64); 8] = [
 /// A planet of the size of Earth, defined by its seed alone.
 #[derive(Clone, Copy, Debug)]
 pub struct Terrain {
-	seed: u64,
+	pub seed: u64,
 }
 
 impl Terrain {
@@ -145,6 +146,7 @@ impl Terrain {
 			height: profile(continent) + hills * HILLS.smooth(seed, position, pixel) + mountains,
 			hills,
 			crags,
+			continent,
 		}
 	}
 
@@ -173,6 +175,8 @@ pub struct Landform {
 	pub hills: f64,
 	/// How high the crags are here, in meters.
 	pub crags: f64,
+	/// Below 0 in the sea, 0 at the coast, about 0.5 inside a large continent.
+	pub continent: f64,
 }
 
 /// Interpolates [`PROFILE`] linearly, and holds its ends.

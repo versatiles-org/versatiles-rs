@@ -401,14 +401,20 @@ The sources to merge, all of which must provide vector tiles.
 
 ## from_planet
 
-Generates DEM tiles of an invented, Earth-sized planet.
+Generates elevation or satellite-like tiles of an invented, Earth-sized planet.
 
 The planet has continents, a sea floor, mountain ranges and hills, computed from fractal noise when a tile is requested. It needs no data and covers the whole world at every zoom level. The same `seed` always gives the same planet within a version of VersaTiles; a new version may change it.
 
-The tiles contain heights, not colours. To see the planet, shade them:
+By default, the tiles contain heights, for terrain or for the `dem_*` operations:
 
 ```vpl
 from_planet seed=42 | dem_hillshade ramp=default
+```
+
+With `output=rgb`, they show the same planet from above, sunlit from the north-west. Its colours follow from a climate: it is colder towards the poles and higher up, wet at the equator, dry around 30° and inside of continents.
+
+```vpl
+from_planet seed=42 output=rgb
 ```
 
 Every zoom level can be generated, so set the highest one when converting to a file, for example with `filter level_max=6`.
@@ -418,7 +424,8 @@ Gullies run down the slopes, but no water is simulated, so there are no rivers, 
 ### Parameters
 
 - _`seed`: u32 (optional)_ - Number that selects the planet. Defaults to `0`.
-- _`encoding`: DemEncoding (optional)_ - Values: `mapbox`, `terrarium`. How elevation is packed into the RGB channels. Defaults to `mapbox`.
+- _`output`: PlanetOutput (optional)_ - Values: `dem`, `rgb`. What the tiles show, heights or colours. Defaults to `dem`.
+- _`encoding`: DemEncoding (optional)_ - Values: `mapbox`, `terrarium`. How elevation is packed into the RGB channels, for `output=dem`. Defaults to `mapbox`.
 - _`tile_size`: TileSize (optional)_ - Values: `256`, `512`. Tile size in pixels. Defaults to `512`.
 
 ---

@@ -970,6 +970,17 @@ const TYPE_MAPPINGS: &[TypeMapping] = &[
 		parsed_from: ParsedFrom::Str,
 	},
 	TypeMapping {
+		pattern: "Option<PlanetOutput>",
+		display_name: "PlanetOutput",
+		method_name: "property_enum_option",
+		is_required: false,
+		generic_param: Some("PlanetOutput"),
+		generic_param2: None,
+		is_enum: true,
+		has_bounds: false,
+		parsed_from: ParsedFrom::Str,
+	},
+	TypeMapping {
 		pattern: "Option<MaskUnit>",
 		display_name: "MaskUnit",
 		method_name: "property_enum_option",

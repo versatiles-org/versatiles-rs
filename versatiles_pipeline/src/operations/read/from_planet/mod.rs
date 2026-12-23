@@ -1,24 +1,31 @@
 //! # Invented planet generator
 //!
-//! Computes DEM tiles of a planet that does not exist. No tile is stored and
+//! Computes DEM or colour tiles of a planet that does not exist. No tile is stored and
 //! none needs another: every pixel is a function of the seed, its position on
 //! the sphere and the size of a pixel there. That gives the same height on
 //! both sides of a tile edge, so there are no seams.
 
 mod landforms;
 mod noise;
+mod surface;
 mod terrain;
 
 use std::{f64::consts::PI, sync::Arc};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use imageproc::image::RgbImage;
 use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata, Traversal};
-use versatiles_core::{TileBBox, TileCompression, TileCoord, TileFormat, TileJSON, TilePyramid, TileSize, TileStream};
+use versatiles_core::{
+	TileBBox, TileCompression, TileCoord, TileFormat, TileJSON, TilePyramid, TileSchema, TileSize, TileStream,
+};
 use versatiles_image::DynamicImage;
 
-use self::{landforms::Landforms, terrain::Terrain};
+use self::{
+	landforms::Landforms,
+	surface::Ground,
+	terrain::{PLANET_RADIUS, Terrain},
+};
 use crate::{
 	PipelineFactory,
 	operations::dem::encoding::{DemEncoding, encode_elevation, to_tile_schema},
@@ -26,17 +33,26 @@ use crate::{
 };
 
 #[derive(versatiles_derive::VPLDecode, Clone, Debug)]
-/// Generates DEM tiles of an invented, Earth-sized planet.
+/// Generates elevation or satellite-like tiles of an invented, Earth-sized planet.
 ///
 /// The planet has continents, a sea floor, mountain ranges and hills, computed
 /// from fractal noise when a tile is requested. It needs no data and covers the
 /// whole world at every zoom level. The same `seed` always gives the same planet
 /// within a version of VersaTiles; a new version may change it.
 ///
-/// The tiles contain heights, not colours. To see the planet, shade them:
+/// By default, the tiles contain heights, for terrain or for the `dem_*`
+/// operations:
 ///
 /// ```vpl
 /// from_planet seed=42 | dem_hillshade ramp=default
+/// ```
+///
+/// With `output=rgb`, they show the same planet from above, sunlit from the
+/// north-west. Its colours follow from a climate: it is colder towards the poles
+/// and higher up, wet at the equator, dry around 30° and inside of continents.
+///
+/// ```vpl
+/// from_planet seed=42 output=rgb
 /// ```
 ///
 /// Every zoom level can be generated, so set the highest one when converting to
@@ -48,7 +64,10 @@ struct Args {
 	/// Number that selects the planet. Defaults to `0`.
 	#[vpl(default = "0")]
 	seed: Option<u32>,
-	/// How elevation is packed into the RGB channels. Defaults to `mapbox`.
+	/// What the tiles show, heights or colours. Defaults to `dem`.
+	#[vpl(default = "dem")]
+	output: Option<PlanetOutput>,
+	/// How elevation is packed into the RGB channels, for `output=dem`. Defaults to `mapbox`.
 	#[vpl(default = "mapbox")]
 	encoding: Option<DemEncoding>,
 	/// Tile size in pixels. Defaults to `512`.
@@ -98,61 +117,148 @@ impl Projection {
 	}
 }
 
+/// What the pixels of a tile show, as VPL names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanetOutput {
+	Dem,
+	Rgb,
+}
+
+impl PlanetOutput {
+	/// The accepted VPL spellings. Kept in step with [`TryFrom<&str>`] by
+	/// `output_variants_match_try_from`.
+	fn variants() -> &'static [&'static str] {
+		&["dem", "rgb"]
+	}
+}
+
+impl TryFrom<&str> for PlanetOutput {
+	type Error = anyhow::Error;
+
+	fn try_from(value: &str) -> Result<Self> {
+		match value {
+			"dem" => Ok(PlanetOutput::Dem),
+			"rgb" => Ok(PlanetOutput::Rgb),
+			other => bail!(
+				"Unknown output '{other}'; expected one of {}",
+				PlanetOutput::variants().join(", ")
+			),
+		}
+	}
+}
+
+/// How to turn the terrain into pixels.
+#[derive(Clone, Copy, Debug)]
+enum Style {
+	Heights(DemEncoding),
+	Colors,
+}
+
 /// What it takes to draw a tile.
 #[derive(Clone, Copy, Debug)]
 struct Renderer {
 	terrain: Terrain,
-	encoding: DemEncoding,
+	style: Style,
 	tile_size: u32,
 }
 
+/// The terrain at the pixels of a tile, row by row.
+struct Relief {
+	/// Heights in meters.
+	heights: Vec<f64>,
+	/// How far inland it is, as in [`terrain::Landform`].
+	continents: Vec<f64>,
+}
+
 impl Renderer {
-	/// The heights of a tile in meters, row by row.
-	fn elevations(&self, coord: &TileCoord) -> Vec<f64> {
-		let size = self.tile_size;
-		let projection = Projection::new(coord, size);
-		let landforms = Landforms::new(&self.terrain, &projection, size);
-		let columns: Vec<(f64, f64)> = (0..size)
+	/// The terrain of a tile and of the `border` pixels around it, 0 or 1.
+	fn relief(&self, projection: &Projection, border: u8) -> Relief {
+		let pixels = -i32::from(border)..self.tile_size.cast_signed() + i32::from(border);
+		let landforms = Landforms::new(&self.terrain, projection, self.tile_size);
+		let columns: Vec<(f64, f64)> = pixels
+			.clone()
 			.map(|px| projection.longitude(f64::from(px) + 0.5).sin_cos())
 			.collect();
 
-		let mut elevations = Vec::with_capacity((size * size) as usize);
-		for py in 0..size {
+		let mut relief = Relief {
+			heights: Vec::with_capacity(columns.len() * columns.len()),
+			continents: Vec::with_capacity(columns.len() * columns.len()),
+		};
+		for py in pixels.clone() {
 			let latitude = projection.latitude(f64::from(py) + 0.5);
-			let row = landforms.row(py);
-			elevations.extend(
-				columns
-					.iter()
-					.zip(row)
-					.map(|(&(sin_lon, cos_lon), (landform, right, down))| {
-						let Latitude { sin, cos, pixel } = latitude;
-						let (east, north) = (right / pixel, -down / pixel);
-						let slope = [
-							-sin_lon * east - sin * cos_lon * north,
-							cos_lon * east - sin * sin_lon * north,
-							cos * north,
-						];
-						self
-							.terrain
-							.elevation([cos * cos_lon, cos * sin_lon, sin], pixel, landform, slope)
-					}),
-			);
+			let Latitude { sin, cos, pixel } = latitude;
+			let row = landforms.row(py, pixels.clone());
+			for (&(sin_lon, cos_lon), (landform, right, down)) in columns.iter().zip(row) {
+				let (east, north) = (right / pixel, -down / pixel);
+				let slope = [
+					-sin_lon * east - sin * cos_lon * north,
+					cos_lon * east - sin * sin_lon * north,
+					cos * north,
+				];
+				let position = [cos * cos_lon, cos * sin_lon, sin];
+				relief
+					.heights
+					.push(self.terrain.elevation(position, pixel, landform, slope));
+				relief.continents.push(landform.continent);
+			}
 		}
-		elevations
+		relief
+	}
+
+	/// The colours of a tile, row by row.
+	fn colors(&self, projection: &Projection) -> Vec<u8> {
+		let size = self.tile_size as usize;
+		// The slope of a pixel at the edge needs the height beyond the edge.
+		let Relief { heights, continents } = self.relief(projection, 1);
+		let width = size + 2;
+		let columns: Vec<(f64, f64)> = (0..size)
+			.map(|px| projection.longitude(px as f64 + 0.5).sin_cos())
+			.collect();
+
+		let mut colors = Vec::with_capacity(size * size * 3);
+		for py in 0..size {
+			let Latitude { sin, cos, pixel } = projection.latitude(py as f64 + 0.5);
+			let pixel_meters = pixel * PLANET_RADIUS;
+			for (px, (sin_lon, cos_lon)) in columns.iter().enumerate() {
+				let index = (py + 1) * width + px + 1;
+				colors.extend(surface::color(
+					self.terrain.seed,
+					&Ground {
+						position: [cos * cos_lon, cos * sin_lon, sin],
+						pixel,
+						pixel_meters,
+						height: heights[index],
+						continent: continents[index],
+						slope: (
+							(heights[index + 1] - heights[index - 1]) / (2.0 * pixel_meters),
+							(heights[index - width] - heights[index + width]) / (2.0 * pixel_meters),
+						),
+					},
+				));
+			}
+		}
+		colors
 	}
 
 	fn tile(&self, coord: &TileCoord) -> Result<Tile> {
-		let pixels = self
-			.elevations(coord)
-			.into_iter()
-			.flat_map(|meters| encode_elevation(meters, self.encoding))
-			.collect();
+		let projection = Projection::new(coord, self.tile_size);
+		let pixels = match self.style {
+			Style::Heights(encoding) => self
+				.relief(&projection, 0)
+				.heights
+				.into_iter()
+				.flat_map(|meters| encode_elevation(meters, encoding))
+				.collect(),
+			Style::Colors => self.colors(&projection),
+		};
 		let image = RgbImage::from_raw(self.tile_size, self.tile_size, pixels)
 			.context("the pixels of a planet tile do not fill it")?;
 		let mut tile = Tile::from_image(DynamicImage::ImageRgb8(image), TileFormat::PNG)?;
-		// Marked lossless, so that a `raster_format format=webp` behind this
-		// operation keeps the heights intact.
-		tile.set_format_quality(Some(100));
+		if let Style::Heights(_) = self.style {
+			// Marked lossless, so that a `raster_format format=webp` behind this
+			// operation keeps the heights intact.
+			tile.set_format_quality(Some(100));
+		}
 		Ok(tile)
 	}
 }
@@ -167,9 +273,22 @@ struct Operation {
 impl Operation {
 	fn from_vpl_node(vpl_node: &VPLNode) -> Result<Self> {
 		let args = Args::from_vpl_node(vpl_node)?;
+		let (style, tile_schema) = match args.output.unwrap_or(PlanetOutput::Dem) {
+			PlanetOutput::Dem => {
+				let encoding = args.encoding.unwrap_or(DemEncoding::Mapbox);
+				(Style::Heights(encoding), to_tile_schema(encoding))
+			}
+			PlanetOutput::Rgb => {
+				ensure!(
+					args.encoding.is_none(),
+					"'encoding' is for heights and has no meaning with 'output=rgb'; remove one of them"
+				);
+				(Style::Colors, TileSchema::RasterRGB)
+			}
+		};
 		let renderer = Renderer {
 			terrain: Terrain::new(args.seed.unwrap_or(0)),
-			encoding: args.encoding.unwrap_or(DemEncoding::Mapbox),
+			style,
 			tile_size: u32::from(args.tile_size.map_or(512, |size| size.size())),
 		};
 
@@ -181,7 +300,7 @@ impl Operation {
 		);
 		let mut tilejson = TileJSON::default();
 		metadata.update_tilejson(&mut tilejson);
-		tilejson.tile_schema = Some(to_tile_schema(renderer.encoding));
+		tilejson.tile_schema = Some(tile_schema);
 		tilejson.set_tile_size(renderer.tile_size)?;
 
 		Ok(Self {
@@ -238,20 +357,21 @@ crate::operations::macros::define_read_factory!("from_planet", Args, Operation);
 
 #[cfg(test)]
 mod tests {
-	use versatiles_core::{TileCompression::Uncompressed, TileSchema};
+	use versatiles_core::TileCompression::Uncompressed;
 
 	use super::*;
 
 	fn renderer(seed: u32) -> Renderer {
 		Renderer {
 			terrain: Terrain::new(seed),
-			encoding: DemEncoding::Mapbox,
+			style: Style::Heights(DemEncoding::Mapbox),
 			tile_size: 256,
 		}
 	}
 
 	fn elevations(seed: u32, level: u8, x: u32, y: u32) -> Vec<f64> {
-		renderer(seed).elevations(&TileCoord::new(level, x, y).unwrap())
+		let projection = Projection::new(&TileCoord::new(level, x, y).unwrap(), 256);
+		renderer(seed).relief(&projection, 0).heights
 	}
 
 	/// The largest step between the pixels of two columns.
@@ -280,6 +400,57 @@ mod tests {
 			let across = largest_step(&left, 255, &right, 0);
 			assert!(across <= inside, "{across} m across the edge, {inside} m inside");
 		}
+	}
+
+	/// The border of a tile is what the tile next to it shows there, at zoom
+	/// levels with and without a coarse grid.
+	#[test]
+	fn borders_match_the_adjacent_tiles() {
+		for level in [5, 13] {
+			let relief = |x: u32, border: u8| {
+				let coord = TileCoord::new(level, x, 12 << (level - 5)).unwrap();
+				renderer(1).relief(&Projection::new(&coord, 256), border).heights
+			};
+			let x = 16 << (level - 5);
+			let (left, right) = (relief(x, 1), relief(x + 1, 0));
+			for y in 0..256 {
+				let border = left[(y + 1) * 258 + 257];
+				let inside = right[y * 256];
+				assert!(
+					(border - inside).abs() < 1e-3,
+					"{border} is not {inside} at level {level}"
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn output_variants_match_try_from() {
+		assert!(
+			PlanetOutput::variants()
+				.iter()
+				.all(|v| PlanetOutput::try_from(*v).is_ok())
+		);
+		assert!(PlanetOutput::try_from("RGB").is_err());
+	}
+
+	#[tokio::test]
+	async fn rgb_output_is_declared_and_refuses_an_encoding() -> Result<()> {
+		let factory = PipelineFactory::new_dummy();
+		let op = factory
+			.operation_from_vpl("from_planet output=rgb tile_size=256")
+			.await?;
+		assert_eq!(op.tilejson().tile_schema, Some(TileSchema::RasterRGB));
+		let tile = op.tile(&TileCoord::new(3, 1, 2)?).await?.unwrap();
+		assert_eq!(tile.format_quality(), None);
+
+		let error = factory
+			.operation_from_vpl("from_planet output=rgb encoding=mapbox")
+			.await
+			.err()
+			.unwrap();
+		assert!(format!("{error:?}").contains("has no meaning with 'output=rgb'"));
+		Ok(())
 	}
 
 	/// The four tiles of the next zoom level show the same terrain.
