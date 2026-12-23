@@ -419,7 +419,15 @@ from_planet seed=42 output=rgb
 
 Every zoom level can be generated, so set the highest one when converting to a file, for example with `filter level_max=6`.
 
-Gullies run down the slopes, but no water is simulated, so there are no rivers, and valleys may end in a hollow.
+Set `rivers=true` to add rivers and lakes, with their valleys, to both outputs:
+
+```vpl
+from_planet seed=42 output=rgb rivers=true
+```
+
+A river depends on all the land upstream, so the water of the whole planet is computed once at startup. That takes about 35 seconds of processor time, spread over all cores, and up to 400 MB of memory for each `seed`. Operations with the same `seed` share the result.
+
+Set it for all outputs of a planet or for none, or the heights will not match the colours.
 
 ### Parameters
 
@@ -427,6 +435,7 @@ Gullies run down the slopes, but no water is simulated, so there are no rivers, 
 - _`output`: PlanetOutput (optional)_ - Values: `dem`, `rgb`. What the tiles show, heights or colours. Defaults to `dem`.
 - _`encoding`: DemEncoding (optional)_ - Values: `mapbox`, `terrarium`. How elevation is packed into the RGB channels, for `output=dem`. Defaults to `mapbox`.
 - _`tile_size`: TileSize (optional)_ - Values: `256`, `512`. Tile size in pixels. Defaults to `512`.
+- _`rivers`: bool (optional)_ - Adds rivers and lakes, which costs time at startup and memory. Defaults to `false`.
 
 ---
 

@@ -10,6 +10,7 @@ use std::ops::Range;
 use super::{
 	Projection,
 	terrain::{COARSE_PIXEL, Landform, Terrain},
+	water::WaterFinder,
 };
 
 /// Largest distance between grid points in pixels. Divides every tile size.
@@ -32,7 +33,8 @@ pub struct Landforms {
 }
 
 impl Landforms {
-	pub fn new(terrain: &Terrain, projection: &Projection, tile_size: u32) -> Self {
+	/// With `water`, the rivers and lakes shape the land.
+	pub fn new(terrain: &Terrain, projection: &Projection, tile_size: u32, mut water: Option<&mut WaterFinder>) -> Self {
 		// At least eight grid points for the finest forms, everywhere on the map.
 		let mut step = MAX_STEP;
 		while step > 1 && f64::from(step) * projection.radians_per_pixel > COARSE_PIXEL / 4.0 {
@@ -49,7 +51,10 @@ impl Landforms {
 			let latitude = projection.latitude(offset(j));
 			values.extend(columns.iter().map(|(sin_lon, cos_lon)| {
 				let position = [latitude.cos * cos_lon, latitude.cos * sin_lon, latitude.sin];
-				let landform = terrain.landform(position, latitude.pixel);
+				let mut landform = terrain.landform(position, latitude.pixel);
+				if let Some(water) = &mut water {
+					water.shape(position, latitude.pixel, &mut landform);
+				}
 				[
 					landform.height,
 					landform.hills,
@@ -154,7 +159,7 @@ mod tests {
 			let scale = 1 << (level - 8);
 			let coord = TileCoord::new(level, 85 * scale, 113 * scale).unwrap();
 			let projection = Projection::new(&coord, 256);
-			let landforms = Landforms::new(&terrain, &projection, 256);
+			let landforms = Landforms::new(&terrain, &projection, 256, None);
 			assert_eq!(landforms.step, step, "at level {level}");
 			for py in [-1, 0, 77, 255, 256] {
 				let latitude = projection.latitude(f64::from(py) + 0.5);

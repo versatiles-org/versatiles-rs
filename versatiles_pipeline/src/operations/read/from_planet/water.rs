@@ -1,0 +1,445 @@
+//! Rivers and lakes in a tile: their water, and the valleys around them.
+
+use std::{
+	collections::HashMap,
+	rc::Rc,
+	sync::{Arc, Mutex, Weak},
+};
+
+use super::{
+	drainage::{Drainage, GRID_SIZE, Node},
+	globe::normalize,
+	noise::{Fractal, smoothstep},
+	terrain::{COARSE_PIXEL, Landform, PLANET_RADIUS, Terrain},
+};
+
+/// Bends of the rivers and bays of the lakes, from 10 km down to 150 m.
+const BENDS: [Fractal; 3] = [bend(50), bend(51), bend(52)];
+
+/// How far [`BENDS`] move the water, in planet radii.
+const BEND: f64 = 3.2e-4;
+
+const fn bend(stream: u64) -> Fractal {
+	Fractal {
+		stream,
+		frequency: 600.0,
+		gain: 0.45,
+		octaves: 7,
+	}
+}
+
+/// How far a valley reaches from its river, in cells.
+const REACH: f64 = 0.8;
+
+/// Straight pieces a curve of a river is drawn with.
+const PIECES: u32 = 14;
+
+/// The rivers and lakes of a planet, shared by all that show it.
+pub fn drainage_of(terrain: &Terrain) -> Arc<Drainage> {
+	static PLANETS: Mutex<Option<HashMap<u64, Weak<Drainage>>>> = Mutex::new(None);
+	// Held while computing, so whoever wants the same planet meanwhile waits for it.
+	let mut planets = PLANETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+	let planets = planets.get_or_insert_default();
+	if let Some(drainage) = planets.get(&terrain.seed).and_then(Weak::upgrade) {
+		return drainage;
+	}
+	planets.retain(|_, drainage| drainage.strong_count() > 0);
+	let drainage = Arc::new(Drainage::new(terrain, GRID_SIZE));
+	log::debug!(
+		"from_planet: found rivers in {} and lakes in {} cells",
+		drainage.rivers.len(),
+		drainage.lakes.len()
+	);
+	planets.insert(terrain.seed, Arc::downgrade(&drainage));
+	drainage
+}
+
+/// The water at a pixel, and the height of the ground or of the water on it.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Surface {
+	/// Height in meters.
+	pub height: f64,
+	pub water: Water,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Water {
+	/// How much of the pixel is water, in 0..=1.
+	pub share: f64,
+	/// Depth of the water in meters.
+	pub depth: f64,
+	/// Whether it is a lake instead of a river.
+	pub lake: bool,
+	/// How much a river waters the land here, in 0..=1.
+	pub green: f64,
+}
+
+/// A straight piece of a river.
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+	start: [f64; 3],
+	way: [f64; 3],
+	/// Height of the water at both ends, in meters.
+	level: (f64, f64),
+	/// Width at both ends, in planet radii.
+	width: (f64, f64),
+}
+
+/// All the water that matters for the pixels in one cell.
+#[derive(Debug)]
+struct Around {
+	rivers: Vec<Piece>,
+	/// The level of the lakes in the cell and those around it, row by row.
+	lakes: Option<[Option<f64>; 9]>,
+}
+
+/// The water near a position.
+struct Nearby {
+	around: Rc<Around>,
+	/// The share of lakes, in 0..=1, and their level.
+	lake: Option<(f64, f64)>,
+	/// The position the bends move it to.
+	bent: [f64; 3],
+}
+
+/// How a river limits the height of the ground at a place.
+#[derive(Clone, Copy, Debug)]
+struct Valley {
+	distance: f64,
+	level: f64,
+	width: f64,
+}
+
+/// Finds the water for the pixels of one tile, and remembers what is around them.
+pub struct WaterFinder<'a> {
+	seed: u64,
+	drainage: &'a Drainage,
+	cells: HashMap<u32, Rc<Around>>,
+	last: Option<(u32, Rc<Around>)>,
+}
+
+impl<'a> WaterFinder<'a> {
+	pub fn new(seed: u64, drainage: &'a Drainage) -> Self {
+		Self {
+			seed,
+			drainage,
+			cells: HashMap::new(),
+			last: None,
+		}
+	}
+
+	fn around(&mut self, cell: u32) -> Rc<Around> {
+		if let Some((last, around)) = &self.last
+			&& *last == cell
+		{
+			return around.clone();
+		}
+		let drainage = self.drainage;
+		let around = self
+			.cells
+			.entry(cell)
+			.or_insert_with(|| Rc::new(Around::new(drainage, cell)))
+			.clone();
+		self.last = Some((cell, around.clone()));
+		around
+	}
+
+	/// The water near a position. `None` if there is none.
+	fn find(&mut self, position: [f64; 3], pixel: f64) -> Option<Nearby> {
+		let globe = self.drainage.globe;
+		// The bends reach less far than the margin that `Around` has.
+		let around = self.around(globe.locate(position).cell);
+		if around.rivers.is_empty() && around.lakes.is_none() {
+			return None;
+		}
+		let bent = normalize([0, 1, 2].map(|i| position[i] + BEND * BENDS[i].smooth(self.seed, position, pixel)));
+		let place = globe.locate(bent);
+		let around = self.around(place.cell);
+		let lake = around.lakes.as_ref().and_then(|lakes| lake_share(lakes, place.inside));
+		Some(Nearby { around, lake, bent })
+	}
+
+	/// Shapes the large forms of the terrain: valleys along the rivers, and basins
+	/// for the lakes.
+	pub fn shape(&mut self, position: [f64; 3], pixel: f64, landform: &mut Landform) {
+		if pixel > self.drainage.globe.cell_width() * 1.5 {
+			return;
+		}
+		let Some(Nearby { around, lake, bent }) = self.find(position, pixel.max(COARSE_PIXEL)) else {
+			return;
+		};
+		if let Some((share, level)) = lake {
+			landform.height = dam(
+				landform.height - 45.0 * smoothstep((share - 0.4) / 0.6),
+				share,
+				level,
+				4.0,
+			);
+		}
+		let reach = REACH * self.drainage.globe.cell_width();
+		if pixel > reach / 2.0 {
+			return;
+		}
+		let steepness = steepness(landform);
+		// Rivers do not build banks across a lake.
+		let flooded = 300.0 * lake.map_or(0.0, |(share, _)| smoothstep((share - 0.25) / 0.2));
+		let (mut lower, mut upper) = (f64::MIN, f64::MAX);
+		let mut nearest = f64::MAX;
+		for valley in around.valleys(bent, reach) {
+			let side = valley.side(reach);
+			lower = lower.max(valley.floor() - 0.08 * side - flooded);
+			let limit = valley.level + 2.0 + steepness * side;
+			if limit < upper {
+				upper = limit;
+				nearest = valley.level;
+			}
+		}
+		// Round where the valley begins, but not close to the river, or it would dig
+		// a ditch along itself.
+		let radius = (upper - nearest).clamp(1.0, 80.0);
+		landform.height = smooth_min(landform.height.max(lower), upper, radius);
+	}
+
+	/// The water at a pixel whose ground, with all details, has the height `ground`.
+	pub fn surface(&mut self, position: [f64; 3], pixel: f64, landform: &Landform, ground: f64) -> Surface {
+		let mut surface = Surface {
+			height: ground,
+			water: Water::default(),
+		};
+		let cell_width = self.drainage.globe.cell_width();
+		if pixel > cell_width * 1.5 {
+			return surface;
+		}
+		let Some(Nearby { around, lake, bent }) = self.find(position, pixel) else {
+			return surface;
+		};
+		if let Some((share, level)) = lake {
+			surface.height = dam(ground, share, level, 0.5);
+			if share > 0.2 && surface.height < level {
+				surface.water = Water {
+					share: 1.0,
+					depth: level - surface.height,
+					lake: true,
+					green: 0.0,
+				};
+				surface.height = level;
+				return surface;
+			}
+		}
+
+		let reach = REACH * cell_width;
+		// From far away, rivers fade out before they get too costly to look for.
+		let visible = 1.0 - smoothstep((pixel / reach - 0.25) / 0.25);
+		if visible <= 0.0 {
+			return surface;
+		}
+		let steepness = steepness(landform);
+		let flooded = 300.0 * lake.map_or(0.0, |(share, _)| smoothstep((share - 0.25) / 0.2));
+		let (mut lower, mut upper) = (f64::MIN, f64::MAX);
+		let mut channel: Option<(f64, Valley)> = None;
+		for valley in around.valleys(bent, reach) {
+			let side = valley.side(reach);
+			let bank = (valley.distance - valley.width / 2.0).max(0.0) * PLANET_RADIUS;
+			lower = lower.max(valley.floor() + 0.3 - 0.16 * side - flooded);
+			upper = upper.min(valley.level + 0.6 + 0.02 * bank + 1.7 * steepness * side);
+
+			let size = (valley.width * PLANET_RADIUS / 60.0).min(1.0).sqrt();
+			let damp = 1.0 - smoothstep(valley.distance / (500.0 / PLANET_RADIUS + 5.0 * valley.width));
+			surface.water.green = surface.water.green.max(size * damp);
+
+			// Never thinner than a pixel, but fainter instead.
+			let drawn = valley.width.max(1.2 * pixel);
+			let strength = visible * (valley.width / drawn).powf(0.45);
+			let share = strength * ((drawn / 2.0 - valley.distance) / pixel + 0.5).clamp(0.0, 1.0);
+			if share > channel.map_or(0.0, |(share, _)| share) {
+				channel = Some((share, valley));
+			}
+		}
+		surface.height = surface.height.max(lower).min(upper);
+		if let Some((share, valley)) = channel {
+			let level = valley.level.min(surface.height);
+			surface.height += (level - surface.height) * share;
+			// Where the river is below the sea, there is the sea.
+			if valley.level > 0.0 {
+				surface.water.share = share;
+				surface.water.depth = (valley.width * PLANET_RADIUS / 30.0).clamp(1.0, 15.0);
+			}
+		}
+		surface
+	}
+}
+
+impl Around {
+	fn new(drainage: &Drainage, cell: u32) -> Self {
+		let globe = drainage.globe;
+		let mut nodes: Vec<u32> = Vec::new();
+		for dy in -2..=2 {
+			for dx in -2..=2 {
+				let id = globe.step(cell, dx, dy);
+				if drainage.rivers.contains_key(&id) && !nodes.contains(&id) {
+					nodes.push(id);
+				}
+			}
+		}
+		let middle = globe.position(cell, (0.5, 0.5));
+		// Half of the diagonal of a cell, and some more for the bends.
+		let radius = (REACH + 0.71 + 0.15) * globe.cell_width();
+		let mut rivers = Vec::new();
+		for id in nodes {
+			curves(drainage, id, |piece| {
+				if piece.closest(middle).0 < radius {
+					rivers.push(piece);
+				}
+			});
+		}
+
+		let mut lakes = [None; 9];
+		for (index, (dx, dy)) in (-1..=1).flat_map(|dy| (-1..=1).map(move |dx| (dx, dy))).enumerate() {
+			lakes[index] = drainage.lakes.get(&globe.step(cell, dx, dy)).copied().map(f64::from);
+		}
+		Self {
+			rivers,
+			lakes: lakes.iter().any(Option::is_some).then_some(lakes),
+		}
+	}
+
+	fn valleys(&self, position: [f64; 3], reach: f64) -> impl Iterator<Item = Valley> {
+		self.rivers.iter().filter_map(move |piece| {
+			let (distance, t) = piece.closest(position);
+			(distance < reach).then_some(Valley {
+				distance,
+				level: piece.level.0 + (piece.level.1 - piece.level.0) * t,
+				width: piece.width.0 + (piece.width.1 - piece.width.0) * t,
+			})
+		})
+	}
+}
+
+/// The river through a node, as one curve from the middle of the way to every node
+/// upstream to the middle of the way downstream. So all curves join smoothly, and
+/// a tributary turns into the direction of its river.
+fn curves(drainage: &Drainage, id: u32, mut draw: impl FnMut(Piece)) {
+	let point = |node: &Node| Point {
+		position: node.position.map(f64::from),
+		level: f64::from(node.level),
+		// About as wide as rivers on Earth with that much land upstream.
+		width: 14.0 * f64::from(node.runoff).sqrt() / PLANET_RADIUS,
+	};
+	let node = &drainage.rivers[&id];
+	let here = point(node);
+	let end = node
+		.down
+		.map_or(here, |down| here.towards(&point(&drainage.rivers[&down]), 0.5));
+	if node.up.is_empty() {
+		let spring = Point {
+			width: 0.15 * here.width,
+			..here
+		};
+		draw(spring.piece(&end));
+	}
+	let in_lake = |id: &u32| drainage.lakes.contains_key(id);
+	for up in &node.up {
+		if in_lake(up) && in_lake(&id) && node.down.as_ref().is_some_and(in_lake) {
+			continue;
+		}
+		let start = here.towards(&point(&drainage.rivers[up]), 0.5);
+		let mut last = start;
+		for i in 1..=PIECES {
+			let t = f64::from(i) / f64::from(PIECES);
+			let next = start.towards(&here, t).towards(&here.towards(&end, t), t);
+			draw(last.piece(&next));
+			last = next;
+		}
+	}
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Point {
+	position: [f64; 3],
+	level: f64,
+	width: f64,
+}
+
+impl Point {
+	fn towards(&self, other: &Self, t: f64) -> Self {
+		let between = |a: f64, b: f64| a + (b - a) * t;
+		Self {
+			position: [0, 1, 2].map(|i| between(self.position[i], other.position[i])),
+			level: between(self.level, other.level),
+			width: between(self.width, other.width),
+		}
+	}
+
+	fn piece(&self, end: &Self) -> Piece {
+		Piece {
+			start: self.position,
+			way: [0, 1, 2].map(|i| end.position[i] - self.position[i]),
+			level: (self.level, end.level),
+			width: (self.width, end.width),
+		}
+	}
+}
+
+impl Piece {
+	/// Distance to a position, and where on the piece it is closest, in 0..=1.
+	fn closest(&self, position: [f64; 3]) -> (f64, f64) {
+		let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+		let to = [0, 1, 2].map(|i| position[i] - self.start[i]);
+		let t = (dot(to, self.way) / dot(self.way, self.way).max(1e-30)).clamp(0.0, 1.0);
+		let rest = [0, 1, 2].map(|i| to[i] - t * self.way[i]);
+		(dot(rest, rest).sqrt(), t)
+	}
+}
+
+impl Valley {
+	/// Distance in meters from the flat ground along the river. It grows without
+	/// limit towards the end of the valley, where the river must not matter anymore.
+	fn side(&self, reach: f64) -> f64 {
+		let flat = 2.0 * self.width + 100.0 / PLANET_RADIUS;
+		(self.distance - flat).max(0.0) * PLANET_RADIUS / (1.0 - self.distance / reach).max(1e-9)
+	}
+
+	/// What to raise the ground to, in meters. In the sea there is no need to.
+	fn floor(&self) -> f64 {
+		self.level + 30.0 * self.level.min(0.0)
+	}
+}
+
+/// How steep the sides of a valley are, in meters per meter.
+fn steepness(landform: &Landform) -> f64 {
+	0.02 + 0.07 * (landform.hills / 400.0) + 0.45 * (landform.crags / 35.0).min(1.0)
+}
+
+/// Raises the ground around a lake to `freeboard` meters above it. `share` is that
+/// of the lake, 0.5 at about its shore.
+fn dam(ground: f64, share: f64, level: f64, freeboard: f64) -> f64 {
+	let strength = smoothstep(share / 0.2) * (1.0 - smoothstep((share - 0.35) / 0.1));
+	ground + (level + freeboard - ground).max(0.0) * strength
+}
+
+/// The share of lakes at a place in the middle cell, blended between the middles
+/// of the cells, and their level.
+fn lake_share(lakes: &[Option<f64>; 9], inside: (f64, f64)) -> Option<(f64, f64)> {
+	// The cell to the left or right, and how much of it.
+	let split = |v: f64| if v < 0.5 { (0, 0.5 - v) } else { (2, v - 0.5) };
+	let ((column, x), (row, y)) = (split(inside.0), split(inside.1));
+	let (mut share, mut level) = (0.0, 0.0);
+	for (index, weight) in [
+		(4, (1.0 - x) * (1.0 - y)),
+		(3 + column, x * (1.0 - y)),
+		(3 * row + 1, (1.0 - x) * y),
+		(3 * row + column, x * y),
+	] {
+		if let Some(lake) = lakes[index] {
+			share += weight;
+			level += weight * lake;
+		}
+	}
+	(share > 0.0).then(|| (share, level / share))
+}
+
+/// The smaller of two values, rounded where they differ by less than `radius`.
+fn smooth_min(a: f64, b: f64, radius: f64) -> f64 {
+	let overlap = (1.0 - (a - b).abs() / radius).max(0.0);
+	a.min(b) - overlap * overlap * radius / 4.0
+}

@@ -265,6 +265,12 @@ pub fn scattered(seed: u64, stream: u64, position: [f64; 3], mut visit: impl FnM
 	}
 }
 
+/// A random number in 0..=1 for the thing number `index`.
+pub fn random(seed: u64, stream: u64, index: u32) -> f64 {
+	let hash = mix(seed ^ mix((stream << 32) | u64::from(index)));
+	(hash >> 32) as f64 / f64::from(u32::MAX)
+}
+
 /// The ease of Perlin's noise, whose first two derivatives are 0 at both ends.
 fn fade(t: f64) -> f64 {
 	t * t * t * (t * (t * 6.0 - 15.0) + 10.0)

@@ -4,15 +4,20 @@
 //! none needs another: every pixel is a function of the seed, its position on
 //! the sphere and the size of a pixel there. That gives the same height on
 //! both sides of a tile edge, so there are no seams.
+//!
+//! The only exception are rivers and lakes, which are optional: see [`drainage`].
 
 mod biomes;
 mod colors;
+mod drainage;
 mod geology;
+mod globe;
 mod landforms;
 mod noise;
 mod surface;
 mod terrain;
 mod trees;
+mod water;
 
 use std::{f64::consts::PI, sync::Arc};
 
@@ -22,13 +27,16 @@ use imageproc::image::RgbImage;
 use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata, Traversal};
 use versatiles_core::{
 	TileBBox, TileCompression, TileCoord, TileFormat, TileJSON, TilePyramid, TileSchema, TileSize, TileStream,
+	stage::spawn_blocking,
 };
 use versatiles_image::DynamicImage;
 
 use self::{
+	drainage::Drainage,
 	landforms::Landforms,
 	surface::Ground,
 	terrain::{Landform, PLANET_RADIUS, Terrain},
+	water::{Surface, Water, WaterFinder, drainage_of},
 };
 use crate::{
 	PipelineFactory,
@@ -65,8 +73,19 @@ use crate::{
 /// Every zoom level can be generated, so set the highest one when converting to
 /// a file, for example with `filter level_max=6`.
 ///
-/// Gullies run down the slopes, but no water is simulated, so there are no
-/// rivers, and valleys may end in a hollow.
+/// Set `rivers=true` to add rivers and lakes, with their valleys, to both outputs:
+///
+/// ```vpl
+/// from_planet seed=42 output=rgb rivers=true
+/// ```
+///
+/// A river depends on all the land upstream, so the water of the whole planet is
+/// computed once at startup. That takes about 35 seconds of processor time, spread
+/// over all cores, and up to 400 MB of memory for each `seed`. Operations with the
+/// same `seed` share the result.
+///
+/// Set it for all outputs of a planet or for none, or the heights will not match
+/// the colours.
 struct Args {
 	/// Number that selects the planet. Defaults to `0`.
 	#[vpl(default = "0")]
@@ -80,6 +99,9 @@ struct Args {
 	/// Tile size in pixels. Defaults to `512`.
 	#[vpl(default = "512")]
 	tile_size: Option<TileSize>,
+	/// Adds rivers and lakes, which costs time at startup and memory. Defaults to `false`.
+	#[vpl(default = "false")]
+	rivers: Option<bool>,
 }
 
 /// Where the pixels of a tile are on the sphere. Pixel positions are measured
@@ -162,9 +184,10 @@ enum Style {
 }
 
 /// What it takes to draw a tile.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct Renderer {
 	terrain: Terrain,
+	drainage: Option<Arc<Drainage>>,
 	style: Style,
 	tile_size: u32,
 }
@@ -175,13 +198,19 @@ struct Relief {
 	heights: Vec<f64>,
 	/// The large forms, without the details that are in the heights.
 	landforms: Vec<Landform>,
+	/// Rivers and lakes. Empty if the planet has none.
+	water: Vec<Water>,
 }
 
 impl Renderer {
 	/// The terrain of a tile and of the `border` pixels around it, 0 or 1.
 	fn relief(&self, projection: &Projection, border: u8) -> Relief {
 		let pixels = -i32::from(border)..self.tile_size.cast_signed() + i32::from(border);
-		let landforms = Landforms::new(&self.terrain, projection, self.tile_size);
+		let mut water = self
+			.drainage
+			.as_ref()
+			.map(|drainage| WaterFinder::new(self.terrain.seed, drainage));
+		let landforms = Landforms::new(&self.terrain, projection, self.tile_size, water.as_mut());
 		let columns: Vec<(f64, f64)> = pixels
 			.clone()
 			.map(|px| projection.longitude(f64::from(px) + 0.5).sin_cos())
@@ -190,6 +219,7 @@ impl Renderer {
 		let mut relief = Relief {
 			heights: Vec::with_capacity(columns.len() * columns.len()),
 			landforms: Vec::with_capacity(columns.len() * columns.len()),
+			water: Vec::new(),
 		};
 		for py in pixels.clone() {
 			let latitude = projection.latitude(f64::from(py) + 0.5);
@@ -203,9 +233,13 @@ impl Renderer {
 					cos * north,
 				];
 				let position = [cos * cos_lon, cos * sin_lon, sin];
-				relief
-					.heights
-					.push(self.terrain.elevation(position, pixel, landform, slope));
+				let mut height = self.terrain.elevation(position, pixel, landform, slope);
+				if let Some(finder) = &mut water {
+					let surface: Surface = finder.surface(position, pixel, &landform, height);
+					height = surface.height;
+					relief.water.push(surface.water);
+				}
+				relief.heights.push(height);
 				relief.landforms.push(landform);
 			}
 		}
@@ -216,7 +250,11 @@ impl Renderer {
 	fn colors(&self, projection: &Projection) -> Vec<u8> {
 		let size = self.tile_size as usize;
 		// The slope of a pixel at the edge needs the height beyond the edge.
-		let Relief { heights, landforms } = self.relief(projection, 1);
+		let Relief {
+			heights,
+			landforms,
+			water,
+		} = self.relief(projection, 1);
 		let width = size + 2;
 		let columns: Vec<(f64, f64)> = (0..size)
 			.map(|px| projection.longitude(px as f64 + 0.5).sin_cos())
@@ -236,6 +274,7 @@ impl Renderer {
 						pixel_meters,
 						height: heights[index],
 						landform: landforms[index],
+						water: water.get(index).copied().unwrap_or_default(),
 						slope: (
 							(heights[index + 1] - heights[index - 1]) / (2.0 * pixel_meters),
 							(heights[index - width] - heights[index + width]) / (2.0 * pixel_meters),
@@ -278,7 +317,7 @@ struct Operation {
 }
 
 impl Operation {
-	fn from_vpl_node(vpl_node: &VPLNode) -> Result<Self> {
+	async fn from_vpl_node(vpl_node: &VPLNode) -> Result<Self> {
 		let args = Args::from_vpl_node(vpl_node)?;
 		let (style, tile_schema) = match args.output.unwrap_or(PlanetOutput::Dem) {
 			PlanetOutput::Dem => {
@@ -293,8 +332,16 @@ impl Operation {
 				(Style::Colors, TileSchema::RasterRGB)
 			}
 		};
+		let terrain = Terrain::new(args.seed.unwrap_or(0));
+		let drainage = if args.rivers.unwrap_or(false) {
+			log::info!("from_planet: computing the rivers and lakes of the planet");
+			Some(spawn_blocking(move || drainage_of(&terrain)).await?)
+		} else {
+			None
+		};
 		let renderer = Renderer {
-			terrain: Terrain::new(args.seed.unwrap_or(0)),
+			terrain,
+			drainage,
 			style,
 			tile_size: u32::from(args.tile_size.map_or(512, |size| size.size())),
 		};
@@ -317,15 +364,10 @@ impl Operation {
 		})
 	}
 
-	// `async` with nothing to await: the signature is fixed by
-	// `define_read_factory!`, which awaits every operation's `build`.
-	#[expect(
-		clippy::unused_async,
-		clippy::unused_async_trait_impl,
-		reason = "the factory trait declares `build` async; this implementation has nothing to await"
-	)]
 	async fn build(vpl_node: VPLNode, _factory: &PipelineFactory) -> Result<Box<dyn TileSource>> {
-		Operation::from_vpl_node(&vpl_node).map(|op| Box::new(op) as Box<dyn TileSource>)
+		Operation::from_vpl_node(&vpl_node)
+			.await
+			.map(|op| Box::new(op) as Box<dyn TileSource>)
 	}
 }
 
@@ -346,7 +388,7 @@ impl TileSource for Operation {
 	async fn tile_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, Tile>> {
 		log::trace!("from_planet::tile_stream {bbox:?}");
 		let bbox = self.metadata.intersection_bbox(&bbox);
-		let renderer = self.renderer;
+		let renderer = self.renderer.clone();
 		Ok(TileStream::from_bbox_parallel(bbox, move |coord| {
 			Some(renderer.tile(&coord).expect("a full RGB image is a valid PNG tile"))
 		}))
@@ -371,6 +413,7 @@ mod tests {
 	fn renderer(seed: u32) -> Renderer {
 		Renderer {
 			terrain: Terrain::new(seed),
+			drainage: None,
 			style: Style::Heights(DemEncoding::Mapbox),
 			tile_size: 256,
 		}
@@ -429,6 +472,58 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	/// The tile at `level` with the middle of the widest river of a planet.
+	fn river_tile(drainage: &Drainage, level: u8) -> TileCoord {
+		let river = drainage
+			.rivers
+			.values()
+			.filter(|node| node.down.is_some() && node.position[2].abs() < 0.8)
+			.max_by(|a, b| a.runoff.total_cmp(&b.runoff))
+			.unwrap();
+		let [x, y, z] = river.position.map(f64::from);
+		TileCoord::from_geo(y.atan2(x).to_degrees(), z.asin().to_degrees(), level).unwrap()
+	}
+
+	#[test]
+	fn rivers_are_drawn_without_seams() {
+		let drainage = Arc::new(Drainage::new(&Terrain::new(42), 128));
+		let renderer = Renderer {
+			drainage: Some(drainage.clone()),
+			..renderer(42)
+		};
+		for level in [6, 9, 12] {
+			let coord = river_tile(&drainage, level);
+			let relief = |x: u32, border: u8| {
+				let coord = TileCoord::new(level, x, coord.y).unwrap();
+				renderer.relief(&Projection::new(&coord, 256), border)
+			};
+			let (left, right) = (relief(coord.x, 1), relief((coord.x + 1) % (1 << level), 0));
+			assert!(
+				left.water.iter().any(|water| water.share > 0.3),
+				"no river at level {level}"
+			);
+			for y in 0..256 {
+				let (border, inside) = ((y + 1) * 258 + 257, y * 256);
+				assert!((left.heights[border] - right.heights[inside]).abs() < 1e-3);
+				assert!((left.water[border].share - right.water[inside].share).abs() < 1e-3);
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn rivers_are_optional() -> Result<()> {
+		for (vpl, expected) in [
+			("from_planet", false),
+			("from_planet rivers=false", false),
+			("from_planet rivers=true", true),
+		] {
+			let node = crate::vpl::parse_vpl(vpl)?.pipeline.remove(0);
+			let operation = Operation::from_vpl_node(&node).await?;
+			assert_eq!(operation.renderer.drainage.is_some(), expected, "{vpl}");
+		}
+		Ok(())
 	}
 
 	#[test]

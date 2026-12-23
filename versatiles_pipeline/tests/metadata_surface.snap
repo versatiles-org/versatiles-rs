@@ -159,6 +159,7 @@ from_planet.seed: Option<u32> | optional | default=0 | bounds=[0,4294967295] int
 from_planet.output: Option<PlanetOutput> | optional | default=dem | values=[dem,rgb]
 from_planet.encoding: Option<DemEncoding> | optional | default=mapbox | values=[mapbox,terrarium]
 from_planet.tile_size: Option<TileSize> | optional | default=512 | values=[256,512]
+from_planet.rivers: Option<bool> | optional | default=false
 
 from_stacked [read]
 from_stacked.sources: Vec<VPLPipeline> | required | sources

@@ -8,6 +8,7 @@ use super::{
 	geology::rock_at,
 	noise::{Fractal, smoothstep, visibility},
 	terrain::Landform,
+	water::Water,
 };
 
 /// Bends the climate zones, which otherwise would follow the latitude exactly.
@@ -67,6 +68,7 @@ const CREVASSES: Fractal = Fractal {
 	octaves: 6,
 };
 
+const RIVER: Color = rgb(0x3d6470);
 const SAND: Color = rgb(0xcdbd93);
 // Not quite white, so that sunlit slopes can be brighter.
 const SNOW: Color = rgb(0xe6ebf0);
@@ -97,6 +99,8 @@ pub struct Ground {
 	pub landform: Landform,
 	/// Rise to the east and to the north, in meters per meter.
 	pub slope: (f64, f64),
+	/// The river or lake here.
+	pub water: Water,
 }
 
 /// Colour of the ground in the light of the sun.
@@ -164,6 +168,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 		height,
 		landform,
 		slope: (east, north),
+		water,
 	} = *ground;
 	let steepness = east.hypot(north);
 
@@ -175,6 +180,19 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	if snow >= 1.0 {
 		return SNOW;
 	}
+	let water_color = if water.share > 0.0 {
+		let open = if water.lake {
+			gradient(&SEA, water.depth + 8.0)
+		} else {
+			RIVER
+		};
+		mix(open, SEA_ICE, snow)
+	} else {
+		RIVER
+	};
+	if water.share >= 1.0 {
+		return water_color;
+	}
 
 	let vegetation = VEGETATION.smooth(seed, position, pixel);
 	let groves = GROVES.smooth(seed, position, pixel);
@@ -183,7 +201,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	// Gullies collect water, and slopes facing the pole dry out more slowly.
 	let gully = ((landform.height - height) / 60.0).clamp(-1.0, 1.0);
 	let shade = (-north * position[2].signum()).clamp(-0.5, 0.5) * position[2].abs();
-	let moisture = climate + 0.13 * vegetation + 0.08 * groves + 0.08 * gully + 0.25 * shade;
+	let moisture = climate + 0.13 * vegetation + 0.08 * groves + 0.08 * gully + 0.25 * shade + 0.2 * water.green;
 
 	// From far away, a pixel holds many patches, so their edges blur.
 	let softness = (0.35 + 0.07 * (pixel_meters / 1000.0).log2()).clamp(0.12, 1.0);
@@ -205,7 +223,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	} else {
 		color
 	};
-	mix(color, SNOW, snow)
+	mix(mix(color, water_color, water.share), SNOW, snow)
 }
 
 /// Unit vector along the ground to the north-west, where the sun is.
@@ -219,6 +237,20 @@ fn to_sun([x, y, z]: [f64; 3]) -> [f64; 3] {
 /// Annual mean temperature at sea level in °C, by the sine of the latitude.
 fn sea_temperature(sin_lat: f64, weather: f64) -> f64 {
 	28.0 - 52.0 * sin_lat.abs().powf(3.5) + 8.0 * weather
+}
+
+/// Moisture of the climate, from about 0 for a desert to 1 for a rainforest.
+pub fn climate(seed: u64, position: [f64; 3], pixel: f64, landform: &Landform) -> f64 {
+	let weather = WEATHER.smooth(seed, position, pixel);
+	let rain = RAIN.smooth(seed, position, pixel);
+	moisture(position[2], weather, rain, landform)
+}
+
+/// Whether flat ground of this height is covered by ice all year.
+pub fn is_frozen(seed: u64, position: [f64; 3], pixel: f64, height: f64) -> bool {
+	let weather = WEATHER.smooth(seed, position, pixel);
+	let temperature = sea_temperature(position[2], weather) - 0.0065 * height;
+	temperature < FREEZING + 4.0 * ICE.smooth(seed, position, pixel)
 }
 
 /// From 0 for a desert to 1 for a rainforest.
@@ -268,6 +300,7 @@ mod tests {
 				height,
 				landform: flat(height),
 				slope: (0.0, 0.0),
+				water: Water::default(),
 			};
 			let color = color(1, &ground);
 			for n in 0..3 {
@@ -307,6 +340,7 @@ mod tests {
 			height: 100.0,
 			landform: flat(100.0),
 			slope,
+			water: Water::default(),
 		};
 		assert!((sunlight(&ground((0.0, 0.0))) - 1.0).abs() < 1e-9);
 		// Rises to the south-east, so it faces north-west.
