@@ -7,13 +7,14 @@ use super::{
 	terrain::PLANET_RADIUS,
 };
 
-/// Clumps and clearings, from 60 km down to 20 m. If they all had about the same
+/// Clumps and clearings, from 60 km down to 120 m. If they all had about the same
 /// size, a savanna would look like the fur of a leopard.
+/// Finer ones would let a tree and its shadow disagree about whether it exists.
 const CLUMPS: Fractal = Fractal {
 	stream: 30,
 	frequency: 100.0,
 	gain: 0.88,
-	octaves: 13,
+	octaves: 10,
 };
 
 /// Tells the crowns apart from the noises of the planet.
