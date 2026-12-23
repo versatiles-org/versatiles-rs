@@ -6,7 +6,8 @@ use super::{
 	biomes::biome_at,
 	colors::{Color, gradient, mix, rgb},
 	geology::rock_at,
-	noise::{Fractal, smoothstep, visibility},
+	ice,
+	noise::{Fractal, smoothstep},
 	terrain::Landform,
 	water::Water,
 };
@@ -52,28 +53,11 @@ const GROVES: Fractal = Fractal {
 	octaves: 16,
 };
 
-/// Icebergs, up to 10 km wide.
-const ICEBERGS: Fractal = Fractal {
-	stream: 25,
-	frequency: 900.0,
-	gain: 0.6,
-	octaves: 10,
-};
-
-/// Crevasses in the ice, along the zero lines of this noise.
-const CREVASSES: Fractal = Fractal {
-	stream: 26,
-	frequency: 1800.0,
-	gain: 0.5,
-	octaves: 6,
-};
-
 const RIVER: Color = rgb(0x3d6470);
 const SAND: Color = rgb(0xcdbd93);
 // Not quite white, so that sunlit slopes can be brighter.
 const SNOW: Color = rgb(0xe6ebf0);
 const SEA_ICE: Color = rgb(0xcfdde7);
-const CREVASSE: Color = rgb(0x86abc4);
 
 /// Colours of the sea by depth in meters.
 const SEA: [(f64, Color); 5] = [
@@ -140,24 +124,8 @@ fn sea(seed: u64, ground: &Ground, frost: f64) -> (Color, f64) {
 	// Water hides the shape of its ground.
 	let visible = 0.5 * (height / 40.0).exp();
 
-	if frost <= 0.0 {
-		// Icebergs break off the edge and get rare further away from it.
-		let near = 1.0 + frost / 2.5;
-		if near <= 0.0 {
-			return (water, visible);
-		}
-		let bergs = smoothstep((ICEBERGS.smooth(seed, position, pixel) + 0.35 * near - 0.62) / 0.05);
-		return (mix(water, SEA_ICE, bergs), visible * (1.0 - bergs));
-	}
-	let ice = smoothstep(frost / 0.15);
-	// Close to its edge, the ice breaks up.
-	let broken = (1.0 - frost / 2.0).max(0.0) * visibility(0.15 / CREVASSES.frequency, pixel);
-	let mut shelf = SEA_ICE;
-	if broken > 0.01 {
-		let line = 1.0 - CREVASSES.smooth(seed, position, pixel).abs() / 0.05;
-		shelf = mix(shelf, CREVASSE, broken * smoothstep(line));
-	}
-	(mix(water, shelf, ice), visible * (1.0 - ice))
+	let (color, ice) = ice::draw(seed, position, pixel, frost, water);
+	(color, visible * (1.0 - ice))
 }
 
 fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge: f64) -> Color {
@@ -174,7 +142,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 
 	// The air cools by 6.5 °C per 1000 m.
 	let temperature = sea_temperature - 0.0065 * height;
-	let snow = smoothstep((FREEZING - temperature + ice_edge) / 0.2);
+	let snow = smoothstep((FREEZING - temperature + ice_edge) / (3.0 * ice::edge_width(pixel_meters)).min(0.2));
 	// Snow slides off what is steep.
 	let snow = snow * (1.0 - smoothstep((steepness - 0.8) / 0.6));
 	if snow >= 1.0 {

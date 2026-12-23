@@ -12,6 +12,7 @@ mod colors;
 mod drainage;
 mod geology;
 mod globe;
+mod ice;
 mod landforms;
 mod noise;
 mod surface;
