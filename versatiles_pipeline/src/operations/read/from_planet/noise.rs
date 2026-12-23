@@ -188,7 +188,7 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 /// How much of a wave pixels of size `pixel` show: from nothing at 2 pixels per
 /// wavelength to all of it at 4.
-fn visibility(wavelength: f64, pixel: f64) -> f64 {
+pub fn visibility(wavelength: f64, pixel: f64) -> f64 {
 	smoothstep((wavelength / pixel).log2() - 1.0)
 }
 

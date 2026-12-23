@@ -131,9 +131,15 @@ impl Terrain {
 		let hilliness = smoothstep(HILLINESS.smooth(seed, position, pixel) + 0.5);
 		let hills = (40.0 + 360.0 * hilliness) * (0.3 + 0.7 * above_sea_floor);
 
-		let belt = smoothstep(1.0 - BELTS.smooth(seed, warped, pixel).abs() / 0.22)
-			* smoothstep(BELT_STRENGTH.smooth(seed, position, pixel) * 1.5 + 0.6)
-			* (0.25 + 0.75 * above_sea_floor);
+		// How much the mountain belts rise at `offset` from here.
+		let belt_at = |offset: [f64; 3]| {
+			let [warped, position] = [warped, position].map(|p| [0, 1, 2].map(|i| p[i] + offset[i]));
+			smoothstep(1.0 - BELTS.smooth(seed, warped, pixel).abs() / 0.22)
+				* smoothstep(BELT_STRENGTH.smooth(seed, position, pixel) * 1.5 + 0.6)
+		};
+		let here = belt_at([0.0; 3]);
+		let rain_shadow = belt_at(upwind(position)) - here;
+		let belt = here * (0.25 + 0.75 * above_sea_floor);
 		let (mountains, crags) = if belt > 0.0 {
 			let (ridges, ruggedness) = MOUNTAINS.ridged(seed, position, pixel);
 			// The plateau below the ridges keeps the valleys above sea level.
@@ -147,6 +153,7 @@ impl Terrain {
 			hills,
 			crags,
 			continent,
+			rain_shadow,
 		}
 	}
 
@@ -177,6 +184,16 @@ pub struct Landform {
 	pub crags: f64,
 	/// Below 0 in the sea, 0 at the coast, about 0.5 inside a large continent.
 	pub continent: f64,
+	/// From -1 on mountains the wind reaches first, to 1 behind mountains.
+	pub rain_shadow: f64,
+}
+
+/// The way to where the wind comes from, about 400 km long. As on Earth, it blows
+/// from the east in the tropics and from the west beyond 30°.
+fn upwind([x, y, z]: [f64; 3]) -> [f64; 3] {
+	// cos(3 * latitude) towards the east. The sine of the latitude is `z`.
+	let strength = 0.06 * (4.0 * (1.0 - z * z) - 3.0);
+	[-y * strength, x * strength, 0.0]
 }
 
 /// Interpolates [`PROFILE`] linearly, and holds its ends.

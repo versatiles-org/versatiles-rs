@@ -411,7 +411,7 @@ By default, the tiles contain heights, for terrain or for the `dem_*` operations
 from_planet seed=42 | dem_hillshade ramp=default
 ```
 
-With `output=rgb`, they show the same planet from above, sunlit from the north-west. Its colours follow from a climate: it is colder towards the poles and higher up, wet at the equator, dry around 30° and inside of continents.
+With `output=rgb`, they show the same planet from above, sunlit from the north-west. Its colours follow from a climate: it is colder towards the poles and higher up, wet at the equator, dry around 30°, inside of continents and behind mountains. Temperature and moisture decide what grows, from tundra and taiga over savanna and dunes to rainforest. Where it is steep or bare, the rock shows, such as red sandstone or dark basalt.
 
 ```vpl
 from_planet seed=42 output=rgb

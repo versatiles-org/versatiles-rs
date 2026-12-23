@@ -5,6 +5,9 @@
 //! the sphere and the size of a pixel there. That gives the same height on
 //! both sides of a tile edge, so there are no seams.
 
+mod biomes;
+mod colors;
+mod geology;
 mod landforms;
 mod noise;
 mod surface;
@@ -24,7 +27,7 @@ use versatiles_image::DynamicImage;
 use self::{
 	landforms::Landforms,
 	surface::Ground,
-	terrain::{PLANET_RADIUS, Terrain},
+	terrain::{Landform, PLANET_RADIUS, Terrain},
 };
 use crate::{
 	PipelineFactory,
@@ -49,7 +52,10 @@ use crate::{
 ///
 /// With `output=rgb`, they show the same planet from above, sunlit from the
 /// north-west. Its colours follow from a climate: it is colder towards the poles
-/// and higher up, wet at the equator, dry around 30° and inside of continents.
+/// and higher up, wet at the equator, dry around 30°, inside of continents and
+/// behind mountains. Temperature and moisture decide what grows, from tundra and
+/// taiga over savanna and dunes to rainforest. Where it is steep or bare, the rock
+/// shows, such as red sandstone or dark basalt.
 ///
 /// ```vpl
 /// from_planet seed=42 output=rgb
@@ -166,8 +172,8 @@ struct Renderer {
 struct Relief {
 	/// Heights in meters.
 	heights: Vec<f64>,
-	/// How far inland it is, as in [`terrain::Landform`].
-	continents: Vec<f64>,
+	/// The large forms, without the details that are in the heights.
+	landforms: Vec<Landform>,
 }
 
 impl Renderer {
@@ -182,7 +188,7 @@ impl Renderer {
 
 		let mut relief = Relief {
 			heights: Vec::with_capacity(columns.len() * columns.len()),
-			continents: Vec::with_capacity(columns.len() * columns.len()),
+			landforms: Vec::with_capacity(columns.len() * columns.len()),
 		};
 		for py in pixels.clone() {
 			let latitude = projection.latitude(f64::from(py) + 0.5);
@@ -199,7 +205,7 @@ impl Renderer {
 				relief
 					.heights
 					.push(self.terrain.elevation(position, pixel, landform, slope));
-				relief.continents.push(landform.continent);
+				relief.landforms.push(landform);
 			}
 		}
 		relief
@@ -209,7 +215,7 @@ impl Renderer {
 	fn colors(&self, projection: &Projection) -> Vec<u8> {
 		let size = self.tile_size as usize;
 		// The slope of a pixel at the edge needs the height beyond the edge.
-		let Relief { heights, continents } = self.relief(projection, 1);
+		let Relief { heights, landforms } = self.relief(projection, 1);
 		let width = size + 2;
 		let columns: Vec<(f64, f64)> = (0..size)
 			.map(|px| projection.longitude(px as f64 + 0.5).sin_cos())
@@ -228,7 +234,7 @@ impl Renderer {
 						pixel,
 						pixel_meters,
 						height: heights[index],
-						continent: continents[index],
+						landform: landforms[index],
 						slope: (
 							(heights[index + 1] - heights[index - 1]) / (2.0 * pixel_meters),
 							(heights[index - width] - heights[index + width]) / (2.0 * pixel_meters),
