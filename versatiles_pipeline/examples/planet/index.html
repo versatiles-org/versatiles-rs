@@ -1,0 +1,571 @@
+<!doctype html>
+<!--
+	3D viewer for the planets of `from_planet`. It needs two tile sources per planet, the colours as
+	`NAME` and the heights as `NAME-dem`, and MapLibre from a VersaTiles frontend:
+
+	versatiles serve \
+		-s '[/planet]versatiles_pipeline/examples/planet' -s frontend-dev.br.tar.gz \
+		'[planet-42,vpl](from_planet seed=42 output=rgb)' '[planet-42-dem,vpl](from_planet seed=42)'
+
+	Then open http://localhost:8080/planet/
+-->
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<title>Invented planets</title>
+		<link rel="icon" type="image/png" href="/assets/images/versatiles-logo.png" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<script defer src="/assets/lib/maplibre-gl/maplibre-gl.js"></script>
+		<link href="/assets/lib/maplibre-gl/maplibre-gl.css" rel="stylesheet" />
+		<style>
+			:root {
+				--deep: #0a2145;
+				--shelf: #33788a;
+				--sand: #cdbd93;
+				--snow: #f1f4f7;
+				--gauge-width: 14px;
+				--shadow: 0 0 3px #000, 0 0 10px #000a;
+			}
+
+			* {
+				box-sizing: border-box;
+			}
+
+			body {
+				margin: 0;
+				background: #000;
+				color: var(--snow);
+				font:
+					500 15px/1.35 'Avenir Next',
+					Avenir,
+					'Segoe UI',
+					Ubuntu,
+					sans-serif;
+				font-variant-numeric: tabular-nums;
+			}
+
+			#map {
+				position: fixed;
+				inset: 0;
+			}
+
+			:focus-visible {
+				outline: 2px solid var(--sand);
+				outline-offset: 3px;
+			}
+
+			.settings {
+				position: fixed;
+				top: 20px;
+				left: 24px;
+				display: grid;
+				gap: 14px;
+				text-shadow: var(--shadow);
+			}
+
+			.settings select {
+				appearance: none;
+				background: none;
+				border: 0;
+				padding: 0;
+				color: inherit;
+				font: inherit;
+				font-size: 30px;
+				font-weight: 600;
+				letter-spacing: -0.01em;
+				text-shadow: inherit;
+				cursor: pointer;
+			}
+
+			.settings option {
+				color: #000;
+				font-size: 16px;
+			}
+
+			.relief {
+				display: flex;
+				align-items: center;
+				gap: 10px;
+			}
+
+			.relief input {
+				width: 110px;
+				accent-color: var(--sand);
+			}
+
+			.gauge {
+				--height: min(74vh, 640px);
+				position: fixed;
+				right: 24px;
+				top: calc(50% - var(--height) / 2);
+				width: 150px;
+				height: var(--height);
+				pointer-events: none;
+				text-shadow: var(--shadow);
+			}
+
+			/* The staff: land above the water line, water below it. */
+			.staff {
+				position: absolute;
+				inset: 0 0 0 auto;
+				width: var(--gauge-width);
+				border-radius: 3px;
+				overflow: hidden;
+				box-shadow: 0 0 0 1px #0008;
+				background: linear-gradient(#f1f4f7, #a39a8c 20%, #b59c6e 36%, #586c38 50%, #8a7f6c 56%, #4d4945);
+			}
+
+			.water {
+				position: absolute;
+				inset: auto 0 0;
+				height: calc(var(--level) * 100%);
+				background: linear-gradient(var(--shelf), var(--deep) 70%);
+			}
+
+			.tick {
+				position: absolute;
+				right: calc(var(--gauge-width) + 8px);
+				transform: translateY(50%);
+				font-size: 12px;
+				opacity: 0.75;
+			}
+
+			.gauge input {
+				position: absolute;
+				right: -5px;
+				/* The thumb stops half its height before the ends of the track. */
+				top: -11px;
+				width: 24px;
+				height: calc(100% + 22px);
+				margin: 0;
+				appearance: none;
+				background: none;
+				writing-mode: vertical-lr;
+				direction: rtl;
+				pointer-events: auto;
+				cursor: ns-resize;
+				touch-action: none;
+			}
+
+			.gauge input::-webkit-slider-thumb {
+				appearance: none;
+				width: 24px;
+				height: 22px;
+				border: 0;
+				border-radius: 4px;
+				background: linear-gradient(transparent 9px, var(--snow) 9px 13px, transparent 13px);
+			}
+
+			.gauge input::-moz-range-thumb {
+				width: 24px;
+				height: 22px;
+				border: 0;
+				border-radius: 4px;
+				background: linear-gradient(transparent 9px, var(--snow) 9px 13px, transparent 13px);
+			}
+
+			.reading {
+				position: absolute;
+				right: calc(var(--gauge-width) + 46px);
+				transform: translateY(50%);
+				white-space: nowrap;
+				text-align: right;
+			}
+
+			.reading::after {
+				content: '';
+				position: absolute;
+				left: calc(100% + 8px);
+				top: 50%;
+				width: 36px;
+				border-top: 1px solid currentColor;
+			}
+
+			.sea {
+				position: absolute;
+				right: 0;
+				top: calc(100% + 18px);
+				text-align: right;
+				white-space: nowrap;
+			}
+
+			.sea button {
+				pointer-events: auto;
+				background: none;
+				border: 0;
+				padding: 0;
+				color: var(--sand);
+				font: inherit;
+				text-shadow: inherit;
+				text-decoration: underline;
+				text-underline-offset: 3px;
+				cursor: pointer;
+			}
+
+			.notice {
+				position: fixed;
+				inset: 0;
+				margin: auto;
+				width: min(620px, calc(100% - 48px));
+				height: fit-content;
+			}
+
+			.notice pre {
+				overflow-x: auto;
+				padding: 16px;
+				background: var(--deep);
+				border-radius: 4px;
+			}
+
+			[hidden] {
+				display: none !important;
+			}
+
+			@media (max-width: 600px) {
+				.settings {
+					top: 14px;
+					left: 16px;
+				}
+
+				.gauge {
+					--height: 56vh;
+					right: 18px;
+				}
+			}
+		</style>
+	</head>
+
+	<body>
+		<div id="map"></div>
+
+		<form class="settings" hidden>
+			<select id="planet" aria-label="Planet"></select>
+			<label class="relief">
+				Relief
+				<input id="relief" type="range" min="0" max="10" step="0.5" value="3" />
+				<output id="relief-value" for="relief"></output>
+			</label>
+		</form>
+
+		<div class="gauge" hidden>
+			<div class="staff"><div class="water"></div></div>
+			<div id="ticks" aria-hidden="true"></div>
+			<div class="reading" id="reading" hidden></div>
+			<input id="level" type="range" min="-1" max="1" step="0.01" value="0" aria-label="Sea level" />
+			<div class="sea">
+				<div id="level-value"></div>
+				<button id="reset" type="button" hidden>Restore the sea</button>
+			</div>
+		</div>
+
+		<div class="notice" id="notice" hidden></div>
+
+		<script type="module">
+			const $ = (selector) => document.querySelector(selector);
+
+			// Heights in meters at the ends of the gauge.
+			const GAUGE_RANGE = 6000;
+			const DEM_MAX_ZOOM = 14;
+			const COLOR_MAX_ZOOM = 17;
+			const TILE_SIZE = 512;
+
+			// Colours of the sea by depth, as `from_planet output=rgb` draws it.
+			const SEA = [
+				[6000, '#0a2145'],
+				[2000, '#10305a'],
+				[150, '#1c4f73'],
+				[25, '#33788a'],
+				[0, '#5b9a98'],
+			];
+			// Colours of the sea floor by height, for when the sea is drained.
+			const SEA_FLOOR = [
+				[-6000, '#3f3d3d'],
+				[-3500, '#5d5751'],
+				[-1500, '#7d7263'],
+				[-150, '#a39474'],
+				[-1, '#b8a97f'],
+			];
+
+			// The gauge is stretched around 0, since most coasts change within a few hundred meters.
+			const toGauge = (meters) =>
+				Math.sign(meters) * Math.sqrt(Math.min(1, Math.abs(meters) / GAUGE_RANGE));
+			const fromGauge = (value) => {
+				const meters = Math.sign(value) * value * value * GAUGE_RANGE;
+				const step = Math.abs(meters) < 100 ? 1 : Math.abs(meters) < 1000 ? 10 : 100;
+				return Math.round(meters / step) * step;
+			};
+			const gaugePosition = (meters) => `${(toGauge(meters) + 1) * 50}%`;
+			const formatMeters = (meters) => `${Math.abs(Math.round(meters)).toLocaleString('en')} m`;
+
+			const tileURL = (source) => `${location.origin}/tiles/${source}/{z}/{x}/{y}`;
+
+			// Heights --------------------------------------------------------------
+
+			const heightTiles = new Map();
+
+			/** The pixels of a tile in Mapbox encoding, from a small cache. */
+			function loadHeights(source, z, x, y) {
+				const key = `${source}/${z}/${x}/${y}`;
+				let tile = heightTiles.get(key);
+				heightTiles.delete(key);
+				tile ??= fetchHeights(key).catch((error) => {
+					heightTiles.delete(key);
+					throw error;
+				});
+				heightTiles.set(key, tile);
+				if (heightTiles.size > 100) heightTiles.delete(heightTiles.keys().next().value);
+				return tile;
+			}
+
+			async function fetchHeights(key) {
+				const response = await fetch(`/tiles/${key}`);
+				if (!response.ok) throw new Error(`tile ${key}: ${response.status}`);
+				// Without these options, a browser may alter the colours, and with them the heights.
+				const bitmap = await createImageBitmap(await response.blob(), {
+					colorSpaceConversion: 'none',
+					premultiplyAlpha: 'none',
+				});
+				const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
+				const context = canvas.getContext('2d', { willReadFrequently: true });
+				context.drawImage(bitmap, 0, 0);
+				return context.getImageData(0, 0, bitmap.width, bitmap.height);
+			}
+
+			const encodeHeight = (meters) => Math.round((meters + 10000) * 10);
+			const rawHeight = (data, i) => (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+
+			/** Height tiles whose sea is flat: `surface://SOURCE/LEVEL/Z/X/Y`. */
+			async function loadSurface({ url }) {
+				const [source, level, z, x, y] = url.slice('surface://'.length).split('/');
+				const heights = await loadHeights(source, z, x, y);
+				const pixels = new Uint8ClampedArray(heights.data);
+				const sea = encodeHeight(Number(level));
+				for (let i = 0; i < pixels.length; i += 4) {
+					if (rawHeight(pixels, i) < sea) {
+						pixels[i] = sea >> 16;
+						pixels[i + 1] = (sea >> 8) & 255;
+						pixels[i + 2] = sea & 255;
+					}
+				}
+				return { data: await createImageBitmap(new ImageData(pixels, heights.width, heights.height)) };
+			}
+
+			async function heightAt(source, { lng, lat }, zoom) {
+				const z = Math.max(0, Math.min(DEM_MAX_ZOOM, Math.floor(zoom)));
+				const { x, y } = maplibregl.MercatorCoordinate.fromLngLat({ lng, lat });
+				if (y < 0 || y >= 1) return null;
+				const column = (x - Math.floor(x)) * 2 ** z;
+				const row = y * 2 ** z;
+				const { data, width } = await loadHeights(source, z, Math.floor(column), Math.floor(row));
+				const pixel = (value) => Math.floor((value % 1) * width);
+				return rawHeight(data, (pixel(row) * width + pixel(column)) * 4) / 10 - 10000;
+			}
+
+			// Map ------------------------------------------------------------------
+
+			/** Colours for everything the sea level changes, by height. Transparent where it changes nothing. */
+			function seaColors(level) {
+				const stops = SEA.map(([depth, color]) => [level - depth, color]);
+				if (level < 0) {
+					stops.push(...SEA_FLOOR.filter(([height]) => height > level + 1).map(([h, c]) => [h, c]));
+					// Right above the water line, the floor has the colour of that height.
+					const next = SEA_FLOOR.find(([height]) => height > level + 1) ?? SEA_FLOOR.at(-1);
+					stops.splice(SEA.length, 0, [level + 0.5, next[1]]);
+					stops.push([0, 'rgba(184,169,127,0)']);
+				} else {
+					stops.push([level + 0.5, 'rgba(91,154,152,0)']);
+				}
+				return ['interpolate', ['linear'], ['elevation'], ...stops.flat()];
+			}
+
+			const surfaceTiles = (planet, level) => [`surface://${planet}-dem/${level}/{z}/{x}/{y}`];
+
+			function createStyle(planet, level) {
+				const dem = { type: 'raster-dem', encoding: 'mapbox', tileSize: TILE_SIZE, maxzoom: DEM_MAX_ZOOM };
+				return {
+					version: 8,
+					projection: { type: 'globe' },
+					sky: {
+						'sky-color': '#5d8fc4',
+						'horizon-color': '#c9dcec',
+						'fog-color': '#c9dcec',
+						'fog-ground-blend': 0.85,
+						'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 6, 1, 9, 0],
+					},
+					sources: {
+						colors: { type: 'raster', tiles: [tileURL(planet)], tileSize: TILE_SIZE, maxzoom: COLOR_MAX_ZOOM },
+						heights: { ...dem, tiles: [tileURL(`${planet}-dem`)] },
+						surface: { ...dem, tiles: surfaceTiles(planet, level) },
+						// MapLibre advises against sharing a source between terrain and hillshade.
+						shade: { ...dem, tiles: surfaceTiles(planet, level) },
+					},
+					layers: [
+						{ id: 'space', type: 'background', paint: { 'background-color': '#0a2145' } },
+						{ id: 'colors', type: 'raster', source: 'colors', paint: { 'raster-fade-duration': 150 } },
+						{
+							id: 'sea',
+							type: 'color-relief',
+							source: 'heights',
+							layout: { visibility: level === 0 ? 'none' : 'visible' },
+							paint: { 'color-relief-color': seaColors(level) },
+						},
+						{
+							// The colours are lit already, except for a sea floor that has fallen dry.
+							id: 'shade',
+							type: 'hillshade',
+							source: 'shade',
+							layout: { visibility: level < 0 ? 'visible' : 'none' },
+							paint: { 'hillshade-exaggeration': 0.35, 'hillshade-illumination-direction': 315 },
+						},
+					],
+				};
+			}
+
+			function start(planets) {
+				const state = { planet: planets[0], level: 0 };
+				const requested = new URLSearchParams(location.search).get('planet');
+				if (planets.includes(requested)) state.planet = requested;
+
+				maplibregl.addProtocol('surface', loadSurface);
+				const size = Math.min(innerWidth, innerHeight);
+				const map = new maplibregl.Map({
+					container: 'map',
+					style: createStyle(state.planet, state.level),
+					center: [-40, 15],
+					// The globe's radius is 512 * 2^zoom / 2π pixels: most of the shorter side.
+					zoom: Math.log2(size) - 7.5,
+					maxZoom: 17,
+					maxPitch: 80,
+					hash: 'view',
+					attributionControl: false,
+				});
+				map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-left');
+
+				const relief = $('#relief');
+				const applyRelief = () => {
+					const exaggeration = Number(relief.value);
+					$('#relief-value').value = exaggeration === 0 ? 'flat' : `${exaggeration}×`;
+					map.setTerrain(exaggeration === 0 ? null : { source: 'surface', exaggeration });
+				};
+				map.on('style.load', applyRelief);
+				relief.addEventListener('input', applyRelief);
+
+				const select = $('#planet');
+				for (const planet of planets) {
+					const name = planet.replace(/[-_]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
+					select.add(new Option(name, planet, false, planet === state.planet));
+				}
+				select.addEventListener('change', () => {
+					state.planet = select.value;
+					const url = new URL(location.href);
+					url.searchParams.set('planet', state.planet);
+					history.replaceState(null, '', url);
+					map.setTerrain(null);
+					map.setStyle(createStyle(state.planet, state.level), { diff: false });
+				});
+
+				// Sea level
+				const slider = $('#level');
+				const showLevel = () => {
+					const { level } = state;
+					$('.water').style.setProperty('--level', (toGauge(level) + 1) / 2);
+					const text =
+						level === 0 ? 'Sea level' : `Sea ${level > 0 ? 'raised' : 'lowered'} by ${formatMeters(level)}`;
+					$('#level-value').textContent = text;
+					slider.setAttribute('aria-valuetext', text);
+					$('#reset').hidden = level === 0;
+				};
+				// While dragging, only the colours follow, which is a matter of a shader.
+				const previewLevel = () => {
+					state.level = fromGauge(Number(slider.value));
+					showLevel();
+					if (!map.getLayer('sea')) return;
+					map.setPaintProperty('sea', 'color-relief-color', seaColors(state.level));
+					map.setLayoutProperty('sea', 'visibility', state.level === 0 ? 'none' : 'visible');
+				};
+				// The terrain follows at the end, since its tiles have to be computed again.
+				const applyLevel = () => {
+					previewLevel();
+					if (!map.getLayer('shade')) return;
+					map.setLayoutProperty('shade', 'visibility', state.level < 0 ? 'visible' : 'none');
+					map.getSource('surface').setTiles(surfaceTiles(state.planet, state.level));
+					map.getSource('shade').setTiles(surfaceTiles(state.planet, state.level));
+				};
+				slider.addEventListener('input', previewLevel);
+				slider.addEventListener('change', applyLevel);
+				$('#reset').addEventListener('click', () => {
+					slider.value = 0;
+					applyLevel();
+					slider.focus();
+				});
+				for (const meters of [6000, 2000, 500, 0, -500, -2000, -6000]) {
+					const tick = document.createElement('div');
+					tick.className = 'tick';
+					tick.textContent = meters.toLocaleString('en').replace('-', '−');
+					tick.style.bottom = gaugePosition(meters);
+					$('#ticks').append(tick);
+				}
+				showLevel();
+
+				// Height under the pointer
+				const reading = $('#reading');
+				let pointer = null;
+				let latest = 0;
+				const updateReading = async () => {
+					const request = ++latest;
+					const height =
+						pointer &&
+						(await heightAt(`${state.planet}-dem`, map.unproject(pointer), map.getZoom()).catch(() => null));
+					if (request !== latest) return;
+					reading.hidden = height === null;
+					if (height === null) return;
+					const depth = state.level - height;
+					reading.textContent = `${formatMeters(depth)} ${depth > 0 ? 'deep' : 'high'}`;
+					reading.style.bottom = gaugePosition(height);
+				};
+				map.on('mousemove', ({ point }) => {
+					pointer = point;
+					updateReading();
+				});
+				map.on('mouseout', () => {
+					pointer = null;
+					updateReading();
+				});
+				map.on('moveend', updateReading);
+				slider.addEventListener('input', updateReading);
+				slider.addEventListener('change', updateReading);
+				$('#reset').addEventListener('click', updateReading);
+				select.addEventListener('change', updateReading);
+
+				$('.settings').hidden = false;
+				$('.gauge').hidden = false;
+				window.map = map;
+			}
+
+			function explain(message) {
+				const notice = $('#notice');
+				const text = document.createElement('p');
+				text.textContent = message;
+				const command = document.createElement('pre');
+				command.textContent = [
+					'versatiles serve \\',
+					"  -s '[/planet]versatiles_pipeline/examples/planet' \\",
+					'  -s frontend-dev.br.tar.gz \\',
+					"  '[planet-42,vpl](from_planet seed=42 output=rgb)' \\",
+					"  '[planet-42-dem,vpl](from_planet seed=42)'",
+				].join('\n');
+				notice.append(text, command);
+				notice.hidden = false;
+			}
+
+			if (!window.maplibregl) {
+				explain('This page needs MapLibre from a VersaTiles frontend. Serve one next to it:');
+			} else {
+				const sources = await (await fetch('/tiles/index.json')).json();
+				const planets = sources.filter((id) => sources.includes(`${id}-dem`));
+				if (planets.length > 0) start(planets);
+				else explain('This server has no planet. Serve the colours of one as NAME and its heights as NAME-dem:');
+			}
+		</script>
+	</body>
+</html>
