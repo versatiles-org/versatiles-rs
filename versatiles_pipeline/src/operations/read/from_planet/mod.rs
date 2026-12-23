@@ -5,6 +5,7 @@
 //! the sphere and the size of a pixel there. That gives the same height on
 //! both sides of a tile edge, so there are no seams.
 
+mod landforms;
 mod noise;
 mod terrain;
 
@@ -17,7 +18,7 @@ use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata, Tra
 use versatiles_core::{TileBBox, TileCompression, TileCoord, TileFormat, TileJSON, TilePyramid, TileSize, TileStream};
 use versatiles_image::DynamicImage;
 
-use self::terrain::Terrain;
+use self::{landforms::Landforms, terrain::Terrain};
 use crate::{
 	PipelineFactory,
 	operations::dem::encoding::{DemEncoding, encode_elevation, to_tile_schema},
@@ -41,8 +42,8 @@ use crate::{
 /// Every zoom level can be generated, so set the highest one when converting to
 /// a file, for example with `filter level_max=6`.
 ///
-/// Noise knows nothing about water, so there are no rivers, and valleys may end
-/// in a hollow.
+/// Gullies run down the slopes, but no water is simulated, so there are no
+/// rivers, and valleys may end in a hollow.
 struct Args {
 	/// Number that selects the planet. Defaults to `0`.
 	#[vpl(default = "0")]
@@ -53,6 +54,48 @@ struct Args {
 	/// Tile size in pixels. Defaults to `512`.
 	#[vpl(default = "512")]
 	tile_size: Option<TileSize>,
+}
+
+/// Where the pixels of a tile are on the sphere. Pixel positions are measured
+/// from the upper left corner of the tile and may lie outside of it.
+#[derive(Clone, Copy, Debug)]
+struct Projection {
+	/// Position of the tile's corner on the map, in pixels.
+	corner: (f64, f64),
+	radians_per_pixel: f64,
+}
+
+/// A row of pixels: sine and cosine of its latitude, and the size of a pixel
+/// there in planet radii.
+#[derive(Clone, Copy, Debug)]
+struct Latitude {
+	sin: f64,
+	cos: f64,
+	pixel: f64,
+}
+
+impl Projection {
+	fn new(coord: &TileCoord, tile_size: u32) -> Self {
+		let size = f64::from(tile_size);
+		Self {
+			corner: (f64::from(coord.x) * size, f64::from(coord.y) * size),
+			radians_per_pixel: 2.0 * PI / (size * f64::from(coord.level).exp2()),
+		}
+	}
+
+	fn longitude(&self, x: f64) -> f64 {
+		(self.corner.0 + x) * self.radians_per_pixel - PI
+	}
+
+	fn latitude(&self, y: f64) -> Latitude {
+		let mercator_y = PI - (self.corner.1 + y) * self.radians_per_pixel;
+		let cos = 1.0 / mercator_y.cosh();
+		Latitude {
+			sin: mercator_y.tanh(),
+			cos,
+			pixel: self.radians_per_pixel * cos,
+		}
+	}
 }
 
 /// What it takes to draw a tile.
@@ -67,23 +110,33 @@ impl Renderer {
 	/// The heights of a tile in meters, row by row.
 	fn elevations(&self, coord: &TileCoord) -> Vec<f64> {
 		let size = self.tile_size;
-		let radians_per_pixel = 2.0 * PI / (f64::from(size) * f64::from(coord.level).exp2());
-		// Angle from the left or upper edge of the map to the center of a pixel.
-		let angle =
-			|tile: u32, pixel: u32| (f64::from(tile) * f64::from(size) + f64::from(pixel) + 0.5) * radians_per_pixel;
-		let columns: Vec<(f64, f64)> = (0..size).map(|px| (angle(coord.x, px) - PI).sin_cos()).collect();
+		let projection = Projection::new(coord, size);
+		let landforms = Landforms::new(&self.terrain, &projection, size);
+		let columns: Vec<(f64, f64)> = (0..size)
+			.map(|px| projection.longitude(f64::from(px) + 0.5).sin_cos())
+			.collect();
 
 		let mut elevations = Vec::with_capacity((size * size) as usize);
 		for py in 0..size {
-			let mercator_y = PI - angle(coord.y, py);
-			let sin_lat = mercator_y.tanh();
-			let cos_lat = 1.0 / mercator_y.cosh();
-			let pixel = radians_per_pixel * cos_lat;
-			elevations.extend(columns.iter().map(|(sin_lon, cos_lon)| {
-				self
-					.terrain
-					.elevation([cos_lat * cos_lon, cos_lat * sin_lon, sin_lat], pixel)
-			}));
+			let latitude = projection.latitude(f64::from(py) + 0.5);
+			let row = landforms.row(py);
+			elevations.extend(
+				columns
+					.iter()
+					.zip(row)
+					.map(|(&(sin_lon, cos_lon), (landform, right, down))| {
+						let Latitude { sin, cos, pixel } = latitude;
+						let (east, north) = (right / pixel, -down / pixel);
+						let slope = [
+							-sin_lon * east - sin * cos_lon * north,
+							cos_lon * east - sin * sin_lon * north,
+							cos * north,
+						];
+						self
+							.terrain
+							.elevation([cos * cos_lon, cos * sin_lon, sin], pixel, landform, slope)
+					}),
+			);
 		}
 		elevations
 	}

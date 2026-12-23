@@ -413,7 +413,7 @@ from_planet seed=42 | dem_hillshade ramp=default
 
 Every zoom level can be generated, so set the highest one when converting to a file, for example with `filter level_max=6`.
 
-Noise knows nothing about water, so there are no rivers, and valleys may end in a hollow.
+Gullies run down the slopes, but no water is simulated, so there are no rivers, and valleys may end in a hollow.
 
 ### Parameters
 

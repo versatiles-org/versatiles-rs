@@ -1,6 +1,6 @@
 //! The heights of an invented planet: continents, sea floor, mountains and hills.
 
-use super::noise::{Fractal, smoothstep};
+use super::noise::{Fractal, Gullies, smoothstep};
 
 /// Bends the continents, so that they do not look like blobs.
 const WARP: [Fractal; 3] = [warp(1), warp(2), warp(3)];
@@ -14,7 +14,7 @@ const fn warp(stream: u64) -> Fractal {
 	}
 }
 
-/// Where land and sea are. All octaves, since they draw the coastline.
+/// Where land and sea are. The hills refine the coastline further.
 const CONTINENTS: Fractal = Fractal {
 	stream: 4,
 	frequency: 1.1,
@@ -70,6 +70,20 @@ const HILLINESS: Fractal = Fractal {
 	octaves: 4,
 };
 
+/// Valleys and gullies down the slopes, from 2.5 km apart down to 40 m.
+const GULLIES: Gullies = Gullies {
+	stream: 11,
+	wavelength: 4e-4,
+	strength: 1.6,
+	octaves: 7,
+};
+
+/// Pixel size, in planet radii, that separates the large forms of the terrain
+/// from its details. About 760 m, so the large forms are at least 1.5 km wide.
+pub const COARSE_PIXEL: f64 = 1.2e-4;
+
+const PLANET_RADIUS: f64 = 6_371_000.0;
+
 /// Moves the sea level against [`CONTINENTS`], for about a third of land.
 const LAND_BIAS: f64 = -0.13;
 
@@ -98,35 +112,67 @@ impl Terrain {
 		Self { seed: u64::from(seed) }
 	}
 
-	/// Height in meters at a position on the unit sphere, with only the detail
-	/// that pixels of size `pixel`, in planet radii, can show.
-	pub fn elevation(&self, position: [f64; 3], pixel: f64) -> f64 {
+	/// The large forms of the terrain at a position on the unit sphere, with only
+	/// what pixels of size `pixel`, in planet radii, can show.
+	///
+	/// Pixels smaller than [`COARSE_PIXEL`] make no difference, so at high zoom
+	/// levels the result can be interpolated between positions that far apart.
+	pub fn landform(&self, position: [f64; 3], pixel: f64) -> Landform {
 		let seed = self.seed;
+		let pixel = pixel.max(COARSE_PIXEL);
 		let warped = [0, 1, 2].map(|i| position[i] + 0.22 * WARP[i].smooth(seed, position, pixel));
 
 		let continent = CONTINENTS.smooth(seed, warped, pixel) + LAND_BIAS;
-		let base = profile(continent);
 
 		// Hills and mountains fade towards the deep sea, whose floor is covered by sediment.
 		let above_sea_floor = smoothstep((continent + 0.25) / 0.3);
 
 		let hilliness = smoothstep(HILLINESS.smooth(seed, position, pixel) + 0.5);
-		let hills = HILLS.smooth(seed, position, pixel) * (40.0 + 360.0 * hilliness) * (0.3 + 0.7 * above_sea_floor);
+		let hills = (40.0 + 360.0 * hilliness) * (0.3 + 0.7 * above_sea_floor);
 
 		let belt = smoothstep(1.0 - BELTS.smooth(seed, warped, pixel).abs() / 0.22)
 			* smoothstep(BELT_STRENGTH.smooth(seed, position, pixel) * 1.5 + 0.6)
 			* (0.25 + 0.75 * above_sea_floor);
-		let mountains = if belt > 0.0 {
+		let (mountains, crags) = if belt > 0.0 {
 			let (ridges, ruggedness) = MOUNTAINS.ridged(seed, position, pixel);
-			let crags = CRAGS.smooth(seed, position, pixel) * (6.0 + 80.0 * ruggedness);
 			// The plateau below the ridges keeps the valleys above sea level.
-			belt * (1900.0 + 3200.0 * ridges + crags)
+			(belt * (1900.0 + 3200.0 * ridges), belt * (6.0 + 50.0 * ruggedness))
 		} else {
-			0.0
+			(0.0, 0.0)
 		};
 
-		base + hills + mountains
+		Landform {
+			height: profile(continent) + hills * HILLS.smooth(seed, position, pixel) + mountains,
+			hills,
+			crags,
+		}
 	}
+
+	/// Height in meters: the large forms and the details on them.
+	///
+	/// `slope` is the gradient of the landform's height, in meters per planet
+	/// radius, pointing uphill along the surface.
+	pub fn elevation(&self, position: [f64; 3], pixel: f64, landform: Landform, slope: [f64; 3]) -> f64 {
+		if pixel >= COARSE_PIXEL * 2.0 {
+			return landform.height;
+		}
+		let seed = self.seed;
+		let hills = landform.hills * HILLS.detail(seed, position, pixel, COARSE_PIXEL);
+		let crags = landform.crags * CRAGS.smooth(seed, position, pixel);
+		let gullies = GULLIES.height(seed, position, pixel, slope.map(|v| v / PLANET_RADIUS));
+		landform.height + hills + crags + PLANET_RADIUS * gullies
+	}
+}
+
+/// The large forms of the terrain at one position.
+#[derive(Clone, Copy, Debug)]
+pub struct Landform {
+	/// Height in meters.
+	pub height: f64,
+	/// How high the hills are here, in meters. Their large ones are in `height`.
+	pub hills: f64,
+	/// How high the crags are here, in meters.
+	pub crags: f64,
 }
 
 /// Interpolates [`PROFILE`] linearly, and holds its ends.
@@ -169,7 +215,7 @@ mod tests {
 	fn planets_resemble_earth() {
 		for seed in 0..8 {
 			let terrain = Terrain::new(seed);
-			let heights: Vec<f64> = sphere(5000).map(|p| terrain.elevation(p, 1e-3)).collect();
+			let heights: Vec<f64> = sphere(5000).map(|p| terrain.landform(p, 1e-3).height).collect();
 			let land = heights.iter().filter(|h| **h > 0.0).count() as f64 / heights.len() as f64;
 			let max = heights.iter().copied().fold(f64::MIN, f64::max);
 			let min = heights.iter().copied().fold(f64::MAX, f64::min);
@@ -183,7 +229,7 @@ mod tests {
 	fn coarser_pixels_only_smooth_the_terrain() {
 		let terrain = Terrain::new(1);
 		let difference = sphere(2000)
-			.map(|p| terrain.elevation(p, 1e-4) - terrain.elevation(p, 2e-4))
+			.map(|p| terrain.landform(p, 2e-4).height - terrain.landform(p, 4e-4).height)
 			.sum::<f64>()
 			/ 2000.0;
 		assert!(difference.abs() < 5.0, "the average height moves by {difference} m");

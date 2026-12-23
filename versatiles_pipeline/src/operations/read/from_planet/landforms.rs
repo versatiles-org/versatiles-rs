@@ -1,0 +1,162 @@
+//! The large forms of the terrain for a whole tile, with their slope.
+//!
+//! At high zoom levels they change so little from pixel to pixel that computing
+//! them on a coarse grid is enough, which saves most of the noise. The grid is
+//! aligned to the tile's edges and reaches beyond them, so that two adjacent
+//! tiles interpolate the same values along their common edge.
+
+use super::{
+	Projection,
+	terrain::{COARSE_PIXEL, Landform, Terrain},
+};
+
+/// Largest distance between grid points in pixels. Divides every tile size.
+const MAX_STEP: u32 = 64;
+
+/// Height, hills and crags, as [`Landform`] has them.
+type Values = [f64; 3];
+
+pub struct Landforms {
+	/// Rows of grid points. The first point is one step outside of the tile.
+	values: Vec<Values>,
+	/// Grid points per row.
+	width: usize,
+	/// Pixels between grid points.
+	step: u32,
+	tile_size: u32,
+}
+
+impl Landforms {
+	pub fn new(terrain: &Terrain, projection: &Projection, tile_size: u32) -> Self {
+		// At least eight grid points for the finest forms, everywhere on the map.
+		let mut step = MAX_STEP;
+		while step > 1 && f64::from(step) * projection.radians_per_pixel > COARSE_PIXEL / 4.0 {
+			step /= 2;
+		}
+		let width = (tile_size / step + 3) as usize;
+		// With one point per pixel, the points are the centers of the pixels.
+		let shift = if step == 1 { 0.5 } else { 0.0 };
+		let offset = |index: usize| (index as f64 - 1.0) * f64::from(step) + shift;
+
+		let columns: Vec<(f64, f64)> = (0..width).map(|i| projection.longitude(offset(i)).sin_cos()).collect();
+		let mut values = Vec::with_capacity(width * width);
+		for j in 0..width {
+			let latitude = projection.latitude(offset(j));
+			values.extend(columns.iter().map(|(sin_lon, cos_lon)| {
+				let position = [latitude.cos * cos_lon, latitude.cos * sin_lon, latitude.sin];
+				let Landform { height, hills, crags } = terrain.landform(position, latitude.pixel);
+				[height, hills, crags]
+			}));
+		}
+		Self {
+			values,
+			width,
+			step,
+			tile_size,
+		}
+	}
+
+	/// For every pixel of row `py`, the landform and the change of its height
+	/// from one pixel to the next, to the right and down.
+	pub fn row(&self, py: u32) -> Vec<(Landform, f64, f64)> {
+		let step = f64::from(self.step);
+		let (j, weights, slopes) = self.taps(py);
+		let column = |i: usize, taps: &[f64; 4]| -> Values {
+			let mut sum = [0.0; 3];
+			for (k, weight) in taps.iter().enumerate() {
+				let value = &self.values[(j + k) * self.width + i];
+				for n in 0..3 {
+					sum[n] += value[n] * weight;
+				}
+			}
+			sum
+		};
+		let columns: Vec<(Values, f64)> = (0..self.width)
+			.map(|i| (column(i, &weights), column(i, &slopes)[0]))
+			.collect();
+
+		(0..self.tile_size)
+			.map(|px| {
+				let (i, weights, slopes) = self.taps(px);
+				let mut sum = [0.0; 3];
+				let (mut right, mut down) = (0.0, 0.0);
+				for k in 0..4 {
+					// With one point per pixel, the last tap has no point and no weight.
+					let Some((value, slope)) = columns.get(i + k) else {
+						continue;
+					};
+					for n in 0..3 {
+						sum[n] += value[n] * weights[k];
+					}
+					right += value[0] * slopes[k];
+					down += slope * weights[k];
+				}
+				let landform = Landform {
+					height: sum[0],
+					hills: sum[1].max(0.0),
+					crags: sum[2].max(0.0),
+				};
+				(landform, right / step, down / step)
+			})
+			.collect()
+	}
+
+	/// For a pixel, the first of the four grid points around it, their weights
+	/// in a cubic B-spline, and in the derivative of that spline.
+	///
+	/// A B-spline smooths the values slightly, but its slope changes smoothly from
+	/// one grid cell to the next. The gullies follow that slope, and with a spline
+	/// through the values itself they would bend at every line of the grid.
+	fn taps(&self, pixel: u32) -> (usize, [f64; 4], [f64; 4]) {
+		if self.step == 1 {
+			return (pixel as usize, [0.0, 1.0, 0.0, 0.0], [-0.5, 0.0, 0.5, 0.0]);
+		}
+		let t = (f64::from(pixel % self.step) + 0.5) / f64::from(self.step);
+		let (t2, t3, rest) = (t * t, t * t * t, 1.0 - t);
+		(
+			(pixel / self.step) as usize,
+			[
+				rest * rest * rest / 6.0,
+				(3.0 * t3 - 6.0 * t2 + 4.0) / 6.0,
+				(-3.0 * t3 + 3.0 * t2 + 3.0 * t + 1.0) / 6.0,
+				t3 / 6.0,
+			],
+			[
+				-rest * rest / 2.0,
+				(3.0 * t2 - 4.0 * t) / 2.0,
+				(-3.0 * t2 + 2.0 * t + 1.0) / 2.0,
+				t2 / 2.0,
+			],
+		)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use versatiles_core::TileCoord;
+
+	use super::*;
+
+	/// What the grid gives is what the terrain is, at every distance between points.
+	#[test]
+	fn interpolation_is_close_to_the_terrain() {
+		let terrain = Terrain::new(1);
+		for (level, step) in [(8, 1), (11, 2), (12, 4), (15, 32)] {
+			let scale = 1 << (level - 8);
+			let coord = TileCoord::new(level, 85 * scale, 113 * scale).unwrap();
+			let projection = Projection::new(&coord, 256);
+			let landforms = Landforms::new(&terrain, &projection, 256);
+			assert_eq!(landforms.step, step, "at level {level}");
+			for py in [0, 77, 255] {
+				let latitude = projection.latitude(f64::from(py) + 0.5);
+				for (px, (landform, ..)) in landforms.row(py).into_iter().enumerate() {
+					let (sin_lon, cos_lon) = projection.longitude(px as f64 + 0.5).sin_cos();
+					let position = [latitude.cos * cos_lon, latitude.cos * sin_lon, latitude.sin];
+					let exact = terrain.landform(position, latitude.pixel).height;
+					let error = (landform.height - exact).abs();
+					assert!(error < 10.0, "{error} m off at level {level}, pixel {px}, {py}");
+				}
+			}
+		}
+	}
+}

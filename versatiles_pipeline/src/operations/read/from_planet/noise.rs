@@ -6,6 +6,8 @@
 //! The positions are `f64`: on a unit sphere, `f32` resolves only about half a
 //! meter of an Earth-sized planet, which shows as steps at high zoom levels.
 
+use std::f64::consts::TAU;
+
 /// The mean of [`ridge`] over all positions, measured. Subtracting it keeps the
 /// average height the same whether or not an octave is fine enough to be left out.
 const RIDGE_MEAN: f64 = 0.52;
@@ -56,23 +58,138 @@ impl Fractal {
 		(sum, weight)
 	}
 
+	/// The part of [`smooth`](Self::smooth) that pixels of size `pixel` can show,
+	/// but those of size `coarse` cannot.
+	pub fn detail(&self, seed: u64, position: [f64; 3], pixel: f64, coarse: f64) -> f64 {
+		let mut sum = 0.0;
+		let mut frequency = self.frequency;
+		let mut position = position.map(|v| v * frequency);
+		let mut amplitude = 1.0;
+		for octave in 0..self.octaves {
+			let visible = visibility(1.0 / frequency, pixel);
+			if visible <= 0.0 {
+				break;
+			}
+			let share = visible - visibility(1.0 / frequency, coarse);
+			if share > 0.0 {
+				sum += noise(self.octave_seed(seed, octave), position) * amplitude * share;
+			}
+			position = rotate(position).map(|v| v * 2.0);
+			frequency *= 2.0;
+			amplitude *= self.gain;
+		}
+		sum
+	}
+
+	fn octave_seed(&self, seed: u64, octave: u32) -> u64 {
+		mix(seed ^ mix((self.stream << 32) | u64::from(octave)))
+	}
+
 	/// Calls `add` with the noise value and the visibility, in 0..=1, of every
 	/// octave that pixels of size `pixel` can show.
 	fn each_octave(&self, seed: u64, position: [f64; 3], pixel: f64, mut add: impl FnMut(f64, f64)) {
 		let mut position = position.map(|v| v * self.frequency);
 		let mut wavelength = 1.0 / self.frequency;
 		for octave in 0..self.octaves {
-			// From invisible at 2 pixels per wavelength to complete at 4.
-			let visibility = smoothstep((wavelength / pixel).log2() - 1.0);
+			let visibility = visibility(wavelength, pixel);
 			if visibility <= 0.0 {
 				break;
 			}
-			let seed = mix(seed ^ mix((self.stream << 32) | u64::from(octave)));
-			add(noise(seed, position), visibility);
+			add(noise(self.octave_seed(seed, octave), position), visibility);
 			position = rotate(position).map(|v| v * 2.0);
 			wavelength *= 0.5;
 		}
 	}
+}
+
+/// Gullies that run down a slope, each octave branching off the one before.
+///
+/// This stands in for erosion, which is a process no tile could compute alone:
+/// water has shaped terrain so that its small forms follow its large ones.
+#[derive(Clone, Copy, Debug)]
+pub struct Gullies {
+	/// Tells them apart from the fractals of the planet.
+	pub stream: u64,
+	/// Distance between the gullies of the first octave, in planet radii.
+	pub wavelength: f64,
+	/// How steep the sides of a gully are, relative to the slope it runs down.
+	pub strength: f64,
+	/// Upper limit of the number of octaves.
+	pub octaves: u32,
+}
+
+impl Gullies {
+	/// Height to add at a position on the unit sphere, in planet radii, around zero.
+	///
+	/// `slope` is the gradient of the terrain there, pointing uphill along the
+	/// surface. It must not depend on `pixel`, or the gullies would turn from
+	/// one zoom level to the next.
+	pub fn height(&self, seed: u64, position: [f64; 3], pixel: f64, mut slope: [f64; 3]) -> f64 {
+		let mut sum = 0.0;
+		let mut wavelength = self.wavelength;
+		for octave in 0..self.octaves {
+			let visibility = visibility(wavelength, pixel);
+			let steepness = dot(slope, slope).sqrt();
+			if visibility <= 0.0 || steepness < 1e-6 {
+				break;
+			}
+			// Shorter than 1 on gentle slopes, which widens the gullies there. A unit
+			// vector would turn abruptly around every summit and hollow, and draw a star.
+			let across = cross(position, slope).map(|v| v / (steepness + GENTLE));
+			let seed = mix(seed ^ mix((self.stream << 32) | u64::from(octave)));
+			let (sin, cos) = stripes(seed, position.map(|v| v / (wavelength * CELL)), across);
+			// Water cuts steep terrain deeper, but not without limit.
+			let side = self.strength * steepness / (1.0 + steepness);
+			sum += side * wavelength / TAU * cos * visibility;
+			slope = [0, 1, 2].map(|i| slope[i] - across[i] * side * sin);
+			wavelength *= 0.5;
+		}
+		sum
+	}
+}
+
+/// Size of a noise cell of [`stripes`] in wavelengths, about how long a gully is.
+const CELL: f64 = 1.6;
+
+/// Below about this slope, gullies become wider and lose their direction.
+const GENTLE: f64 = 0.04;
+
+/// Sine and cosine of waves that proceed along the vector `across`, with
+/// [`CELL`] waves per cell if its length is 1. Their phase is random and changes from cell to cell.
+fn stripes(seed: u64, position: [f64; 3], across: [f64; 3]) -> (f64, f64) {
+	let (cell, near) = split(position);
+	let ease = near.map(fade);
+	let mut sum = (0.0, 0.0);
+	for corner in 0..8u8 {
+		let offset = [corner & 1, (corner >> 1) & 1, corner >> 2];
+		let weight: f64 = (0..3)
+			.map(|i| if offset[i] == 1 { ease[i] } else { 1.0 - ease[i] })
+			.product();
+		let distance = dot([0, 1, 2].map(|i| near[i] - f64::from(offset[i])), across);
+		let phase = (hash_corner(seed, cell, offset) >> 32) as f64 / f64::from(u32::MAX);
+		let (sin, cos) = ((distance * CELL + phase) * TAU).sin_cos();
+		sum.0 += weight * sin;
+		sum.1 += weight * cos;
+	}
+	sum
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+	a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+	[
+		a[1] * b[2] - a[2] * b[1],
+		a[2] * b[0] - a[0] * b[2],
+		a[0] * b[1] - a[1] * b[0],
+	]
+}
+
+/// How much of a wave pixels of size `pixel` show: from nothing at 2 pixels per
+/// wavelength to all of it at 4.
+fn visibility(wavelength: f64, pixel: f64) -> f64 {
+	smoothstep((wavelength / pixel).log2() - 1.0)
 }
 
 /// A cubic ease from 0 at `t <= 0` to 1 at `t >= 1`.
@@ -105,25 +222,41 @@ fn mix(value: u64) -> u64 {
 	value ^ (value >> 31)
 }
 
-/// Perlin's gradient noise: smooth, about -1..=1, zero at every lattice point.
-fn noise(seed: u64, position: [f64; 3]) -> f64 {
+/// The lattice cell a position is in, and where in that cell it is.
+fn split(position: [f64; 3]) -> ([u64; 3], [f64; 3]) {
 	let floor = position.map(f64::floor);
-	let near = [0, 1, 2].map(|i| position[i] - floor[i]);
 	#[expect(
 		clippy::cast_possible_truncation,
 		clippy::cast_sign_loss,
 		reason = "a lattice index far below 2^63; its sign bits are only hashed"
 	)]
 	let cell = floor.map(|v| v as i64 as u64);
-	let [u, v, w] = near.map(|t| t * t * t * (t * (t * 6.0 - 15.0) + 10.0));
+	(cell, [0, 1, 2].map(|i| position[i] - floor[i]))
+}
 
+/// Random bits for the corner of a cell at `offset`.
+fn hash_corner(seed: u64, cell: [u64; 3], offset: [u8; 3]) -> u64 {
+	let [x, y, z] = [0, 1, 2].map(|i| cell[i].wrapping_add(u64::from(offset[i])));
+	mix(
+		seed
+			^ x.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+			^ y.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
+			^ z.wrapping_mul(0x1656_67b1_9e37_79f9),
+	)
+}
+
+/// The ease of Perlin's noise, whose first two derivatives are 0 at both ends.
+fn fade(t: f64) -> f64 {
+	t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
+}
+
+/// Perlin's gradient noise: smooth, about -1..=1, zero at every lattice point.
+fn noise(seed: u64, position: [f64; 3]) -> f64 {
+	let (cell, near) = split(position);
+	let [u, v, w] = near.map(fade);
 	let corner = |dx: u8, dy: u8, dz: u8| {
-		let hash = seed
-			^ cell[0].wrapping_add(u64::from(dx)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
-			^ cell[1].wrapping_add(u64::from(dy)).wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
-			^ cell[2].wrapping_add(u64::from(dz)).wrapping_mul(0x1656_67b1_9e37_79f9);
 		gradient(
-			mix(hash),
+			hash_corner(seed, cell, [dx, dy, dz]),
 			near[0] - f64::from(dx),
 			near[1] - f64::from(dy),
 			near[2] - f64::from(dz),
@@ -190,6 +323,40 @@ mod tests {
 	fn ridge_mean_is_the_mean_of_ridges() {
 		let mean = positions().map(|p| ridge(noise(7, p))).sum::<f64>() / 20_000.0;
 		assert!((mean - RIDGE_MEAN).abs() < 0.02, "mean {mean}");
+	}
+
+	#[test]
+	fn smooth_noise_is_its_coarse_part_and_its_detail() {
+		let fractal = Fractal {
+			stream: 1,
+			frequency: 1.0,
+			gain: 0.5,
+			octaves: 30,
+		};
+		for p in positions().take(100) {
+			let whole = fractal.smooth(7, p, 1e-3);
+			let parts = fractal.smooth(7, p, 2.3e-2) + fractal.detail(7, p, 1e-3, 2.3e-2);
+			assert!((whole - parts).abs() < 1e-9, "{whole} is not {parts}");
+		}
+	}
+
+	#[test]
+	fn gullies_run_downhill_and_leave_flat_ground_alone() {
+		let gullies = Gullies {
+			stream: 1,
+			wavelength: 1e-3,
+			strength: 1.0,
+			octaves: 1,
+		};
+		let (mut along, mut across) = (0.0, 0.0);
+		for i in 0..2000 {
+			let y = f64::from(i) * 7.3e-3;
+			let height = |dy: f64, dz: f64| gullies.height(7, [1.0, y + dy, dz], 1e-6, [0.0, 0.0, 0.5]);
+			along += (height(0.0, 1e-4) - height(0.0, 0.0)).abs();
+			across += (height(1e-4, 0.0) - height(0.0, 0.0)).abs();
+		}
+		assert!(across > 1.5 * along, "{across} across the slope, {along} along it");
+		assert!(gullies.height(7, [1.0, 0.0, 0.0], 1e-6, [0.0; 3]).abs() < 1e-12);
 	}
 
 	#[test]
