@@ -628,7 +628,7 @@ mod tests {
 		let mut rivers: Vec<_> = drainage
 			.rivers
 			.iter()
-			.filter(|(_, node)| node.down.is_some_and(|down| drainage.rivers[&down].down.is_none()))
+			.filter(|(_, node)| node.mouth.is_some())
 			.collect();
 		rivers.sort_by_key(|(id, _)| **id);
 		let (mut sea, mut raised) = (0, 0);

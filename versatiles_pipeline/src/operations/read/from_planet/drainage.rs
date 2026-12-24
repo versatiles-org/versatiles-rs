@@ -10,7 +10,13 @@ use std::{
 	thread,
 };
 
-use super::{globe::Globe, noise::random, surface, terrain::Terrain};
+use super::{
+	globe::{Globe, normalize},
+	noise::random,
+	surface,
+	terrain::{COARSE_PIXEL, Terrain},
+	water::unbend,
+};
 
 /// Cells along the edge of a cube face, about 10 km each. Twice as many need four
 /// times the memory and the time.
@@ -42,7 +48,11 @@ const FALL: f32 = 0.1;
 
 /// Height of a river where it ends, in meters. Below the sea, so that it widens
 /// into a bay.
-const MOUTH: f32 = -8.0;
+pub const MOUTH: f32 = -8.0;
+
+/// Height of the ground in meters where a river has reached the sea, and not just a
+/// puddle at the beach.
+const SEA: f64 = -12.0;
 
 const NONE: u32 = u32::MAX;
 
@@ -54,8 +64,10 @@ pub struct Node {
 	pub level: f32,
 	/// Runoff of all the land upstream, in cells full of rain.
 	pub runoff: f32,
-	/// The cell the water flows to, unless this is the sea.
+	/// The cell the water flows to, unless that is the sea.
 	pub down: Option<u32>,
+	/// Where the river ends, if it flows into the sea from here.
+	pub mouth: Option<[f32; 3]>,
 	/// The cells with a river that flow into this one.
 	pub up: Vec<u32>,
 }
@@ -89,8 +101,146 @@ impl Drainage {
 		let cells = survey(terrain, globe);
 		let mut flood = Flood::new(terrain.seed, globe, &cells);
 		flood.join(globe, &cells);
-		flood.drain(terrain.seed, globe, &cells)
+		let mut drainage = flood.drain(terrain.seed, globe, &cells);
+		drainage.end_at_the_sea(terrain, &flood);
+		drainage
 	}
+}
+
+impl Drainage {
+	/// Lets every river end at the first place where it meets the sea.
+	///
+	/// The flood only knows the lowest place of every cell. The way between two of
+	/// them may lead through a bay, and across a headland behind it.
+	#[expect(clippy::cast_possible_truncation, reason = "exact to half a meter")]
+	fn end_at_the_sea(&mut self, terrain: &Terrain, flood: &Flood) {
+		let is_sea = |id: u32| flood.down[id as usize] == NONE;
+		for &id in flood.order.iter().rev() {
+			let Some(node) = self.rivers.get(&id) else { continue };
+			let Some(down) = node.down else { continue };
+			// Any other water below sea level is a hollow inside of the land.
+			let mut around = self.globe.neighbors(id).into_iter().chain(self.globe.neighbors(down));
+			if self.lakes.contains_key(&id) || self.lakes.contains_key(&down) || !around.any(is_sea) {
+				continue;
+			}
+			let mouth = self
+				.way(node, down)
+				.find(|place| is_open_sea(terrain, self.globe, *place))
+				.or_else(|| {
+					// On to the closest place in the cell of the sea.
+					let distance = |place: &[f32; 3]| -> f32 { (0..3).map(|i| (place[i] - node.position[i]).powi(2)).sum() };
+					(0..25u8)
+						.filter(|_| is_sea(down))
+						.map(|i| (f64::from(i % 5) / 4.0, f64::from(i / 5) / 4.0))
+						.map(|inside| self.globe.position(down, inside).map(|v| v as f32))
+						.filter(|place| is_open_sea(terrain, self.globe, *place))
+						.min_by(|a, b| distance(a).total_cmp(&distance(b)))
+				});
+			if mouth.is_some() {
+				self.end(id, mouth);
+			}
+		}
+		// What flows into a cell of the sea, but met none on its way, ends there.
+		for &id in flood.order.iter().filter(|id| is_sea(flood.down[**id as usize])) {
+			if let Some(down) = self.rivers.get(&id).and_then(|node| node.down) {
+				self.end(id, Some(self.rivers[&down].position));
+			}
+		}
+	}
+
+	/// Places on the way of a river from a node to the next one.
+	fn way(&self, node: &Node, down: u32) -> impl Iterator<Item = [f32; 3]> + use<> {
+		const STEPS: u8 = 16;
+		// The lowest place of a cell of the sea may still be at the beach, since the
+		// flood saw it less clearly. Then the river goes on a bit.
+		let last = if self.rivers[&down].down.is_none() && self.rivers[&down].mouth.is_none() {
+			STEPS + STEPS / 4
+		} else {
+			STEPS
+		};
+		let here = node.position;
+		let next = self.rivers[&down].position;
+		let above = node
+			.up
+			.iter()
+			.map(|up| &self.rivers[up])
+			.max_by(|a, b| a.runoff.total_cmp(&b.runoff))
+			.map_or(here, |up| up.position);
+		(1..=last).map(move |step| {
+			let t = f32::from(step) / f32::from(STEPS);
+			// In the first half, it still bends at the node.
+			let bend = (0.5 - t).max(0.0).powi(2) / 2.0;
+			[0, 1, 2].map(|i| here[i] + t * (next[i] - here[i]) + bend * (above[i] + next[i] - 2.0 * here[i]))
+		})
+	}
+
+	/// Ends a river behind a node, and removes what is left of it without its water.
+	fn end(&mut self, id: u32, mouth: Option<[f32; 3]>) {
+		let Some(node) = self.rivers.get_mut(&id) else { return };
+		node.mouth = mouth;
+		let mut lost = node.runoff;
+		let mut above = id;
+		let mut next = node.down.take();
+		while let Some(id) = next {
+			let Some(node) = self.rivers.get_mut(&id) else { return };
+			node.up.retain(|up| *up != above);
+			node.runoff -= lost;
+			next = node.down;
+			let is_sea = next.is_none() && node.mouth.is_none();
+			if node.up.is_empty() && (is_sea || node.runoff < SOURCE) {
+				lost += node.runoff;
+				self.rivers.remove(&id);
+				above = id;
+			} else {
+				above = NONE;
+			}
+		}
+	}
+}
+
+/// Whether a river that comes to this place has reached the sea, and not just a
+/// hollow behind the beach.
+fn is_open_sea(terrain: &Terrain, globe: Globe, place: [f32; 3]) -> bool {
+	let middle = unbend(terrain.seed, place.map(f64::from), COARSE_PIXEL);
+	let height = |position| terrain.landform(position, COARSE_PIXEL).height;
+	if height(middle) >= SEA {
+		return false;
+	}
+	// Follow the water in steps of an eighth of a cell, until it is half a cell away.
+	let step = globe.cell_width() / 8.0;
+	let [x, y, z] = middle;
+	let east = normalize(if z.abs() < 0.9 { [-y, x, 0.0] } else { [0.0, -z, y] });
+	let north = [
+		y * east[2] - z * east[1],
+		z * east[0] - x * east[2],
+		x * east[1] - y * east[0],
+	];
+	let mut seen = vec![(0i32, 0i32)];
+	let mut next = seen.clone();
+	while let Some((column, row)) = next.pop() {
+		if column * column + row * row >= 16 {
+			return true;
+		}
+		for place in [
+			(column + 1, row),
+			(column - 1, row),
+			(column, row + 1),
+			(column, row - 1),
+		] {
+			if seen.contains(&place) {
+				continue;
+			}
+			seen.push(place);
+			let (right, up) = (f64::from(place.0) * step, f64::from(place.1) * step);
+			if height(normalize(
+				[0, 1, 2].map(|i| middle[i] + right * east[i] + up * north[i]),
+			)) < 0.0
+			{
+				next.push(place);
+			}
+		}
+	}
+	false
 }
 
 /// Looks at the terrain in every cell, on all processors.
@@ -335,6 +485,7 @@ impl Flood {
 			level,
 			runoff: runoff[id as usize],
 			down,
+			mouth: None,
 			up: Vec::new(),
 		};
 		let mut rivers: HashMap<u32, Node> = HashMap::new();
@@ -346,10 +497,6 @@ impl Flood {
 			rivers.insert(id, node(id, level[id as usize], Some(down)));
 			let below = rivers.entry(down).or_insert_with(|| node(down, MOUTH, None));
 			below.up.push(id);
-			if below.down.is_none() {
-				// The sea collects many rivers, but this one is no wider for it.
-				below.runoff = below.runoff.min(runoff[id as usize]);
-			}
 		}
 		rivers.shrink_to_fit();
 		lakes.shrink_to_fit();
@@ -431,13 +578,11 @@ mod tests {
 		let drainage = drainage();
 		assert!(drainage.rivers.len() > 500, "{} rivers", drainage.rivers.len());
 		for (id, node) in &drainage.rivers {
-			let Some(down) = node.down else {
-				assert!(node.level < 0.0);
-				continue;
-			};
+			assert_eq!(node.down.is_none(), node.mouth.is_some());
+			let Some(down) = node.down else { continue };
 			let below = &drainage.rivers[&down];
 			assert!(below.level <= node.level, "the river rises behind cell {id}");
-			assert!(below.down.is_none() || below.runoff > node.runoff);
+			assert!(below.runoff > node.runoff);
 			assert!(below.up.contains(id));
 		}
 	}
@@ -461,6 +606,36 @@ mod tests {
 		}
 		let share = f64::from(apart) / f64::from(all);
 		assert!(share < 0.05, "{share} of the rivers pass by a larger one");
+	}
+
+	/// The way of a river may cross a bay, and a headland behind it.
+	#[test]
+	fn rivers_end_where_they_meet_the_sea() {
+		let terrain = Terrain::new(42);
+		let drainage = Drainage::new(&terrain, 128);
+		let height = |place: [f32; 3]| {
+			let position = unbend(terrain.seed, place.map(f64::from), COARSE_PIXEL);
+			terrain.landform(position, COARSE_PIXEL).height
+		};
+		let (mut mouths, mut dry, mut wet) = (0, 0, 0);
+		for node in drainage.rivers.values() {
+			let Some(mouth) = node.mouth else { continue };
+			mouths += 1;
+			dry += u32::from(height(mouth) > 0.0);
+			// Between the last node and the mouth, there is only land.
+			for step in 10..15u8 {
+				let t = f32::from(step) / 16.0;
+				let place = [0, 1, 2].map(|i| node.position[i] + t * (mouth[i] - node.position[i]));
+				wet += u32::from(is_open_sea(&terrain, drainage.globe, place));
+			}
+		}
+		assert!(mouths > 100 && dry * 7 < mouths, "{dry} of {mouths} mouths are on land");
+		// Not none, since a small bay may be between two of the places that were tried.
+		let places = 5 * mouths;
+		assert!(
+			wet * 10 < places,
+			"{wet} of {places} places before a mouth are in the sea"
+		);
 	}
 
 	#[test]

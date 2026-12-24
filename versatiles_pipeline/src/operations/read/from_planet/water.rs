@@ -7,7 +7,7 @@ use std::{
 };
 
 use super::{
-	drainage::{Drainage, GRID_SIZE, Node},
+	drainage::{Drainage, GRID_SIZE, MOUTH, Node},
 	globe::normalize,
 	noise::{Fractal, smoothstep},
 	surface::frost,
@@ -27,6 +27,13 @@ const fn bend(stream: u64) -> Fractal {
 		gain: 0.45,
 		octaves: 7,
 	}
+}
+
+/// Where [`BENDS`] move the position from that they move to `bent`.
+pub fn unbend(seed: u64, bent: [f64; 3], pixel: f64) -> [f64; 3] {
+	(0..4).fold(bent, |position, _| {
+		normalize([0, 1, 2].map(|i| bent[i] - BEND * BENDS[i].smooth(seed, position, pixel)))
+	})
 }
 
 /// Coves and headlands of the lakes, from 4 km down to 15 m.
@@ -289,7 +296,10 @@ impl<'a> WaterFinder<'a> {
 			surface.height += (shaped - surface.height) * (1.0 - landform.buried);
 		}
 		if let Some((share, valley)) = channel {
-			let level = valley.level.min(surface.height);
+			// Close to sea level, its bed is below the sea. If it was level with it, tiny
+			// differences would decide what is land.
+			let bed = valley.level - 1.0 + smoothstep(valley.level / 0.3);
+			let level = bed.min(surface.height);
 			surface.height += (level - surface.height) * share;
 			// Where the river is below the sea, there is the sea.
 			if valley.level > 0.0 {
@@ -297,7 +307,7 @@ impl<'a> WaterFinder<'a> {
 				// Its water mixes with that of a lake or the sea it flows into.
 				// Where they meet, both have the colour of shallow water.
 				let lake = lake.map_or(0.0, |(share, _)| smoothstep(share / SHORE));
-				let sea = 1.0 - smoothstep(valley.level / 2.0);
+				let sea = 1.0 - smoothstep(valley.level / 4.0);
 				surface.water.still = lake.max(sea);
 				surface.water.depth = if lake > sea { MURKY } else { 0.0 };
 			}
@@ -370,9 +380,15 @@ fn curves(drainage: &Drainage, id: u32, mut draw: impl FnMut(Piece)) {
 		width: from.width,
 		..from.towards(&to, 0.5)
 	};
-	let end = node
-		.down
-		.map_or(here, |down| halfway(here, point(&drainage.rivers[&down])));
+	let end = match (node.down, node.mouth) {
+		(Some(down), _) => halfway(here, point(&drainage.rivers[&down])),
+		(None, Some(mouth)) => Point {
+			position: mouth.map(f64::from),
+			level: f64::from(MOUTH),
+			..here
+		},
+		(None, None) => here,
+	};
 	if node.up.is_empty() {
 		let spring = Point {
 			width: 0.15 * here.width,
@@ -404,11 +420,7 @@ fn curves(drainage: &Drainage, id: u32, mut draw: impl FnMut(Piece)) {
 		};
 		let meeting = Point {
 			width: start.width,
-			..if node.down.is_some() {
-				course([0.5, 0.5, 0.75, 0.62][index % 4])
-			} else {
-				here
-			}
+			..course([0.5, 0.5, 0.75, 0.62][index % 4])
 		};
 		let bend = start.towards(&here, 0.5);
 		let mut last = start;
@@ -513,9 +525,6 @@ impl Valley {
 	/// form `landform`. Gullies are never deeper than the river, since no water could
 	/// have carved that, and both get smaller towards the bottom of the valley.
 	fn erode(&self, landform: f64, ground: f64, reach: f64) -> f64 {
-		if self.level <= 0.0 {
-			return ground;
-		}
 		let detail = ground - landform;
 		let above = landform - self.level;
 		let limit = if detail < 0.0 {
@@ -524,7 +533,16 @@ impl Valley {
 			above.max(0.0) + 1.0
 		};
 		let limited = landform + detail.signum() * limit * (1.0 - (-detail.abs() / limit).exp());
-		let strength = 1.0 - smoothstep((self.distance / reach - 0.6) / 0.4);
+		// Less and less towards the sea, or there would be a cliff where the level of
+		// the valley reaches that of the sea.
+		let by_level = smoothstep(self.level / 8.0);
+		// But gullies in the land beside the mouth are still not deeper than the river.
+		let by_level = if detail < 0.0 {
+			by_level.max(smoothstep(above / 3.0))
+		} else {
+			by_level
+		};
+		let strength = (1.0 - smoothstep((self.distance / reach - 0.6) / 0.4)) * by_level;
 		ground + (limited - ground) * strength
 	}
 
@@ -606,6 +624,22 @@ mod tests {
 					(far - ground).abs() < 1.0,
 					"{ground} m became {far} m far from the lake"
 				);
+			}
+		}
+	}
+
+	#[test]
+	fn valleys_have_no_cliff_at_sea_level() {
+		let valley = |level: f64| Valley {
+			distance: 1e-4,
+			level,
+			width: 1e-5,
+		};
+		for (landform, ground) in [(5.0, 45.0), (30.0, 5.0), (2.0, -20.0)] {
+			for i in -20..200 {
+				let level = f64::from(i) / 10.0;
+				let step = valley(level + 0.1).erode(landform, ground, 1e-3) - valley(level).erode(landform, ground, 1e-3);
+				assert!(step.abs() < 1.2, "a step of {step} m at a level of {level} m");
 			}
 		}
 	}
