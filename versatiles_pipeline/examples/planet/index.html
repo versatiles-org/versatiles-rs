@@ -82,17 +82,6 @@
 				font-size: 16px;
 			}
 
-			.relief {
-				display: flex;
-				align-items: center;
-				gap: 10px;
-			}
-
-			.relief input {
-				width: 110px;
-				accent-color: var(--sand);
-			}
-
 			.gauge {
 				--height: min(74vh, 640px);
 				position: fixed;
@@ -250,11 +239,6 @@
 
 		<form class="settings" hidden>
 			<select id="planet" aria-label="Planet"></select>
-			<label class="relief">
-				Relief
-				<input id="relief" type="range" min="0" max="10" step="0.5" value="3" />
-				<output id="relief-value" for="relief"></output>
-			</label>
 		</form>
 
 		<div class="gauge" hidden>
@@ -452,14 +436,7 @@
 				map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-left');
 				map.addControl(new maplibregl.ScaleControl({ maxWidth: 140 }), 'bottom-left');
 
-				const relief = $('#relief');
-				const applyRelief = () => {
-					const exaggeration = Number(relief.value);
-					$('#relief-value').value = exaggeration === 0 ? 'flat' : `${exaggeration}×`;
-					map.setTerrain(exaggeration === 0 ? null : { source: 'surface', exaggeration });
-				};
-				map.on('style.load', applyRelief);
-				relief.addEventListener('input', applyRelief);
+				map.on('style.load', () => map.setTerrain({ source: 'surface' }));
 
 				const select = $('#planet');
 				for (const planet of planets) {
