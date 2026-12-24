@@ -18,7 +18,7 @@ const MAX_STEP: u32 = 64;
 
 /// The fields of a [`Landform`], in their order.
 type Values = [f64; FIELDS];
-const FIELDS: usize = 7;
+const FIELDS: usize = 8;
 
 /// Grid points outside of the tile on every side. Enough to interpolate the
 /// pixels right next to the tile as well.
@@ -64,6 +64,7 @@ impl Landforms {
 					landform.rain_shadow,
 					landform.cut,
 					landform.buried,
+					landform.drowned,
 				]
 			}));
 		}
@@ -111,6 +112,7 @@ impl Landforms {
 					rain_shadow: sum[4],
 					cut: sum[5],
 					buried: sum[6].clamp(0.0, 1.0),
+					drowned: sum[7].clamp(0.0, 1.0),
 				};
 				(landform, right / step, down / step)
 			})

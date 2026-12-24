@@ -40,6 +40,9 @@ const COVES: Fractal = Fractal {
 /// How far a valley reaches from its river, in cells.
 const REACH: f64 = 0.8;
 
+/// Lakes are less clear than the sea, so they look deeper by this many meters.
+const MURKY: f64 = 8.0;
+
 /// Straight pieces a curve of a river is drawn with.
 const PIECES: u32 = 14;
 
@@ -75,7 +78,7 @@ pub struct Surface {
 pub struct Water {
 	/// How much of the pixel is water, in 0..=1.
 	pub share: f64,
-	/// Depth of the water in meters.
+	/// Depth in meters that the still part of the water has the colour of.
 	pub depth: f64,
 	/// From 0 for a river to 1 for a lake or the sea.
 	pub still: f64,
@@ -181,6 +184,10 @@ impl<'a> WaterFinder<'a> {
 		let Some(Nearby { around, lake, bent }) = self.find(position, pixel.max(COARSE_PIXEL)) else {
 			return;
 		};
+		// Whoever looked for the way of the river saw one point per cell, so it may
+		// lead through a bay. There it ends in the sea, instead of on a dam.
+		let in_lake = lake.map_or(0.0, |(share, _)| smoothstep(share / 0.2));
+		landform.drowned = smoothstep(-landform.height / 25.0) * (1.0 - in_lake);
 		if let Some((share, level)) = lake {
 			landform.height = shore(landform.height, share, level, 1.0);
 		}
@@ -191,11 +198,11 @@ impl<'a> WaterFinder<'a> {
 			return;
 		}
 		let steepness = steepness(landform);
-		// Rivers do not build banks across a lake.
-		let flooded = 300.0 * lake.map_or(0.0, |(share, _)| smoothstep((share - 0.25) / 0.2));
+		// Rivers do not build banks across a lake or the sea.
+		let flooded = 300.0 * lake.map_or(0.0, |(share, _)| smoothstep((share - 0.25) / 0.2)) + 1000.0 * landform.drowned;
 		let (mut lower, mut upper) = (f64::MIN, f64::MAX);
 		let mut nearest = f64::MAX;
-		for valley in around.valleys(bent, reach) {
+		for valley in around.valleys(bent, reach, landform.drowned) {
 			let side = valley.side(reach);
 			lower = lower.max(valley.floor() - 0.08 * side - flooded);
 			let limit = valley.level + 2.0 + steepness * side;
@@ -225,18 +232,19 @@ impl<'a> WaterFinder<'a> {
 		let Some(Nearby { around, lake, bent }) = self.find(position, pixel) else {
 			return surface;
 		};
-		if let Some((share, level)) = lake {
-			surface.height = shore(ground, share, level, 1.7);
-			if share > SHORE {
-				surface.water = Water {
-					share: 1.0,
-					depth: level - surface.height,
-					still: 1.0,
-					green: 0.0,
-				};
-				surface.height = level;
-				return surface;
-			}
+		let sloped = |ground| lake.map_or(ground, |(share, level)| shore(ground, share, level, 1.7));
+		surface.height = sloped(ground);
+		if let Some((share, level)) = lake
+			&& share > SHORE
+		{
+			surface.water = Water {
+				share: 1.0,
+				depth: level - surface.height + MURKY,
+				still: 1.0,
+				green: 0.0,
+			};
+			surface.height = level;
+			return surface;
 		}
 
 		let reach = REACH * cell_width;
@@ -246,17 +254,21 @@ impl<'a> WaterFinder<'a> {
 			return surface;
 		}
 		let steepness = steepness(landform);
-		let flooded = 300.0 * lake.map_or(0.0, |(share, _)| smoothstep((share - 0.25) / 0.2));
+		let flooded = 300.0 * lake.map_or(0.0, |(share, _)| smoothstep((share - 0.25) / 0.2)) + 1000.0 * landform.drowned;
 		let (mut lower, mut upper) = (f64::MIN, f64::MAX);
 		let uncut = surface.height;
-		let mut eroded = uncut;
+		// The lake comes last. To the river, the slope down to its shore would look
+		// like a gully that is too deep, and it would fill it up to a wall.
+		let mut eroded = ground;
 		let mut channel: Option<(f64, Valley)> = None;
-		for valley in around.valleys(bent, reach) {
+		for valley in around.valleys(bent, reach, landform.drowned) {
 			let side = valley.side(reach);
 			let bank = (valley.distance - valley.width / 2.0).max(0.0) * PLANET_RADIUS;
 			lower = lower.max(valley.floor() + 0.3 - 0.16 * side - flooded);
-			let limited = valley.erode(landform.height, surface.height, reach);
-			eroded = if surface.height < landform.height {
+			// On the floor of the sea, rivers matter no more.
+			let limited = valley.erode(landform.height, ground, reach);
+			let limited = limited + (ground - limited) * landform.drowned;
+			eroded = if ground < landform.height {
 				eroded.max(limited)
 			} else {
 				eroded.min(limited)
@@ -280,7 +292,7 @@ impl<'a> WaterFinder<'a> {
 				channel = Some((share, valley));
 			}
 		}
-		surface.height += (eroded.max(lower).min(upper) - uncut) * (1.0 - landform.buried);
+		surface.height += (sloped(eroded).max(lower).min(upper) - uncut) * (1.0 - landform.buried);
 		if let Some((share, valley)) = channel {
 			let level = valley.level.min(surface.height);
 			surface.height += (level - surface.height) * share;
@@ -288,9 +300,11 @@ impl<'a> WaterFinder<'a> {
 			if valley.level > 0.0 {
 				surface.water.share = share;
 				// Its water mixes with that of a lake or the sea it flows into.
+				// Where they meet, both have the colour of shallow water.
 				let lake = lake.map_or(0.0, |(share, _)| smoothstep(share / SHORE));
-				surface.water.still = lake.max(1.0 - smoothstep(valley.level / 0.5));
-				surface.water.depth = (valley.width * PLANET_RADIUS / 30.0).clamp(1.0, 15.0);
+				let sea = 1.0 - smoothstep(valley.level / 2.0);
+				surface.water.still = lake.max(sea);
+				surface.water.depth = if lake > sea { MURKY } else { 0.0 };
 			}
 		}
 		surface
@@ -331,12 +345,13 @@ impl Around {
 		}
 	}
 
-	fn valleys(&self, position: [f64; 3], reach: f64) -> impl Iterator<Item = Valley> {
+	fn valleys(&self, position: [f64; 3], reach: f64, drowned: f64) -> impl Iterator<Item = Valley> {
 		self.rivers.iter().filter_map(move |piece| {
 			let (distance, t) = piece.closest(position);
+			let level = piece.level.0 + (piece.level.1 - piece.level.0) * t;
 			(distance < reach).then_some(Valley {
 				distance,
-				level: piece.level.0 + (piece.level.1 - piece.level.0) * t,
+				level: level.min(level * (1.0 - drowned)),
 				width: piece.width.0 + (piece.width.1 - piece.width.0) * t,
 			})
 		})

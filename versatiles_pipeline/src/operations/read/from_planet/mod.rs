@@ -602,6 +602,79 @@ mod tests {
 		assert!(share < 0.001, "{share} of the land near rivers is below the sea");
 	}
 
+	/// Renderers of the same planet without and with coarse rivers and lakes.
+	fn dry_and_wet(seed: u32) -> (Renderer, Renderer, Arc<Drainage>) {
+		let drainage = Arc::new(Drainage::new(&Terrain::new(seed), 128));
+		let wet = Renderer {
+			drainage: Some(drainage.clone()),
+			..renderer(seed)
+		};
+		(renderer(seed), wet, drainage)
+	}
+
+	fn projection_at(position: [f32; 3], level: u8) -> Projection {
+		let [x, y, z] = position.map(f64::from);
+		let coord = TileCoord::from_geo(y.atan2(x).to_degrees(), z.asin().to_degrees(), level).unwrap();
+		Projection::new(&coord, 256)
+	}
+
+	/// The way of a river may lead through a bay, but must not become a dam there.
+	#[test]
+	fn rivers_do_not_raise_land_from_the_sea() {
+		let (dry, wet, drainage) = dry_and_wet(42);
+		let mut rivers: Vec<_> = drainage
+			.rivers
+			.iter()
+			.filter(|(_, node)| node.down.is_some_and(|down| drainage.rivers[&down].down.is_none()))
+			.collect();
+		rivers.sort_by_key(|(id, _)| **id);
+		let (mut sea, mut raised) = (0, 0);
+		for (_, node) in rivers.iter().step_by(rivers.len() / 12) {
+			let projection = projection_at(node.position, 9);
+			let (dry, wet) = (dry.relief(&projection, 0), wet.relief(&projection, 0));
+			for i in 0..wet.heights.len() {
+				if dry.heights[i] < -40.0 && wet.water[i].still < 1.0 {
+					sea += 1;
+					raised += u32::from(wet.heights[i] > 0.0);
+				}
+			}
+		}
+		let share = f64::from(raised) / f64::from(sea);
+		assert!(share < 0.001, "{share} of {sea} pixels of the sea became land");
+	}
+
+	/// The ground slopes down to a lake. A river nearby must not fill that slope up.
+	#[test]
+	fn lakes_have_no_walls_at_their_shores() {
+		let (_, wet, drainage) = dry_and_wet(42);
+		let mut outlets: Vec<_> = drainage
+			.rivers
+			.iter()
+			.filter(|(id, node)| {
+				drainage.lakes.contains_key(id) && node.down.is_some_and(|down| !drainage.lakes.contains_key(&down))
+			})
+			.collect();
+		outlets.sort_by_key(|(id, _)| **id);
+		let (mut shores, mut walls) = (0, 0);
+		for (_, node) in outlets.iter().step_by((outlets.len() / 40).max(1)) {
+			let below = &drainage.rivers[&node.down.unwrap()];
+			let between = [0, 1, 2].map(|i| f32::midpoint(node.position[i], below.position[i]));
+			let relief = wet.relief(&projection_at(between, 13), 0);
+			for i in (0..256 * 255).filter(|i| i % 256 < 255) {
+				for j in [i + 1, i + 256] {
+					let (a, b) = (relief.water[i], relief.water[j]);
+					let is_lake = |water: Water| water.share >= 1.0 && water.still >= 1.0;
+					if is_lake(a) != is_lake(b) && a.share.min(b.share) <= 0.0 {
+						shores += 1;
+						walls += u32::from((relief.heights[i] - relief.heights[j]).abs() > 4.0);
+					}
+				}
+			}
+		}
+		let share = f64::from(walls) / f64::from(shores);
+		assert!(share < 0.02, "{share} of {shores} pixels at the shore are walls");
+	}
+
 	#[test]
 	fn ice_sheets_bury_rivers_and_their_valleys() {
 		let (mut frozen, mut checked) = (0, 0);

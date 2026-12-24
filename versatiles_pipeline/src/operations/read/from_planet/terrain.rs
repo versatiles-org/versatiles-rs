@@ -157,6 +157,7 @@ impl Terrain {
 			rain_shadow,
 			cut: 0.0,
 			buried: 0.0,
+			drowned: 0.0,
 		}
 	}
 
@@ -193,6 +194,8 @@ pub struct Landform {
 	pub cut: f64,
 	/// How much the rivers here are buried under an ice sheet, in 0..=1.
 	pub buried: f64,
+	/// How much of a river's course here lies in the sea, in 0..=1.
+	pub drowned: f64,
 }
 
 /// The way to where the wind comes from, about 400 km long. As on Earth, it blows

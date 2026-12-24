@@ -216,7 +216,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 		return (SNOW, Woods::default());
 	}
 	let water_color = if water.share > 0.0 {
-		let open = mix(RIVER, gradient(&SEA, water.depth + 8.0), water.still);
+		let open = mix(RIVER, gradient(&SEA, water.depth), water.still);
 		mix(open, mix(SNOW, SEA_ICE, water.still), snow)
 	} else {
 		RIVER
@@ -325,6 +325,7 @@ mod tests {
 			rain_shadow: 0.0,
 			cut: 0.0,
 			buried: 0.0,
+			drowned: 0.0,
 		}
 	}
 
