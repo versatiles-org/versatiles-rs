@@ -42,6 +42,8 @@ pub struct Biome {
 	pub color: Color,
 	/// How densely trees stand, as in [`Woods`].
 	trees: f64,
+	/// How many of the trees are conifers.
+	conifers: f64,
 	/// How much of it dunes cover.
 	dunes: f64,
 	/// How much of the soil is bare, and shows the colour of the rock below.
@@ -52,6 +54,8 @@ const fn biome(color: u32, trees: f64, dunes: f64, bare: f64) -> Biome {
 	Biome {
 		color: rgb(color),
 		trees,
+		// Set by `biome_at`, since it depends on nothing but the temperature.
+		conifers: 0.0,
 		dunes,
 		bare,
 	}
@@ -59,6 +63,9 @@ const fn biome(color: u32, trees: f64, dunes: f64, bare: f64) -> Biome {
 
 /// Annual mean temperature in °C of the rows of [`BIOMES`].
 const TEMPERATURES: [f64; 5] = [-13.0, -4.0, 4.0, 14.0, 25.0];
+
+/// How many of the trees are conifers, by row of [`BIOMES`].
+const CONIFERS: [f64; 5] = [1.0, 1.0, 0.95, 0.15, 0.0];
 
 /// The biomes, by row from cold to hot, and by column from dry to wet.
 const BIOMES: [[Biome; 4]; 5] = [
@@ -115,7 +122,12 @@ pub fn biome_at(temperature: f64, moisture: f64, softness: f64) -> Biome {
 	let column_share = sharpen(moisture - column as f64, softness);
 
 	let across = |row: usize| blend(&BIOMES[row][column], &BIOMES[row][column + 1], column_share);
-	blend(&across(row), &across(row + 1), row_share)
+	// Between taiga and broadleaf forest, there is a wide belt of mixed forest.
+	let warmth = ((temperature - low) / (high - low)).clamp(0.0, 1.0);
+	Biome {
+		conifers: CONIFERS[row] + (CONIFERS[row + 1] - CONIFERS[row]) * warmth,
+		..blend(&across(row), &across(row + 1), row_share)
+	}
 }
 
 fn sharpen(share: f64, softness: f64) -> f64 {
@@ -127,6 +139,7 @@ fn blend(a: &Biome, b: &Biome, t: f64) -> Biome {
 	Biome {
 		color: mix(a.color, b.color, t),
 		trees: number(a.trees, b.trees),
+		conifers: number(a.conifers, b.conifers),
 		dunes: number(a.dunes, b.dunes),
 		bare: number(a.bare, b.bare),
 	}
@@ -145,7 +158,9 @@ impl Biome {
 			let field = smoothstep(1.5 * DUNE_FIELDS.smooth(seed, position, pixel) + 0.6);
 			light += 0.3 * dunes * field * dune_light(seed, position, pixel);
 		}
-		Woods::split(seed, position, pixel, self.trees, ground.map(|v| v * light))
+		let (open, woods) = Woods::split(seed, position, pixel, self.trees, ground.map(|v| v * light));
+		let conifers = self.conifers;
+		(open, Woods { conifers, ..woods })
 	}
 }
 
@@ -178,6 +193,15 @@ mod tests {
 		// Close to a biome, there is nothing of its neighbours.
 		assert_eq!(color(13.0, 0.37), BIOMES[3][1].color);
 		assert_eq!(color(15.0, 0.63), BIOMES[3][2].color);
+	}
+
+	#[test]
+	fn conifers_grow_where_it_is_cold() {
+		let conifers = |temperature| biome_at(temperature, 1.0, 0.3).conifers;
+		assert!(conifers(0.0) > 0.9);
+		assert!((0.3..0.8).contains(&conifers(9.0)), "mixed forest");
+		assert!(conifers(14.0) < 0.2);
+		assert!(conifers(30.0) < 1e-9);
 	}
 
 	#[test]

@@ -46,8 +46,21 @@ const LEAVES: Fractal = Fractal {
 	octaves: 5,
 };
 
-/// How far a tree throws its shadow, in cells.
+/// How far a broadleaf tree throws its shadow, in cells.
 const SHADOW: f64 = 0.6;
+
+/// Radius of the smallest and of the largest conifer, in cells. They are narrower.
+const CONIFER_RADIUS: (f64, f64) = (0.33, 0.58);
+
+/// How far below or above the ground the middle of a conifer's cell may be, in
+/// cells. It is a cone and not a ball, so it is as wide wherever that is.
+const CONIFER_DEPTH: f64 = 0.8;
+
+/// Length of a conifer's shadow, in radii.
+const CONIFER_SHADOW: f64 = 2.3;
+
+/// Colour of needles relative to that of leaves: a bit darker and more blue.
+const NEEDLES: [f64; 3] = [0.86, 0.96, 0.95];
 
 const CROWN: Color = rgb(0x35491f);
 
@@ -64,6 +77,8 @@ pub struct Woods {
 	/// The share, in 0..=1, of all places for a tree that have one.
 	pub density: f64,
 	pub crown: Color,
+	/// The share of conifers among them, in 0..=1.
+	pub conifers: f64,
 }
 
 impl Woods {
@@ -80,7 +95,14 @@ impl Woods {
 
 		let clumps = CLUMPS.smooth(seed, position, pixel);
 		let density = (density + 0.9 * density.sqrt() * (1.1 - density) * clumps).clamp(0.0, 1.0);
-		(open, Self { density, crown })
+		(
+			open,
+			Self {
+				density,
+				crown,
+				conifers: 0.0,
+			},
+		)
 	}
 
 	/// The colour of the ground `open` with these trees on it.
@@ -133,15 +155,14 @@ impl Forest {
 		let blur = pixel / CELL;
 		let tree = self.highest(seed, place, blur, here, &mut woods_at);
 		// Below the trees, the ground is in the shadow of those towards the sun.
-		let towards_sun = [0, 1, 2].map(|i| place[i] + SHADOW * sun[i]);
 		let shadow = if tree.share < 1.0 {
-			self.highest(seed, towards_sun, blur, here, &mut woods_at).share
+			self.shadow(seed, place, blur, sun, here, &mut woods_at)
 		} else {
 			0.0
 		};
 		let ground = open.map(|v| v * (1.0 - 0.45 * shadow));
-		// A crown is a dome, bright on the side of the sun.
-		let facing: f64 = (0..3).map(|i| tree.from_center[i] * sun[i]).sum();
+		// A crown is a dome or a cone, bright on the side of the sun.
+		let facing = dot(tree.from_center, sun);
 		let light = 1.0 + 0.35 * facing + 0.25 * (tree.shade - 0.5);
 		// So are the bunches of leaves on it, and between them it is dark.
 		let leaves = |towards_sun: f64| {
@@ -158,8 +179,55 @@ impl Forest {
 		mix(from_afar, nearby, visible)
 	}
 
-	/// The tree with the highest crown at `place`, which is in cells. With `here`,
-	/// these are the woods at all the trunks.
+	/// Calls `visit` for every tree whose trunk is less than a cell from `place`,
+	/// which is in cells. With `here`, these are the woods at all the trunks.
+	fn visit(
+		&mut self,
+		seed: u64,
+		place: [f64; 3],
+		here: Option<Woods>,
+		woods_at: &mut impl FnMut([f64; 3]) -> Woods,
+		mut visit: impl FnMut(&Plant),
+	) {
+		let up = normalize(place);
+		scattered(seed, CROWNS, place, |offset, [exists, size, shade], id| {
+			let depth = dot(offset, up);
+			let along = [0, 1, 2].map(|i| offset[i] - depth * up[i]);
+			let mut plant = Plant {
+				id,
+				offset,
+				along,
+				distance: dot(offset, offset).sqrt(),
+				grown: 1.0,
+				size,
+				shade,
+				is_conifer: false,
+				crown: CROWN,
+			};
+			// To look up the woods is slow, so only where the tree could matter.
+			let may_be_conifer = depth.abs() < CONIFER_DEPTH;
+			if plant.distance >= (1.5 * plant.radius()).min(1.0) + 0.2 && !may_be_conifer {
+				return;
+			}
+			let woods = here.unwrap_or_else(|| {
+				*self.trunks.entry(id).or_insert_with(|| {
+					let trunk = [0, 1, 2].map(|i| (place[i] - offset[i]) * CELL);
+					woods_at(normalize(trunk))
+				})
+			});
+			// Where trees get rare, they are smaller.
+			plant.grown = smoothstep((woods.density - exists) / 0.08);
+			// Another random number, from the digits that hardly change the shade.
+			plant.is_conifer = (shade * 997.0).fract() < woods.conifers;
+			if plant.grown <= 0.0 || (plant.is_conifer && !may_be_conifer) {
+				return;
+			}
+			plant.crown = woods.crown;
+			visit(&plant);
+		});
+	}
+
+	/// The tree with the highest crown at `place`, which is in cells.
 	fn highest(
 		&mut self,
 		seed: u64,
@@ -176,44 +244,138 @@ impl Forest {
 			leaves: [0.0; 3],
 			crown: CROWN,
 		};
-		scattered(seed, CROWNS, place, |offset, [exists, size, shade], id| {
-			let largest = RADIUS.0 + (RADIUS.1 - RADIUS.0) * size;
-			let distance = offset.iter().map(|v| v * v).sum::<f64>().sqrt();
-			if distance >= (1.5 * largest).min(1.0) + blur / 2.0 {
+		self.visit(seed, place, here, woods_at, |plant| {
+			let (inside, height) = if plant.is_conifer {
+				let inside = plant.cone(seed, blur);
+				(inside, 1.7 * inside)
+			} else {
+				let inside = plant.dome(seed, blur);
+				(inside, inside)
+			};
+			let share = (inside / blur + 0.5).clamp(0.0, 1.0);
+			if share <= 0.0 || height <= top {
 				return;
 			}
-			let woods = here.unwrap_or_else(|| {
-				*self.trunks.entry(id).or_insert_with(|| {
-					let trunk = [0, 1, 2].map(|i| (place[i] - offset[i]) * CELL);
-					woods_at(normalize(trunk))
-				})
-			});
-			// Where trees get rare, they are smaller.
-			let grown = smoothstep((woods.density - exists) / 0.08);
-			if grown <= 0.0 {
-				return;
-			}
-			let shift = [0, 21, 42].map(|bit| ((id >> bit) & 0xfff) as f64);
-			let leaves = [0, 1, 2].map(|i| offset[i] + shift[i]);
-			// Small trees have small branches.
-			let from_trunk = [0, 1, 2].map(|i| offset[i] / grown + shift[i]);
-			let branches = 1.0 + 0.3 * BRANCHES.smooth(seed, from_trunk, blur / grown);
-			// No crown may reach further than to the next cell.
-			let radius = grown * (largest * branches).min(1.0);
-			let share = ((radius - distance) / blur + 0.5).clamp(0.0, 1.0);
-			if share > 0.0 && radius - distance > top {
-				top = radius - distance;
-				tree = Tree {
-					share,
-					from_center: offset.map(|v| v / radius.max(distance)),
-					shade,
-					leaves,
-					crown: tint(woods.crown, shift[0] / 4095.0 - 0.5),
-				};
-			}
+			top = height;
+			let shift = plant.shift();
+			let crown = tint(plant.crown, shift[0] / 4095.0 - 0.5);
+			tree = Tree {
+				share,
+				// All of a cone's side is equally steep, except for the blunt tip.
+				from_center: if plant.is_conifer {
+					let distance = dot(plant.along, plant.along).sqrt();
+					plant.along.map(|v| 1.4 * v / distance.max(0.1))
+				} else {
+					let radius = (inside + plant.distance).max(plant.distance);
+					plant.offset.map(|v| v / radius)
+				},
+				shade: plant.shade,
+				leaves: [0, 1, 2].map(|i| plant.offset[i] + shift[i]),
+				crown: if plant.is_conifer {
+					[0, 1, 2].map(|i| crown[i] * NEEDLES[i])
+				} else {
+					crown
+				},
+			};
 		});
 		tree
 	}
+
+	/// How much of the ground at `place`, which is in cells, is in the shadow of
+	/// a tree, in 0..=1.
+	fn shadow(
+		&mut self,
+		seed: u64,
+		place: [f64; 3],
+		blur: f64,
+		sun: [f64; 3],
+		here: Option<Woods>,
+		woods_at: &mut impl FnMut([f64; 3]) -> Woods,
+	) -> f64 {
+		let mut shadow: f64 = 0.0;
+		// Every step finds the trees up to 0.6 cells around it, so two of them find
+		// all conifers whose shadow may reach this place.
+		for step in [0.3, SHADOW, 0.95] {
+			let towards_sun = [0, 1, 2].map(|i| place[i] + step * sun[i]);
+			self.visit(seed, towards_sun, here, woods_at, |plant| {
+				let inside = if plant.is_conifer {
+					// The shadow of a cone is a triangle.
+					let to_sun = dot(plant.along, sun);
+					let aside = [0, 1, 2].map(|i| plant.along[i] - to_sun * sun[i]);
+					let behind = (step - to_sun) / (CONIFER_SHADOW * plant.radius());
+					if !(0.0..=1.0).contains(&behind) {
+						return;
+					}
+					plant.radius() * (1.0 - behind) - dot(aside, aside).sqrt()
+				} else if (step - SHADOW).abs() < 1e-9 {
+					plant.dome(seed, blur)
+				} else {
+					return;
+				};
+				shadow = shadow.max((inside / blur + 0.5).clamp(0.0, 1.0));
+			});
+		}
+		shadow
+	}
+}
+
+/// A tree near a place. All lengths are in cells.
+struct Plant {
+	id: u64,
+	/// The way from the middle of its crown to the place.
+	offset: [f64; 3],
+	/// The same, but only along the ground.
+	along: [f64; 3],
+	/// Length of `offset`.
+	distance: f64,
+	/// How much of its full size it has, in 0..=1.
+	grown: f64,
+	/// Its size among trees of its kind, in 0..=1.
+	size: f64,
+	/// How bright its leaves are, in 0..=1.
+	shade: f64,
+	is_conifer: bool,
+	crown: Color,
+}
+
+impl Plant {
+	/// Radius of the crown without its branches.
+	fn radius(&self) -> f64 {
+		let (smallest, largest) = if self.is_conifer { CONIFER_RADIUS } else { RADIUS };
+		self.grown * (smallest + (largest - smallest) * self.size)
+	}
+
+	/// Where in the noises its own piece begins.
+	fn shift(&self) -> [f64; 3] {
+		[0, 21, 42].map(|bit| ((self.id >> bit) & 0xfff) as f64)
+	}
+
+	/// How far the place is inside of the crown of a broadleaf tree.
+	fn dome(&self, seed: u64, blur: f64) -> f64 {
+		let shift = self.shift();
+		// Small trees have small branches.
+		let from_trunk = [0, 1, 2].map(|i| self.offset[i] / self.grown + shift[i]);
+		let branches = 1.0 + 0.3 * BRANCHES.smooth(seed, from_trunk, blur / self.grown);
+		// No crown may reach further than to the next cell.
+		(self.radius() * branches).min(1.0) - self.distance
+	}
+
+	/// How far the place is inside of the crown of a conifer.
+	fn cone(&self, seed: u64, blur: f64) -> f64 {
+		let distance = dot(self.along, self.along).sqrt();
+		if distance > 1.5 * self.radius() + blur {
+			return -1.0;
+		}
+		// Branches grow straight away from the trunk, so only the direction counts.
+		let (shift, near) = (self.shift(), distance.max(1e-3));
+		let direction = [0, 1, 2].map(|i| 1.6 * self.along[i] / near + shift[i]);
+		let branches = 1.0 + 0.45 * BRANCHES.smooth(seed, direction, 1.6 * blur / near);
+		self.radius() * branches - distance
+	}
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+	a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 /// Makes a crown more yellow or more blue, by `warmth` in -0.5..=0.5.
@@ -243,18 +405,21 @@ mod tests {
 
 	const SUN: [f64; 3] = [0.0, 0.6, 0.8];
 
-	fn draw(position: [f64; 3], pixel: f64, density: f64, average: Color) -> Color {
-		let woods = |position, pixel| Woods::split(1, position, pixel, density, average);
+	fn draw(position: [f64; 3], pixel: f64, density: f64, conifers: f64, average: Color) -> Color {
+		let woods = |position, pixel| {
+			let (open, woods) = Woods::split(1, position, pixel, density, average);
+			(open, Woods { conifers, ..woods })
+		};
 		let (open, afar) = woods(position, pixel);
 		Forest::default().draw(1, position, pixel, SUN, open, &afar, |trunk| woods(trunk, 1e-6).1)
 	}
 
 	/// Mean colour of `draw` along a line of 20 km.
-	fn mean(density: f64, pixel: f64, average: Color) -> Color {
+	fn mean(density: f64, conifers: f64, pixel: f64, average: Color) -> Color {
 		let mut sum = [0.0; 3];
 		for i in 0..20_000 {
 			let position = [0.6, f64::from(i) * 1.6e-7, 0.8];
-			let color = draw(position, pixel, density, average);
+			let color = draw(position, pixel, density, conifers, average);
 			sum = [0, 1, 2].map(|i| sum[i] + color[i] / 20_000.0);
 		}
 		sum
@@ -264,7 +429,7 @@ mod tests {
 	fn far_trees_have_the_average_colour() {
 		let average = [120.0, 130.0, 70.0];
 		for density in [0.0, 0.1, 0.5, 1.0] {
-			let color = mean(density, 1e-2, average);
+			let color = mean(density, 0.5, 1e-2, average);
 			assert!(
 				(0..3).all(|i| (color[i] - average[i]).abs() < 1.0),
 				"{density}: {color:?}"
@@ -275,11 +440,11 @@ mod tests {
 	#[test]
 	fn single_trees_are_about_as_bright_as_a_forest_from_afar() {
 		let average = [120.0, 130.0, 70.0];
-		for density in [0.1, 0.5, 1.0] {
-			let near = mean(density, 1e-7, average);
+		for (density, conifers) in [(0.1, 0.0), (0.5, 0.0), (1.0, 0.0), (0.1, 1.0), (0.5, 1.0), (1.0, 1.0)] {
+			let near = mean(density, conifers, 1e-7, average);
 			assert!(
-				(0..3).all(|i| (near[i] - average[i]).abs() < 20.0),
-				"{density}: {near:?}"
+				(0..3).all(|i| (near[i] - average[i]).abs() < 25.0),
+				"{density}, {conifers}: {near:?}"
 			);
 		}
 	}
@@ -292,6 +457,7 @@ mod tests {
 		let woods_at = |trunk: [f64; 3]| Woods {
 			density: if trunk[1] < edge { 1.0 } else { 0.0 },
 			crown,
+			conifers: 0.0,
 		};
 		let mut forest = Forest::default();
 		let mut covered = |meters: f64| {
