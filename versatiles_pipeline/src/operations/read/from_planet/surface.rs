@@ -9,6 +9,7 @@ use super::{
 	ice,
 	noise::{Fractal, smoothstep},
 	terrain::Landform,
+	trees::{Forest, Woods, are_visible},
 	water::Water,
 };
 
@@ -81,31 +82,86 @@ pub struct Ground {
 	pub height: f64,
 	/// The large forms of the terrain here.
 	pub landform: Landform,
+	/// Gradient of the height of `landform`, in meters per planet radius.
+	pub landform_slope: [f64; 3],
 	/// Rise to the east and to the north, in meters per meter.
 	pub slope: (f64, f64),
 	/// The river or lake here.
 	pub water: Water,
 }
 
-/// Colour of the ground in the light of the sun.
-pub fn color(seed: u64, ground: &Ground) -> [u8; 3] {
-	let weather = WEATHER.smooth(seed, ground.position, ground.pixel);
-	let sea_temperature = sea_temperature(ground.position[2], weather);
-	let ice_edge = 4.0 * ICE.smooth(seed, ground.position, ground.pixel);
+/// What is at a place, before the sun shines on it.
+struct Look {
+	/// Colour of the ground, or of the water or snow on it.
+	color: Color,
+	/// How much of the shape of the ground is visible.
+	visible: f64,
+	/// The trees above it.
+	woods: Woods,
+}
 
-	let (color, visible) = if ground.height < 0.0 {
-		sea(seed, ground, FREEZING - sea_temperature + ice_edge)
+impl Look {
+	fn new(seed: u64, ground: &Ground) -> Self {
+		let weather = WEATHER.smooth(seed, ground.position, ground.pixel);
+		let sea_temperature = sea_temperature(ground.position[2], weather);
+		let ice_edge = 4.0 * ICE.smooth(seed, ground.position, ground.pixel);
+		if ground.height < 0.0 {
+			let (color, visible) = sea(seed, ground, FREEZING - sea_temperature + ice_edge);
+			return Self {
+				color,
+				visible,
+				woods: Woods::default(),
+			};
+		}
+		let (color, woods) = land(seed, ground, weather, sea_temperature, ice_edge);
+		Self {
+			color,
+			visible: 1.0,
+			woods,
+		}
+	}
+
+	/// The same in the light of the sun.
+	fn lit(self, ground: &Ground) -> Self {
+		let light = 1.0 + self.visible * (sunlight(ground) - 1.0);
+		Self {
+			color: self.color.map(|v| v * light),
+			woods: Woods {
+				crown: self.woods.crown.map(|v| v * light),
+				..self.woods
+			},
+			..self
+		}
+	}
+}
+
+/// Colour of the ground and the trees on it, in the light of the sun.
+///
+/// `survey` finds the ground at the trunk of a tree next to the given one.
+pub fn color(
+	seed: u64,
+	ground: &Ground,
+	forest: &mut Forest,
+	mut survey: impl FnMut([f64; 3], &Ground) -> Ground,
+) -> [u8; 3] {
+	let look = Look::new(seed, ground).lit(ground);
+	// No tree reaches from the shore to deep water.
+	let color = if are_visible(ground.pixel) && ground.height > -20.0 {
+		let sun = to_sun(ground.position);
+		let Ground { position, pixel, .. } = *ground;
+		forest.draw(seed, position, pixel, sun, look.color, &look.woods, |trunk| {
+			let ground = survey(trunk, ground);
+			Look::new(seed, &ground).lit(&ground).woods
+		})
 	} else {
-		(land(seed, ground, weather, sea_temperature, ice_edge), 1.0)
+		look.woods.over(look.color)
 	};
-
-	let light = 1.0 + visible * (sunlight(ground) - 1.0);
 	#[expect(
 		clippy::cast_possible_truncation,
 		clippy::cast_sign_loss,
 		reason = "clamped to 0..=255 before the cast"
 	)]
-	color.map(|v| (v * light).round().clamp(0.0, 255.0) as u8)
+	color.map(|v| v.round().clamp(0.0, 255.0) as u8)
 }
 
 /// Annual mean temperature in °C below which ice stays all year.
@@ -128,7 +184,8 @@ fn sea(seed: u64, ground: &Ground, frost: f64) -> (Color, f64) {
 	(color, visible * (1.0 - ice))
 }
 
-fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge: f64) -> Color {
+/// Colour of the land without its trees, and the trees.
+fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge: f64) -> (Color, Woods) {
 	let Ground {
 		position,
 		pixel,
@@ -137,6 +194,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 		landform,
 		slope: (east, north),
 		water,
+		..
 	} = *ground;
 	let steepness = east.hypot(north);
 
@@ -155,7 +213,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	// Snow slides off what is steep.
 	let snow = snow * (1.0 - smoothstep((steepness - 0.8) / 0.6));
 	if snow >= 1.0 {
-		return SNOW;
+		return (SNOW, Woods::default());
 	}
 	let water_color = if water.share > 0.0 {
 		let open = mix(RIVER, gradient(&SEA, water.depth + 8.0), water.still);
@@ -164,7 +222,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 		RIVER
 	};
 	if water.share >= 1.0 {
-		return water_color;
+		return (water_color, Woods::default());
 	}
 
 	let vegetation = VEGETATION.smooth(seed, position, pixel);
@@ -183,7 +241,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 
 	let soil = mix(biome.color, rock.soil, 0.7 * biome.bare);
 	let soil = soil.map(|v| v * (1.0 + 0.07 * vegetation + 0.05 * groves));
-	let color = biome.draw(seed, position, pixel, steepness, to_sun(position), soil);
+	let (color, woods) = biome.draw(seed, position, pixel, steepness, soil);
 
 	let beach = smoothstep(1.0 - height / 5.0) * smoothstep(1.0 - steepness / 0.1);
 	let color = mix(color, SAND, 0.8 * beach);
@@ -196,7 +254,14 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	} else {
 		color
 	};
-	mix(mix(color, water_color, water.share), SNOW, snow)
+	let color = mix(mix(color, water_color, water.share), SNOW, snow);
+	// No tree grows on any of these.
+	let free = (1.0 - 0.8 * beach) * (1.0 - cliff) * (1.0 - water.share) * (1.0 - snow);
+	let woods = Woods {
+		density: woods.density * free,
+		..woods
+	};
+	(color, woods)
 }
 
 /// Unit vector along the ground to the north-west, where the sun is.
@@ -275,10 +340,13 @@ mod tests {
 				pixel_meters: 6371.0,
 				height,
 				landform: flat(height),
+				landform_slope: [0.0; 3],
 				slope: (0.0, 0.0),
 				water: Water::default(),
 			};
-			let color = color(1, &ground);
+			let color = color(1, &ground, &mut Forest::default(), |_, _| {
+				unreachable!("no tree is visible")
+			});
 			for n in 0..3 {
 				sum[n] += f64::from(color[n]) / 360.0;
 			}
@@ -315,6 +383,7 @@ mod tests {
 			pixel_meters: 6.4,
 			height: 100.0,
 			landform: flat(100.0),
+			landform_slope: [0.0; 3],
 			slope,
 			water: Water::default(),
 		};

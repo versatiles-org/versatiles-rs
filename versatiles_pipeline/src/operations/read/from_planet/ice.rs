@@ -134,7 +134,7 @@ struct Floe {
 fn floe_at(seed: u64, stream: u64, position: [f64; 3], size: f64) -> Floe {
 	let far = ([1.0, 0.0, 0.0], 1.0, 0.0);
 	let (mut first, mut second) = (far, far);
-	scattered(seed, stream, position.map(|v| v / size), |way, [number, ..]| {
+	scattered(seed, stream, position.map(|v| v / size), |way, [number, ..], _| {
 		let distance = way.iter().map(|v| v * v).sum::<f64>().sqrt();
 		if distance < first.1 {
 			second = first;

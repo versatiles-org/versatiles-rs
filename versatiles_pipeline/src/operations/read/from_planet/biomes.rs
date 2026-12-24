@@ -6,7 +6,7 @@ use std::f64::consts::TAU;
 use super::{
 	colors::{Color, mix, rgb},
 	noise::{Fractal, smoothstep, visibility},
-	trees,
+	trees::Woods,
 };
 
 /// Tufts, stones and bare spots, from 200 m down to a meter.
@@ -40,7 +40,7 @@ const WIND: [f64; 3] = [0.36, 0.48, 0.8];
 #[derive(Clone, Copy, Debug)]
 pub struct Biome {
 	pub color: Color,
-	/// How densely trees stand, as in [`trees::draw`].
+	/// How densely trees stand, as in [`Woods`].
 	trees: f64,
 	/// How much of it dunes cover.
 	dunes: f64,
@@ -133,27 +133,19 @@ fn blend(a: &Biome, b: &Biome, t: f64) -> Biome {
 }
 
 impl Biome {
-	/// Draws what grows and lies here on ground of the colour `ground`, with `sun`
-	/// as the direction to the sun along the ground.
+	/// Draws what lies here on ground of the colour `ground`, and returns the trees
+	/// that grow there apart from it.
 	///
 	/// Every texture is 0 on average, so the biome keeps its colour at zoom
 	/// levels too low to show it.
-	pub fn draw(
-		&self,
-		seed: u64,
-		position: [f64; 3],
-		pixel: f64,
-		steepness: f64,
-		sun: [f64; 3],
-		ground: Color,
-	) -> Color {
+	pub fn draw(&self, seed: u64, position: [f64; 3], pixel: f64, steepness: f64, ground: Color) -> (Color, Woods) {
 		let mut light = 1.0 + 0.07 * GRAIN.smooth(seed, position, pixel);
 		let dunes = self.dunes * (1.0 - smoothstep((steepness - 0.08) / 0.2));
 		if dunes > 0.01 {
 			let field = smoothstep(1.5 * DUNE_FIELDS.smooth(seed, position, pixel) + 0.6);
 			light += 0.3 * dunes * field * dune_light(seed, position, pixel);
 		}
-		trees::draw(seed, position, pixel, self.trees, sun, ground.map(|v| v * light))
+		Woods::split(seed, position, pixel, self.trees, ground.map(|v| v * light))
 	}
 }
 
@@ -191,7 +183,8 @@ mod tests {
 	#[test]
 	fn textures_vanish_when_seen_from_far_away() {
 		for biome in BIOMES.iter().flatten() {
-			let drawn = biome.draw(1, [0.6, 0.0, 0.8], 1e-2, 0.0, [0.0, 1.0, 0.0], biome.color);
+			let (open, woods) = biome.draw(1, [0.6, 0.0, 0.8], 1e-2, 0.0, biome.color);
+			let drawn = woods.over(open);
 			assert!((0..3).all(|i| (drawn[i] - biome.color[i]).abs() < 1.0));
 		}
 	}

@@ -246,9 +246,9 @@ fn hash_corner(seed: u64, cell: [u64; 3], offset: [u8; 3]) -> u64 {
 }
 
 /// Calls `visit` for one random point in each of the 27 cells around a position:
-/// with the way from the point to the position, and three random numbers in 0..=1
-/// that belong to the point. So all points closer than 1 are visited.
-pub fn scattered(seed: u64, stream: u64, position: [f64; 3], mut visit: impl FnMut([f64; 3], [f64; 3])) {
+/// with the way from the point to the position, three random numbers in 0..=1 that
+/// belong to the point, and its identity. So all points closer than 1 are visited.
+pub fn scattered(seed: u64, stream: u64, position: [f64; 3], mut visit: impl FnMut([f64; 3], [f64; 3], u64)) {
 	let seed = mix(seed ^ mix(stream << 32));
 	let (cell, near) = split(position);
 	let first = cell.map(|v| v.wrapping_sub(1));
@@ -260,7 +260,7 @@ pub fn scattered(seed: u64, stream: u64, position: [f64; 3], mut visit: impl FnM
 		let point = numbers(hash);
 		let way = [0, 1, 2].map(|i| near[i] + 1.0 - f64::from(offset[i]) - point[i]);
 		if dot(way, way) < 1.0 {
-			visit(way, numbers(mix(hash)));
+			visit(way, numbers(mix(hash)), hash);
 		}
 	}
 }

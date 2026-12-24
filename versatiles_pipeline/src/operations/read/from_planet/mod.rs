@@ -37,6 +37,7 @@ use self::{
 	landforms::Landforms,
 	surface::Ground,
 	terrain::{Landform, PLANET_RADIUS, Terrain},
+	trees::Forest,
 	water::{Surface, Water, WaterFinder, drainage_of},
 };
 use crate::{
@@ -199,18 +200,62 @@ struct Relief {
 	heights: Vec<f64>,
 	/// The large forms, without the details that are in the heights.
 	landforms: Vec<Landform>,
+	/// Gradients of the heights of the large forms, in meters per planet radius.
+	slopes: Vec<[f64; 3]>,
 	/// Rivers and lakes. Empty if the planet has none.
 	water: Vec<Water>,
 }
 
 impl Renderer {
+	fn water_finder(&self) -> Option<WaterFinder<'_>> {
+		let drainage = self.drainage.as_ref()?;
+		Some(WaterFinder::new(self.terrain.seed, drainage))
+	}
+
+	/// The ground at a position a few meters from `near`, always seen as closely as
+	/// needed for a tree. So a tree is the same in every pixel and at every zoom level.
+	fn survey(&self, mut water: Option<&mut WaterFinder>, position: [f64; 3], near: &Ground) -> Ground {
+		const PIXEL: f64 = 4.0 / PLANET_RADIUS;
+		let mut look = |position: [f64; 3]| {
+			let mut landform = near.landform;
+			landform.height += (0..3)
+				.map(|i| near.landform_slope[i] * (position[i] - near.position[i]))
+				.sum::<f64>();
+			let height = self.terrain.elevation(position, PIXEL, landform, near.landform_slope);
+			let surface = water.as_mut().map_or(
+				Surface {
+					height,
+					..Surface::default()
+				},
+				|finder| finder.surface(position, PIXEL, &landform, height),
+			);
+			(landform, surface)
+		};
+		let [x, y, z] = position;
+		let radius = x.hypot(y).max(1e-9);
+		let east = [-y / radius, x / radius, 0.0];
+		let north = [-z * x / radius, -z * y / radius, radius];
+		let (landform, surface) = look(position);
+		let mut rise = |way: [f64; 3]| {
+			let (_, next) = look([0, 1, 2].map(|i| position[i] + PIXEL * way[i]));
+			(next.height - surface.height) / (PIXEL * PLANET_RADIUS)
+		};
+		Ground {
+			position,
+			pixel: PIXEL,
+			pixel_meters: PIXEL * PLANET_RADIUS,
+			height: surface.height,
+			landform,
+			landform_slope: near.landform_slope,
+			slope: (rise(east), rise(north)),
+			water: surface.water,
+		}
+	}
+
 	/// The terrain of a tile and of the `border` pixels around it, 0 or 1.
 	fn relief(&self, projection: &Projection, border: u8) -> Relief {
 		let pixels = -i32::from(border)..self.tile_size.cast_signed() + i32::from(border);
-		let mut water = self
-			.drainage
-			.as_ref()
-			.map(|drainage| WaterFinder::new(self.terrain.seed, drainage));
+		let mut water = self.water_finder();
 		let landforms = Landforms::new(&self.terrain, projection, self.tile_size, water.as_mut());
 		let columns: Vec<(f64, f64)> = pixels
 			.clone()
@@ -220,6 +265,7 @@ impl Renderer {
 		let mut relief = Relief {
 			heights: Vec::with_capacity(columns.len() * columns.len()),
 			landforms: Vec::with_capacity(columns.len() * columns.len()),
+			slopes: Vec::with_capacity(columns.len() * columns.len()),
 			water: Vec::new(),
 		};
 		for py in pixels.clone() {
@@ -242,6 +288,7 @@ impl Renderer {
 				}
 				relief.heights.push(height);
 				relief.landforms.push(landform);
+				relief.slopes.push(slope);
 			}
 		}
 		relief
@@ -254,6 +301,7 @@ impl Renderer {
 		let Relief {
 			heights,
 			landforms,
+			slopes,
 			water,
 		} = self.relief(projection, 1);
 		let width = size + 2;
@@ -262,6 +310,8 @@ impl Renderer {
 			.collect();
 
 		let mut colors = Vec::with_capacity(size * size * 3);
+		let mut forest = Forest::default();
+		let mut finder = self.water_finder();
 		for py in 0..size {
 			let Latitude { sin, cos, pixel } = projection.latitude(py as f64 + 0.5);
 			let pixel_meters = pixel * PLANET_RADIUS;
@@ -275,12 +325,15 @@ impl Renderer {
 						pixel_meters,
 						height: heights[index],
 						landform: landforms[index],
+						landform_slope: slopes[index],
 						water: water.get(index).copied().unwrap_or_default(),
 						slope: (
 							(heights[index + 1] - heights[index - 1]) / (2.0 * pixel_meters),
 							(heights[index - width] - heights[index + width]) / (2.0 * pixel_meters),
 						),
 					},
+					&mut forest,
+					|position, near| self.survey(finder.as_mut(), position, near),
 				));
 			}
 		}
