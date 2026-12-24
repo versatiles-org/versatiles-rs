@@ -8,7 +8,7 @@
 //! - Supports only **8‑bit** images.
 //! - Accepts **L8, LA8, RGB8, RGBA8** (1–4 channels). Other layouts are rejected.
 //! - If an image **has alpha but is fully opaque**, the encoder will **drop alpha** to save bytes.
-//! - Uses `image::codecs::png::PngEncoder` with an effort → (compression, filter) mapping.
+//! - Uses `image::codecs::png::PngEncoder` with an effort → compression mapping.
 
 use anyhow::{Result, anyhow, bail};
 use image::{DynamicImage, ImageEncoder, ImageFormat, codecs::png};
@@ -17,11 +17,14 @@ use versatiles_derive::context;
 
 use crate::traits::{DynamicImageTraitInfo, DynamicImageTraitOperation};
 
+/// The strongest compression takes three times as long and saves only 2 to 4 %.
+const DEFAULT_EFFORT: u8 = 60;
+
 #[context("encoding {}x{} {:?} as PNG (e={:?})", image.width(), image.height(), image.color(), effort)]
 /// Encode a `DynamicImage` into a PNG [`Blob`].
 ///
-/// * `effort` — optional 0..=100 hint (default **90**). Higher → stronger compression; lower → faster.
-///   Internally mapped to `(CompressionType, FilterType)` buckets.
+/// * `effort` — optional 0..=100 hint (default **60**). Higher → stronger compression; lower → faster.
+///   Internally mapped to five `CompressionType`s.
 /// * If the image has an alpha channel but is **fully opaque**, alpha is **removed** before encoding.
 /// * Errors if the image is not 8‑bit or the channel count is not in `1..=4`.
 pub fn encode(image: &DynamicImage, effort: Option<u8>) -> Result<Blob> {
@@ -33,16 +36,18 @@ pub fn encode(image: &DynamicImage, effort: Option<u8>) -> Result<Blob> {
 		bail!("png only supports Grey, GreyA, RGB or RGBA");
 	}
 
-	let effort = effort.unwrap_or(90).clamp(0, 100);
+	let effort = effort.unwrap_or(DEFAULT_EFFORT).min(100);
 
 	use png::{CompressionType, FilterType};
-	let (compression_type, filter_type) = match effort {
-		0..10 => (CompressionType::Fast, FilterType::NoFilter),
-		10..20 => (CompressionType::Fast, FilterType::Avg),
-		20..40 => (CompressionType::Default, FilterType::Avg),
-		40..60 => (CompressionType::Default, FilterType::Paeth),
-		60..80 => (CompressionType::Default, FilterType::Adaptive),
-		_ => (CompressionType::Best, FilterType::Adaptive),
+	// Without a filter, tiles get several times as large and hardly faster.
+	let filter_type = FilterType::Adaptive;
+	// Typical times for a tile of 512 pixels, and sizes relative to `Best`.
+	let compression_type = match effort {
+		0..10 => CompressionType::Fast,      // 1 ms, +25 % to +150 %
+		10..20 => CompressionType::Level(2), // 4 ms, +15 %
+		20..40 => CompressionType::Level(4), // 8 ms, +8 %
+		40..80 => CompressionType::Default,  // 28 ms, +3 %
+		_ => CompressionType::Best,          // 80 ms
 	};
 
 	let mut image_ref = image;
@@ -94,9 +99,9 @@ mod tests {
 
 	/* ---------- Success cases ---------- */
 	#[rstest]
-	#[case::grey(DynamicImage::new_test_grey(), 0.57)]
-	#[case::greya(DynamicImage::new_test_greya(), 0.39)]
-	#[case::rgb(DynamicImage::new_test_rgb(), 0.29)]
+	#[case::grey(DynamicImage::new_test_grey(), 0.64)]
+	#[case::greya(DynamicImage::new_test_greya(), 0.53)]
+	#[case::rgb(DynamicImage::new_test_rgb(), 0.39)]
 	#[case::rgba(DynamicImage::new_test_rgba(), 0.33)]
 	fn png_ok(#[case] img: DynamicImage, #[case] expected_compression_percent: f64) -> Result<()> {
 		let blob = image2blob(&img)?;
@@ -107,6 +112,25 @@ mod tests {
 		let compression_percent = ((10_000 * blob.len()) as f64 / img.as_bytes().len() as f64).round() / 100.0;
 		assert_relative_eq!(compression_percent, expected_compression_percent);
 
+		Ok(())
+	}
+
+	/// Every step of effort is lossless and makes the file smaller.
+	#[test]
+	fn more_effort_makes_smaller_files() -> Result<()> {
+		// Smooth, with a little noise, like a photo.
+		let img = DynamicImage::ImageRgb8(image::RgbImage::from_fn(256, 256, |x, y| {
+			let noise = (x.wrapping_mul(7919) ^ y.wrapping_mul(104_729)).wrapping_mul(2_654_435_761) >> 30;
+			image::Rgb([x / 2 + noise, y / 2 + noise, (x + y) / 4].map(|v| u8::try_from(v).unwrap()))
+		}));
+		let mut sizes = Vec::new();
+		for effort in [0, 10, 20, 40, 80] {
+			let blob = encode(&img, Some(effort))?;
+			assert_eq!(img.diff(&blob2image(&blob)?)?, vec![0.0; 3]);
+			sizes.push(blob.len());
+		}
+		assert!(sizes.is_sorted_by(|a, b| a >= b) && sizes[0] > sizes[4], "{sizes:?}");
+		assert_eq!(encode(&img, None)?, encode(&img, Some(DEFAULT_EFFORT))?);
 		Ok(())
 	}
 
