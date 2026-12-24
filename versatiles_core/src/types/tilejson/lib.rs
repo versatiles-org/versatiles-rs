@@ -365,7 +365,8 @@ impl TileJSON {
 	/// overwritten, paired with the separator used to join them. This keeps every
 	/// source's credit/description when several tilesets are merged — overwriting
 	/// `attribution` in particular would silently drop required source credits.
-	const COMBINE_SEPARATORS: &'static [(&'static str, &'static str)] = &[("attribution", " · "), ("description", "\n")];
+	const COMBINE_SEPARATORS: &'static [(&'static str, &'static str)] =
+		&[("attribution", ATTRIBUTION_SEPARATOR), ("description", "\n")];
 
 	/// Value keys that are **dropped** when merging, because they describe where
 	/// one particular source's tiles live and a merged tileset is not served
@@ -530,11 +531,14 @@ impl TileJSON {
 			}
 
 			if let Some((_, separator)) = Self::COMBINE_SEPARATORS.iter().find(|(key, _)| *key == k) {
-				if let Some(combined) = combine_values(
-					self.values.string(&k).as_deref(),
-					other.values.string(&k).as_deref(),
-					separator,
-				) {
+				let current = self.values.string(&k);
+				let addition = other.values.string(&k);
+				let combined = if k == "attribution" {
+					combine_attributions(current.as_deref(), addition.as_deref())
+				} else {
+					combine_values(current.as_deref(), addition.as_deref(), separator)
+				};
+				if let Some(combined) = combined {
 					self.values.insert(&k, &JsonValue::from(combined.as_str()))?;
 				}
 				continue;
@@ -714,8 +718,7 @@ fn optional_extension<T>(key: &str, value: Result<T>) -> Option<T> {
 
 /// Combines two text values into a separator-joined union, skipping empty inputs
 /// and not re-appending an `addition` that is already present as a segment of
-/// `current`. Used by [`TileJSON::merge`] for keys like `attribution` so that
-/// merging many sources accumulates every distinct credit exactly once.
+/// `current`. Used by [`TileJSON::merge`] for `description`.
 fn combine_values(current: Option<&str>, addition: Option<&str>, separator: &str) -> Option<String> {
 	let current = current.map(str::trim).filter(|s| !s.is_empty());
 	let addition = addition.map(str::trim).filter(|s| !s.is_empty());
@@ -730,6 +733,41 @@ fn combine_values(current: Option<&str>, addition: Option<&str>, separator: &str
 			}
 		}
 	}
+}
+
+/// What separates the credits of an attribution.
+const ATTRIBUTION_SEPARATOR: &str = " · ";
+
+/// Adds the credits of `addition` to those of `current`, each only if it isn't
+/// there yet, so that merging many sources lists every distinct credit once.
+///
+/// An attribution can itself hold several credits, so both are compared credit
+/// by credit. Quotes don't count: `<a href='…'>` and `<a href="…">` are the same
+/// link, and the one that came first is kept.
+fn combine_attributions(current: Option<&str>, addition: Option<&str>) -> Option<String> {
+	let normalized = |credit: &str| credit.replace('\'', "\"");
+	let mut combined: Option<String> = None;
+	for value in [current, addition].into_iter().flatten().map(str::trim) {
+		let Some(text) = &mut combined else {
+			// Taken as it is, whatever is in it.
+			combined = Some(value.to_string()).filter(|value| !value.is_empty());
+			continue;
+		};
+		let mut present: Vec<String> = text
+			.split(ATTRIBUTION_SEPARATOR)
+			.map(|credit| normalized(credit.trim()))
+			.collect();
+		for credit in value.split(ATTRIBUTION_SEPARATOR).map(str::trim) {
+			let key = normalized(credit);
+			if credit.is_empty() || present.contains(&key) {
+				continue;
+			}
+			text.push_str(ATTRIBUTION_SEPARATOR);
+			text.push_str(credit);
+			present.push(key);
+		}
+	}
+	combined
 }
 
 // ----------------------------------------------------------------------------
@@ -1400,6 +1438,37 @@ mod tests {
 		// Identical credit must not be duplicated.
 		assert_eq!(shared.string("attribution"), Some("© OpenStreetMap".to_string()));
 		Ok(())
+	}
+
+	/// An attribution can hold several credits, and a link can be quoted either
+	/// way (#359).
+	#[test]
+	fn attributions_are_combined_credit_by_credit() {
+		let single = "<a href='https://versatiles.org/sources/'>VersaTiles sources</a>";
+		let double = r#"<a href="https://versatiles.org/sources/">VersaTiles sources</a>"#;
+		let both = format!("© Mapterhorn · {double}");
+		let expected = format!("{single} · © Mapterhorn");
+		for (current, addition, expected) in [
+			(Some("A · B"), Some("B · A"), Some("A · B")),
+			(Some("A"), Some("B · A · C · B"), Some("A · B · C")),
+			(Some(single), Some(both.as_str()), Some(expected.as_str())),
+			// Part of another credit is not the same credit.
+			(
+				Some("© OSM contributors"),
+				Some("© OSM"),
+				Some("© OSM contributors · © OSM"),
+			),
+			(None, Some(" A · B "), Some("A · B")),
+			(Some(" "), Some("A"), Some("A")),
+			(Some("A"), Some(" "), Some("A")),
+			(None, None, None),
+		] {
+			assert_eq!(
+				combine_attributions(current, addition).as_deref(),
+				expected,
+				"{current:?} + {addition:?}"
+			);
+		}
 	}
 
 	#[test]
