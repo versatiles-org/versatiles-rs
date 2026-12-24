@@ -344,9 +344,14 @@ fn curves(drainage: &Drainage, id: u32, mut draw: impl FnMut(Piece)) {
 	};
 	let node = &drainage.rivers[&id];
 	let here = point(node);
+	// Between two nodes, a river is as wide as at the upper one.
+	let halfway = |from: Point, to: Point| Point {
+		width: from.width,
+		..from.towards(&to, 0.5)
+	};
 	let end = node
 		.down
-		.map_or(here, |down| here.towards(&point(&drainage.rivers[&down]), 0.5));
+		.map_or(here, |down| halfway(here, point(&drainage.rivers[&down])));
 	if node.up.is_empty() {
 		let spring = Point {
 			width: 0.15 * here.width,
@@ -355,15 +360,47 @@ fn curves(drainage: &Drainage, id: u32, mut draw: impl FnMut(Piece)) {
 		draw(spring.piece(&end));
 	}
 	let in_lake = |id: &u32| drainage.lakes.contains_key(id);
-	for up in &node.up {
+	let mut ups: Vec<_> = node.up.iter().map(|id| (id, point(&drainage.rivers[id]))).collect();
+	ups.sort_by(|a, b| b.1.width.total_cmp(&a.1.width).then(a.0.cmp(b.0)));
+	let main = ups.first().map(|(_, from)| halfway(*from, here));
+	for (index, (up, from)) in ups.into_iter().enumerate() {
+		let start = halfway(from, here);
 		if in_lake(up) && in_lake(&id) && node.down.as_ref().is_some_and(in_lake) {
 			continue;
 		}
-		let start = here.towards(&point(&drainage.rivers[up]), 0.5);
+		// The largest river keeps its course, and the others flow into it where it
+		// bends. If all turned towards the end, they would run side by side. They do
+		// not meet at one point, or it would look like a crossing of roads.
+		let course = |t: f64| {
+			let start = main.unwrap_or(start);
+			let point = start.towards(&here, t).towards(&here.towards(&end, t), t);
+			let level = if t < 0.5 {
+				start.towards(&here, 2.0 * t).level
+			} else {
+				here.towards(&end, 2.0 * t - 1.0).level
+			};
+			Point { level, ..point }
+		};
+		let meeting = Point {
+			width: start.width,
+			..if node.down.is_some() {
+				course([0.5, 0.5, 0.75, 0.62][index % 4])
+			} else {
+				here
+			}
+		};
+		let bend = start.towards(&here, 0.5);
 		let mut last = start;
 		for i in 1..=PIECES {
 			let t = f64::from(i) / f64::from(PIECES);
-			let next = start.towards(&here, t).towards(&here.towards(&end, t), t);
+			let next = if index == 0 {
+				course(t)
+			} else {
+				Point {
+					level: start.towards(&meeting, t).level,
+					..start.towards(&bend, t).towards(&bend.towards(&meeting, t), t)
+				}
+			};
 			draw(last.piece(&next));
 			last = next;
 		}
@@ -515,5 +552,34 @@ mod tests {
 				);
 			}
 		}
+	}
+
+	/// If they all turned into the same direction before they meet, they would run
+	/// side by side for kilometers.
+	#[test]
+	fn rivers_meet_at_an_angle() {
+		let drainage = Drainage::new(&Terrain::new(42), 128);
+		let is_lake = |id: &u32| drainage.lakes.contains_key(id);
+		let (mut all, mut parallel) = (0, 0);
+		for (id, node) in &drainage.rivers {
+			if node.up.len() < 2 || node.down.is_none() || is_lake(id) || node.up.iter().any(is_lake) {
+				continue;
+			}
+			let mut pieces = Vec::new();
+			curves(&drainage, *id, |piece| pieces.push(piece));
+			let mut rivers = pieces.chunks(PIECES as usize);
+			let main = rivers.next().unwrap();
+			for river in rivers {
+				let middle = river[river.len() / 2].start;
+				let distance = main
+					.iter()
+					.map(|piece| piece.closest(middle).0)
+					.fold(f64::MAX, f64::min);
+				all += 1;
+				parallel += u32::from(distance < 0.08 * drainage.globe.cell_width());
+			}
+		}
+		let share = f64::from(parallel) / f64::from(all);
+		assert!(share < 0.1, "{share} of {all} rivers run along the one they flow into");
 	}
 }

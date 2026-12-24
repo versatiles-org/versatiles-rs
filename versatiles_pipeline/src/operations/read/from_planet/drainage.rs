@@ -87,7 +87,8 @@ impl Drainage {
 	pub fn new(terrain: &Terrain, size: u32) -> Self {
 		let globe = Globe::new(size);
 		let cells = survey(terrain, globe);
-		let flood = Flood::new(terrain.seed, globe, &cells);
+		let mut flood = Flood::new(terrain.seed, globe, &cells);
+		flood.join(globe, &cells);
 		flood.drain(terrain.seed, globe, &cells)
 	}
 }
@@ -232,14 +233,48 @@ impl Flood {
 		flood
 	}
 
-	/// Collects the rain, and finds the height of the water in rivers and lakes.
-	fn drain(&self, seed: u64, globe: Globe, cells: &[Cell]) -> Drainage {
+	/// The runoff of all the land upstream of every cell.
+	fn runoff(&self, cells: &[Cell]) -> Vec<f32> {
 		let mut runoff: Vec<f32> = cells.iter().map(|cell| cell.runoff).collect();
 		for &id in self.order.iter().rev() {
 			let down = self.down[id as usize] as usize;
 			runoff[down] += runoff[id as usize];
 		}
+		runoff
+	}
 
+	/// Lets every river flow into the largest one it touches, instead of beside it.
+	fn join(&mut self, globe: Globe, cells: &[Cell]) {
+		let runoff = self.runoff(cells);
+		let mut rank = vec![NONE; cells.len()];
+		for (index, id) in (0..).zip(&self.order) {
+			rank[*id as usize] = index;
+		}
+		for &id in &self.order {
+			let i = id as usize;
+			let mut down = self.down[i] as usize;
+			if runoff[i] < SOURCE || self.down[down] == NONE {
+				continue;
+			}
+			for next in globe.neighbors(id) {
+				let n = next as usize;
+				// Only to cells the flood reached before, so no river runs in circles. Only
+				// within a hollow or outside of all, so no lake gets another outlet.
+				if rank[n] < rank[i]
+					&& runoff[n] > runoff[down]
+					&& self.hollow[n] == self.hollow[i]
+					&& cells[n].height < cells[i].height + 20.0
+				{
+					down = n;
+				}
+			}
+			self.down[i] = u32::try_from(down).expect("cells are numbered by u32");
+		}
+	}
+
+	/// Collects the rain, and finds the height of the water in rivers and lakes.
+	fn drain(&self, seed: u64, globe: Globe, cells: &[Cell]) -> Drainage {
+		let runoff = self.runoff(cells);
 		let is_full: Vec<bool> = (0..)
 			.zip(&self.hollows)
 			.map(|(index, hollow)| {
@@ -405,6 +440,27 @@ mod tests {
 			assert!(below.down.is_none() || below.runoff > node.runoff);
 			assert!(below.up.contains(id));
 		}
+	}
+
+	#[test]
+	fn rivers_join_a_larger_one_beside_them() {
+		let drainage = drainage();
+		let (mut all, mut apart) = (0, 0);
+		for (id, node) in &drainage.rivers {
+			let Some(down) = node.down else { continue };
+			let largest = drainage
+				.globe
+				.neighbors(*id)
+				.into_iter()
+				.filter_map(|n| Some((n, drainage.rivers.get(&n)?)))
+				.filter(|(n, other)| *n != down && other.down.is_some() && !node.up.contains(n))
+				.map(|(_, other)| other.runoff)
+				.fold(0.0, f32::max);
+			all += 1;
+			apart += u32::from(largest > drainage.rivers[&down].runoff);
+		}
+		let share = f64::from(apart) / f64::from(all);
+		assert!(share < 0.05, "{share} of the rivers pass by a larger one");
 	}
 
 	#[test]

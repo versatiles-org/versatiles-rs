@@ -483,8 +483,11 @@ mod tests {
 			.filter(|node| node.down.is_some() && node.position[2].abs() < 0.8)
 			.max_by(|a, b| a.runoff.total_cmp(&b.runoff))
 			.unwrap();
-		let [x, y, z] = river.position.map(f64::from);
-		TileCoord::from_geo(y.atan2(x).to_degrees(), z.asin().to_degrees(), level).unwrap()
+		// Rivers cut the corners at their nodes, but always pass halfway between two.
+		let below = &drainage.rivers[&river.down.unwrap()];
+		let [x, y, z] = [0, 1, 2].map(|i| f64::from(river.position[i] + below.position[i]));
+		let latitude = z.atan2(x.hypot(y)).to_degrees();
+		TileCoord::from_geo(y.atan2(x).to_degrees(), latitude, level).unwrap()
 	}
 
 	#[test]
