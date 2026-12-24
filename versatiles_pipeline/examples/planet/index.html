@@ -202,6 +202,16 @@
 				cursor: pointer;
 			}
 
+			.maplibregl-ctrl-bottom-left .maplibregl-ctrl-scale {
+				margin-left: 24px;
+				background: none;
+				border-color: var(--snow);
+				color: var(--snow);
+				font: inherit;
+				font-size: 12px;
+				text-shadow: var(--shadow);
+			}
+
 			.notice {
 				position: fixed;
 				inset: 0;
@@ -265,8 +275,8 @@
 
 			// Heights in meters at the ends of the gauge.
 			const GAUGE_RANGE = 6000;
-			const DEM_MAX_ZOOM = 14;
-			const COLOR_MAX_ZOOM = 17;
+			const DEM_MAX_ZOOM = 16;
+			const COLOR_MAX_ZOOM = 19;
 			const TILE_SIZE = 512;
 
 			// Colours of the sea by depth, as `from_planet output=rgb` draws it.
@@ -378,6 +388,7 @@
 				return ['interpolate', ['linear'], ['elevation'], ...stops.flat()];
 			}
 
+			const shadeStrength = (level) => (level < 0 ? 0.35 : 0.25);
 			const surfaceTiles = (planet, level) => [`surface://${planet}-dem/${level}/{z}/{x}/{y}`];
 
 			function createStyle(planet, level) {
@@ -410,12 +421,11 @@
 							paint: { 'color-relief-color': seaColors(level) },
 						},
 						{
-							// The colours are lit already, except for a sea floor that has fallen dry.
+							// The colours are lit a little already, except for a sea floor that has fallen dry.
 							id: 'shade',
 							type: 'hillshade',
 							source: 'shade',
-							layout: { visibility: level < 0 ? 'visible' : 'none' },
-							paint: { 'hillshade-exaggeration': 0.35, 'hillshade-illumination-direction': 315 },
+							paint: { 'hillshade-exaggeration': shadeStrength(level), 'hillshade-illumination-direction': 315 },
 						},
 					],
 				};
@@ -434,12 +444,13 @@
 					center: [-40, 15],
 					// The globe's radius is 512 * 2^zoom / 2π pixels: most of the shorter side.
 					zoom: Math.log2(size) - 7.5,
-					maxZoom: 17,
+					maxZoom: 19,
 					maxPitch: 80,
 					hash: 'view',
 					attributionControl: false,
 				});
 				map.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-left');
+				map.addControl(new maplibregl.ScaleControl({ maxWidth: 140 }), 'bottom-left');
 
 				const relief = $('#relief');
 				const applyRelief = () => {
@@ -487,7 +498,7 @@
 				const applyLevel = () => {
 					previewLevel();
 					if (!map.getLayer('shade')) return;
-					map.setLayoutProperty('shade', 'visibility', state.level < 0 ? 'visible' : 'none');
+					map.setPaintProperty('shade', 'hillshade-exaggeration', shadeStrength(state.level));
 					map.getSource('surface').setTiles(surfaceTiles(state.planet, state.level));
 					map.getSource('shade').setTiles(surfaceTiles(state.planet, state.level));
 				};
