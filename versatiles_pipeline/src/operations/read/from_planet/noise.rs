@@ -175,6 +175,23 @@ pub struct Start {
 	amplitude: f64,
 }
 
+impl Start {
+	/// The same octave with amplitude 1.
+	pub fn normalized(self) -> Self {
+		Self { amplitude: 1.0, ..self }
+	}
+
+	/// How strong the octaves of `fractal` from here on are in pixels of size `pixel`,
+	/// without what pixels of size `coarse` show.
+	pub fn strength(&self, fractal: &Fractal, pixel: f64, coarse: f64) -> f64 {
+		if self.octave < fractal.octaves {
+			self.amplitude * (visibility(self.wavelength, pixel) - visibility(self.wavelength, coarse)).max(0.0)
+		} else {
+			0.0
+		}
+	}
+}
+
 /// Gullies that run down a slope, each octave branching off the one before.
 ///
 /// This stands in for erosion, which is a process no tile could compute alone:

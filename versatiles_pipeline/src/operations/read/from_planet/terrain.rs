@@ -83,6 +83,9 @@ const GULLIES: Gullies = Gullies {
 	octaves: 7,
 };
 
+/// Those that a sketch has.
+const WIDE_GULLIES: Gullies = Gullies { octaves: 2, ..GULLIES };
+
 /// Heights in meters where the last gullies are, and where they are as deep as on
 /// land. Canyons run down the continental slopes, but the deep sea floor is a plain.
 const GULLIES_FADE: (f64, f64) = (-3500.0, -2500.0);
@@ -180,22 +183,35 @@ pub fn elevation(spot: Spot, landform: Landform, slope: [f64; 3]) -> f64 {
 	let Spot {
 		seed, position, pixel, ..
 	} = spot;
-	if pixel >= COARSE_PIXEL * 2.0 {
+	let coarse = spot.coarse();
+	if pixel >= coarse * 2.0 {
 		return landform.height;
 	}
-	let hills = landform.hills * spot.detail(&HILLS, COARSE_PIXEL);
+	// In a sketch at low zoom levels, the landforms lack the finer ridges and coasts.
+	let ridges = if coarse > COARSE_PIXEL {
+		let coast = profile(landform.continent + spot.detail(&CONTINENTS, coarse)) - profile(landform.continent);
+		60.0 * landform.crags * spot.detail(&MOUNTAINS, coarse) + coast
+	} else {
+		0.0
+	};
+	let hills = landform.hills * spot.detail(&HILLS, coarse);
 	let crags = landform.crags * spot.smooth(&CRAGS);
 	let (deepest, full) = GULLIES_FADE;
-	let gullied = smoothstep((landform.height - deepest) / (full - deepest));
+	let mut gullied = smoothstep((landform.height - deepest) / (full - deepest));
+	if spot.is_sketch() {
+		// Under dunes, they can hardly be seen.
+		gullied *= 1.0 - landform.dunes;
+	}
 	// They are slow to compute, and most of the planet is deep sea.
 	let gullies = if gullied > 0.0 {
-		gullied * GULLIES.height(seed, position, pixel, slope.map(|v| v / PLANET_RADIUS))
+		let gullies = if spot.is_sketch() { WIDE_GULLIES } else { GULLIES };
+		gullied * gullies.height(seed, position, pixel, slope.map(|v| v / PLANET_RADIUS))
 	} else {
 		0.0
 	};
 	// Sand fills hollows, and no water runs down on it.
-	let rough = hills + crags + PLANET_RADIUS * gullies;
-	let sand = dunes::height(seed, position, pixel, landform.dunes);
+	let rough = hills + crags + ridges + PLANET_RADIUS * gullies;
+	let sand = dunes::height(spot, landform.dunes);
 	let height = landform.height + rough * (1.0 - 0.85 * landform.dunes) + sand;
 	coast::shape(position, pixel, &landform, slope, height)
 }

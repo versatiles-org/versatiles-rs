@@ -36,11 +36,20 @@ pub struct Landforms {
 }
 
 impl Landforms {
+	/// `coarse` is the pixel size that separates the landforms from their details, and
+	/// `points` is how many grid points there are at least for a pixel of that size.
 	/// With `water`, the rivers and lakes shape the land.
-	pub fn new(terrain: &Terrain, projection: &Projection, tile_size: u32, mut water: Option<&mut WaterFinder>) -> Self {
-		// At least eight grid points for the finest forms, everywhere on the map.
+	pub fn new(
+		terrain: &Terrain,
+		projection: &Projection,
+		tile_size: u32,
+		coarse: f64,
+		points: f64,
+		mut water: Option<&mut WaterFinder>,
+	) -> Self {
+		// The finest forms are two of these pixels wide.
 		let mut step = MAX_STEP;
-		while step > 1 && f64::from(step) * projection.radians_per_pixel > COARSE_PIXEL / 4.0 {
+		while step > 1 && f64::from(step) * projection.radians_per_pixel > coarse / points {
 			step /= 2;
 		}
 		let width = (tile_size / step + 1) as usize + 2 * usize::from(MARGIN);
@@ -54,7 +63,7 @@ impl Landforms {
 			let latitude = projection.latitude(offset(j));
 			values.extend(columns.iter().map(|(sin_lon, cos_lon)| {
 				let position = [latitude.cos * cos_lon, latitude.cos * sin_lon, latitude.sin];
-				let mut landform = terrain.landform(position, latitude.pixel);
+				let mut landform = terrain.landform(position, if step == 1 { latitude.pixel } else { coarse });
 				if let Some(water) = &mut water {
 					water.shape(position, latitude.pixel, &mut landform);
 				}
@@ -178,7 +187,7 @@ mod tests {
 			let scale = 1 << (level - 8);
 			let coord = TileCoord::new(level, 85 * scale, 113 * scale).unwrap();
 			let projection = Projection::new(&coord, 256);
-			let landforms = Landforms::new(&terrain, &projection, 256, None);
+			let landforms = Landforms::new(&terrain, &projection, 256, COARSE_PIXEL, 4.0, None);
 			assert_eq!(landforms.step, step, "at level {level}");
 			for py in [-1, 0, 77, 255, 256] {
 				let latitude = projection.latitude(f64::from(py) + 0.5);

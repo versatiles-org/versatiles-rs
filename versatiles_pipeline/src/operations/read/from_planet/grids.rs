@@ -5,11 +5,12 @@
 //! is aligned to the tile's edges and reaches beyond them, and which octaves are on it
 //! depends on the zoom level alone. So adjacent tiles fit together.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell};
 
 use super::{
 	Projection,
 	noise::{Fractal, Start},
+	terrain::COARSE_PIXEL,
 };
 
 /// Distance between grid points in pixels. Divides every tile size.
@@ -25,6 +26,17 @@ const MARGIN: u8 = 2;
 /// Upper limit of [`Fractal::stream`] for the fractals on a grid.
 const STREAMS: usize = 64;
 
+/// The only fine noise of a sketch. Everything takes its details from here.
+const TEXTURE: Fractal = Fractal {
+	stream: 63,
+	frequency: 1.0,
+	gain: 0.62,
+	octaves: 40,
+};
+
+/// Pixel size, in planet radii, that is fine enough for the shapes of continents: 130 km.
+const CONTINENTAL: f64 = 0.02;
+
 /// The grids of a tile, one for every fractal, computed when first needed.
 pub struct Grids {
 	seed: u64,
@@ -32,11 +44,19 @@ pub struct Grids {
 	/// Grid points per row. The first is [`MARGIN`] steps outside of the tile.
 	width: usize,
 	by_stream: Vec<OnceCell<Grid>>,
+	/// In a sketch, the first octave of [`TEXTURE`] that is not on a grid.
+	texture: Option<Start>,
+	/// Pixel size that separates the landforms from their details, in planet radii.
+	pub coarse: f64,
 	/// Weights of the four points around a pixel, by its distance from the second one.
 	taps: [[f64; 4]; STEP as usize],
 }
 
 struct Grid {
+	/// The row of pixels that `across` is for.
+	row: Cell<Option<i32>>,
+	/// The grid interpolated down to that row.
+	across: Vec<Cell<f64>>,
 	/// Only what pixels of this size cannot show is on it.
 	coarse: f64,
 	values: Vec<f64>,
@@ -45,8 +65,16 @@ struct Grid {
 }
 
 impl Grids {
-	pub fn new(seed: u64, projection: &Projection, tile_size: u32) -> Self {
+	/// A `sketch` looks similar, but is much faster to compute: all noises have the
+	/// same octaves that are too fine for the grid.
+	pub fn new(seed: u64, projection: &Projection, tile_size: u32, sketch: bool) -> Self {
+		let shortest = Self::shortest(projection);
+		// Landforms with this pixel size have waves of at least 32 pixels, as the grid has.
+		// But at the lowest zoom levels, these are not enough for the continents.
+		let coarse = (shortest / 2.0).min(CONTINENTAL.max(4.0 * projection.radians_per_pixel));
 		Self {
+			texture: sketch.then(|| TEXTURE.start(TEXTURE.octaves_down_to(shortest)).normalized()),
+			coarse: if sketch { coarse.max(COARSE_PIXEL) } else { COARSE_PIXEL },
 			seed,
 			projection: *projection,
 			width: tile_size as usize / usize::from(STEP) + 1 + 2 * usize::from(MARGIN),
@@ -55,10 +83,21 @@ impl Grids {
 		}
 	}
 
+	/// The shortest wavelength on a grid. Pixels are largest at the equator, so
+	/// everywhere else there are even more points.
+	fn shortest(projection: &Projection) -> f64 {
+		POINTS * f64::from(STEP) * projection.radians_per_pixel
+	}
+
+	/// The fine noise of a sketch at a pixel, otherwise 0.
+	pub fn texture(&self, position: [f64; 3], pixel: f64) -> f64 {
+		self.texture.map_or(0.0, |start| {
+			TEXTURE.detail_from(&start, self.seed, position, pixel, f64::INFINITY)
+		})
+	}
+
 	fn grid(&self, fractal: &Fractal, coarse: f64) -> Grid {
-		// Pixels are largest at the equator, so everywhere else there are even more points.
-		let shortest = POINTS * f64::from(STEP) * self.projection.radians_per_pixel;
-		let octaves = fractal.octaves_down_to(shortest);
+		let octaves = fractal.octaves_down_to(Self::shortest(&self.projection));
 		let offset = |index: usize| (index as f64 - f64::from(MARGIN)) * f64::from(STEP);
 		let mut values = Vec::new();
 		if octaves > 0 {
@@ -75,35 +114,44 @@ impl Grids {
 			}
 		}
 		Grid {
+			row: Cell::new(None),
+			across: vec![Cell::new(0.0); self.width],
 			coarse,
 			values,
 			rest: fractal.start(octaves),
 		}
 	}
 
-	/// The value of the grid at a pixel, at most one outside of the tile.
-	fn interpolate(&self, values: &[f64], (px, py): (i32, i32)) -> f64 {
-		if values.is_empty() {
+	/// The value of the grid at a pixel, which may be a few outside of the tile.
+	fn interpolate(&self, grid: &Grid, (px, py): (i32, i32)) -> f64 {
+		if grid.values.is_empty() {
 			return 0.0;
 		}
-		let split = |pixel: i32| {
-			let pixel =
-				usize::try_from(pixel + i32::from(MARGIN * STEP)).expect("pixels are at most one outside of the tile");
-			(pixel / usize::from(STEP) - 1, &self.taps[pixel % usize::from(STEP)])
-		};
-		let ((i, across), (j, down)) = (split(px), split(py));
-		(0..4)
-			.map(|row| {
-				let first = (j + row) * self.width + i;
-				let points = &values[first..first + 4];
-				down[row]
-					* points
-						.iter()
-						.zip(across)
-						.map(|(value, weight)| value * weight)
-						.sum::<f64>()
-			})
-			.sum()
+		// Pixels are asked for row by row, so most of the work is done once per row.
+		if grid.row.get() != Some(py) {
+			let (first, down) = self.taps(py);
+			for (i, value) in grid.across.iter().enumerate() {
+				value.set(
+					(0..4)
+						.map(|j| down[j] * grid.values[(first + j) * self.width + i])
+						.sum(),
+				);
+			}
+			grid.row.set(Some(py));
+		}
+		let (first, across) = self.taps(px);
+		let points = &grid.across[first..first + 4];
+		across[0] * points[0].get()
+			+ across[1] * points[1].get()
+			+ across[2] * points[2].get()
+			+ across[3] * points[3].get()
+	}
+
+	/// The first of the four grid points around a pixel, and their weights.
+	fn taps(&self, pixel: i32) -> (usize, &[f64; 4]) {
+		let pixel =
+			usize::try_from(pixel + i32::from(MARGIN * STEP)).expect("pixels are at most a grid step outside of the tile");
+		(pixel / usize::from(STEP) - 1, &self.taps[pixel % usize::from(STEP)])
 	}
 }
 
@@ -129,6 +177,8 @@ pub struct Spot<'a> {
 	pub pixel: f64,
 	/// The grids of the tile it is in, and which pixel it is.
 	grids: Option<(&'a Grids, (i32, i32))>,
+	/// The fine noise of a sketch here, from [`Grids::texture`].
+	texture: f64,
 }
 
 impl<'a> Spot<'a> {
@@ -139,17 +189,34 @@ impl<'a> Spot<'a> {
 			position,
 			pixel,
 			grids: None,
+			texture: 0.0,
 		}
 	}
 
-	/// The pixel `at` of the tile that `grids` are for.
-	pub fn in_tile(grids: &'a Grids, at: (i32, i32), position: [f64; 3], pixel: f64) -> Self {
+	/// The pixel `at` of the tile that `grids` are for. `texture` is from [`Grids::texture`].
+	pub fn in_tile(grids: &'a Grids, at: (i32, i32), position: [f64; 3], pixel: f64, texture: f64) -> Self {
 		Self {
 			seed: grids.seed,
 			position,
 			pixel,
 			grids: Some((grids, at)),
+			texture,
 		}
+	}
+
+	/// Whether this is a pixel of a sketch, where slow details are left out.
+	pub fn is_sketch(&self) -> bool {
+		self.grids.is_some_and(|(grids, _)| grids.texture.is_some())
+	}
+
+	/// In a sketch, the same pixel with only the noise that is on the grids.
+	pub fn without_texture(self) -> Self {
+		Self { texture: 0.0, ..self }
+	}
+
+	/// Pixel size that separates the landforms from their details, in planet radii.
+	pub fn coarse(&self) -> f64 {
+		self.grids.map_or(COARSE_PIXEL, |(grids, _)| grids.coarse)
 	}
 
 	/// The value of [`Fractal::smooth`] here, or in a tile, one very close to it.
@@ -170,7 +237,11 @@ impl<'a> Spot<'a> {
 		};
 		let grid = cell.get_or_init(|| grids.grid(fractal, coarse));
 		debug_assert!(grid.coarse.total_cmp(&coarse).is_eq(), "one grid cannot hold both");
-		grids.interpolate(&grid.values, at) + fractal.detail_from(&grid.rest, seed, position, pixel, coarse)
+		let broad = grids.interpolate(grid, at);
+		if grids.texture.is_some() {
+			return broad + grid.rest.strength(fractal, pixel, coarse) * self.texture;
+		}
+		broad + fractal.detail_from(&grid.rest, seed, position, pixel, coarse)
 	}
 }
 
@@ -197,14 +268,17 @@ mod tests {
 			let coord = TileCoord::new(level, (x * scale) as u32, (y * scale) as u32).unwrap();
 			let size = tile_size.cast_unsigned();
 			let projection = Projection::new(&coord, size);
-			let (whole, details) = (Grids::new(7, &projection, size), Grids::new(7, &projection, size));
+			let (whole, details) = (
+				Grids::new(7, &projection, size, false),
+				Grids::new(7, &projection, size, false),
+			);
 			for py in [-1, 0, 1, 77, tile_size - 1, tile_size] {
 				let latitude = projection.latitude(f64::from(py) + 0.5);
 				for px in -1..=tile_size {
 					let (sin_lon, cos_lon) = projection.longitude(f64::from(px) + 0.5).sin_cos();
 					let position = [latitude.cos * cos_lon, latitude.cos * sin_lon, latitude.sin];
 					let pixel = latitude.pixel;
-					let spot = |grids| Spot::in_tile(grids, (px, py), position, pixel);
+					let spot = |grids| Spot::in_tile(grids, (px, py), position, pixel, 0.0);
 					let exact = FRACTAL.smooth(7, position, pixel);
 					worst.0 = worst.0.max((spot(&whole).smooth(&FRACTAL) - exact).abs());
 					let exact = FRACTAL.detail(7, position, pixel, COARSE);

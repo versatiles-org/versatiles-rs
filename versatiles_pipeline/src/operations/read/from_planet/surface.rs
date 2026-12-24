@@ -151,7 +151,7 @@ pub fn color(
 ) -> [u8; 3] {
 	let look = Look::new(ground).lit(ground);
 	// No tree reaches from the shore to deep water.
-	let color = if are_visible(ground.spot.pixel) && ground.height > -20.0 {
+	let color = if are_visible(ground.spot.pixel) && !ground.spot.is_sketch() && ground.height > -20.0 {
 		let Spot {
 			seed, position, pixel, ..
 		} = ground.spot;
@@ -345,7 +345,9 @@ fn to_sun([x, y, z]: [f64; 3]) -> [f64; 3] {
 
 /// Annual mean temperature at sea level in °C, by the sine of the latitude.
 fn sea_temperature(sin_lat: f64, weather: f64) -> f64 {
-	28.0 - 52.0 * sin_lat.abs().powf(3.5) + 8.0 * weather
+	let z = sin_lat.abs();
+	// The power of 3.5, without a slow call.
+	28.0 - 52.0 * z * z * z * z.sqrt() + 8.0 * weather
 }
 
 /// Annual mean temperature in °C at a height in meters.
@@ -381,7 +383,11 @@ fn moisture(sin_lat: f64, weather: f64, rain: f64, landform: &Landform) -> f64 {
 fn sunlight(ground: &Ground) -> f64 {
 	// From far away, all slopes are gentle. Without exaggeration, no mountain
 	// range would show at a low zoom level.
-	let exaggeration = (ground.pixel_meters / 40.0).powf(0.45).max(1.0);
+	let exaggeration = if ground.pixel_meters > 40.0 {
+		(ground.pixel_meters / 40.0).powf(0.45)
+	} else {
+		1.0
+	};
 	let (east, north) = (ground.slope.0 * exaggeration, ground.slope.1 * exaggeration);
 	let facing = (1.0 + (east - north) * 0.7) / (1.0 + east * east + north * north).sqrt();
 	1.0 + 0.7 * (facing.clamp(0.2, 1.6) - 1.0)

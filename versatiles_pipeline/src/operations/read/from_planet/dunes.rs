@@ -1,10 +1,11 @@
 //! Dunes: waves of sand with a long slope towards the wind, a sharp crest, and a
 //! steep side behind it.
 
-use std::f64::consts::{FRAC_PI_2, TAU};
+use std::f64::consts::TAU;
 
 use super::{
 	biomes::biome_at,
+	grids::Spot,
 	noise::{CELL, Fractal, smoothstep, stripes, visibility},
 	surface,
 	terrain::{Landform, PLANET_RADIUS},
@@ -26,19 +27,44 @@ const TURNS: Fractal = Fractal {
 	octaves: 3,
 };
 
-/// Makes some dunes higher than others. This and the next ones are in units of the
-/// distance between two crests, so that dunes of all sizes have the same shapes.
-const SIZES: Fractal = winding(37, 0.4);
-
-/// Bends the crests, with the wind and across it.
-const BENDS: [Fractal; 2] = [winding(38, 0.3), winding(39, 0.3)];
-
-/// How far [`BENDS`] move a crest.
+/// How far [`Dunes::bends`] move a crest.
 const BEND: f64 = 0.75;
 
 /// How far the lowest dunes are ahead of the highest ones. A small dune wanders
 /// faster, so the low ends of a crest run ahead, and it becomes a crescent.
 const AHEAD: f64 = 0.35;
+
+/// The dunes of one size.
+struct Dunes {
+	/// Distance between their crests in meters.
+	distance: f64,
+	/// Their height in meters.
+	height: f64,
+	/// By how much the wind that has formed them came from another direction, in radians.
+	angle: f64,
+	/// Makes some dunes higher than others.
+	sizes: Fractal,
+	/// Bends the crests, with the wind and across it.
+	bends: [Fractal; 2],
+}
+
+impl Dunes {
+	/// Uses `stream` and the next two for its noise.
+	const fn new(distance: f64, height: f64, angle: f64, stream: u64) -> Self {
+		// Relative to the distance of the crests, so that dunes of all sizes have the same shapes.
+		let per_radius = PLANET_RADIUS / distance;
+		Self {
+			distance,
+			height,
+			angle,
+			sizes: winding(stream, 0.4 * per_radius),
+			bends: [
+				winding(stream + 1, 0.3 * per_radius),
+				winding(stream + 2, 0.3 * per_radius),
+			],
+		}
+	}
+}
 
 const fn winding(stream: u64, frequency: f64) -> Fractal {
 	Fractal {
@@ -52,10 +78,12 @@ const fn winding(stream: u64, frequency: f64) -> Fractal {
 /// Main direction of the wind, across the crests of the dunes.
 const WIND: [f64; 3] = [0.36, 0.48, 0.8];
 
-/// The dunes by the distance between their crests in meters: large ones, smaller
-/// ones on their backs, and those on these. With their height in meters, and by
-/// how much the wind that has formed them came from another direction, in radians.
-const DUNES: [(f64, f64, f64); 3] = [(1300.0, 75.0, 0.0), (190.0, 7.0, 0.5), (33.0, 0.8, 0.2)];
+/// Large dunes, smaller ones on their backs, and those on these.
+const DUNES: [Dunes; 3] = [
+	Dunes::new(1300.0, 75.0, 0.0, 37),
+	Dunes::new(190.0, 7.0, 0.5, 42),
+	Dunes::new(33.0, 0.8, 0.2, 45),
+];
 
 /// Waves per cell of noise, so crests are a few times as long as they are apart.
 const WAVES: f64 = 2.6;
@@ -89,32 +117,41 @@ pub fn cover(seed: u64, position: [f64; 3], pixel: f64, landform: &Landform) -> 
 }
 
 /// Height of the dunes in meters, where they cover the share `cover` of the ground.
-pub fn height(seed: u64, position: [f64; 3], pixel: f64, cover: f64) -> f64 {
+///
+/// A sketch has only the largest of them.
+pub fn height(spot: Spot, cover: f64) -> f64 {
+	let Spot {
+		seed, position, pixel, ..
+	} = spot;
 	if cover <= 0.0 || pixel > TOO_LARGE {
 		return 0.0;
 	}
-	let turn = 1.6 * TURNS.smooth(seed, position, pixel);
+	// The noise of a sketch is so fine that crests would look torn.
+	let spot = spot.without_texture();
+	let turn = 1.6 * spot.smooth(&TURNS);
+	let sizes = if spot.is_sketch() { 1 } else { DUNES.len() };
 	DUNES
 		.iter()
+		.take(sizes)
 		.zip(0u64..)
-		.map(|((distance, height, angle), index)| {
-			let wavelength = distance / PLANET_RADIUS;
+		.map(|(dunes, index)| {
+			let Dunes { height, angle, .. } = dunes;
+			let wavelength = dunes.distance / PLANET_RADIUS;
 			let visible = visibility(wavelength, pixel);
 			if visible <= 0.0 {
 				return MEAN * height * cover;
 			}
 			let seed = seed ^ (0x6475_6e65 + index);
 			let place = position.map(|v| v / wavelength);
-			let [size, bend, aside] =
-				[SIZES, BENDS[0], BENDS[1]].map(|fractal| fractal.smooth(seed, place, pixel / wavelength));
-			let forward = wind(position, turn + angle);
-			let sideways = wind(position, turn + angle + FRAC_PI_2);
+			let size = spot.smooth(&dunes.sizes);
+			let [bend, aside] = [0, 1].map(|i| spot.smooth(&dunes.bends[i]));
+			let (forward, sideways) = wind(position, turn + angle);
 			let shift = BEND * bend + AHEAD * size;
 			let place = [0, 1, 2].map(|i| (place[i] + shift * forward[i] + BEND * aside * sideways[i]) / WAVES);
 			let (sin, cos) = stripes(seed, place, forward.map(|v| v * WAVES / CELL));
 			let size = (1.0 + 1.3 * size).clamp(0.15, 1.4);
 			// Where waves cancel each other out, a crest ends or splits.
-			let whole = smoothstep(sin.hypot(cos) / 0.6);
+			let whole = smoothstep((sin * sin + cos * cos).sqrt() / 0.6);
 			let shape = profile(sin.atan2(cos) / TAU + 0.5) * size;
 			// Little sand makes small dunes.
 			(MEAN + (shape - MEAN) * whole * visible) * height * cover
@@ -130,12 +167,12 @@ fn profile(way: f64) -> f64 {
 	} else {
 		// Sand slides down at the same angle everywhere, and piles up at the foot.
 		let left = (1.0 - way) / (1.0 - BACK);
-		left.powf(1.25)
+		left * left.sqrt().sqrt()
 	}
 }
 
-/// Unit vector along the ground with the wind, turned by an angle.
-fn wind(up: [f64; 3], angle: f64) -> [f64; 3] {
+/// Unit vectors along the ground with the wind, turned by an angle, and across it.
+fn wind(up: [f64; 3], angle: f64) -> ([f64; 3], [f64; 3]) {
 	let rise: f64 = (0..3).map(|i| up[i] * WIND[i]).sum();
 	let along = [0, 1, 2].map(|i| WIND[i] - rise * up[i]);
 	let length = along.iter().map(|v| v * v).sum::<f64>().sqrt().max(1e-9);
@@ -146,7 +183,10 @@ fn wind(up: [f64; 3], angle: f64) -> [f64; 3] {
 		up[0] * along[1] - up[1] * along[0],
 	];
 	let (sin, cos) = angle.sin_cos();
-	[0, 1, 2].map(|i| cos * along[i] + sin * aside[i])
+	(
+		[0, 1, 2].map(|i| cos * along[i] + sin * aside[i]),
+		[0, 1, 2].map(|i| cos * aside[i] - sin * along[i]),
+	)
 }
 
 #[cfg(test)]
@@ -166,12 +206,12 @@ mod tests {
 	fn dunes_rise_slowly_and_are_hardly_ever_steeper_than_sand_can_lie() {
 		const STEP: f64 = 5.0;
 		let mut position = [0.6, 0.0, 0.8];
-		let mut last = height(1, position, 1e-7, 1.0);
+		let mut last = height(Spot::anywhere(1, position, 1e-7), 1.0);
 		let (mut up, mut too_steep) = (0, 0);
 		for _ in 0..8000 {
-			let along = wind(position, 1.6 * TURNS.smooth(1, position, 1e-7));
+			let (along, _) = wind(position, 1.6 * TURNS.smooth(1, position, 1e-7));
 			position = super::super::globe::normalize([0, 1, 2].map(|i| position[i] + along[i] * STEP / PLANET_RADIUS));
-			let now = height(1, position, 1e-7, 1.0);
+			let now = height(Spot::anywhere(1, position, 1e-7), 1.0);
 			assert!((0.0..200.0).contains(&now), "{now} m");
 			up += u32::from(now > last);
 			// Loose sand slides at 34°.
@@ -184,7 +224,7 @@ mod tests {
 
 	#[test]
 	fn no_dunes_without_sand_or_from_far_away() {
-		assert!(height(1, [0.6, 0.0, 0.8], 1e-6, 0.0).abs() < 1e-9);
-		assert!(height(1, [0.6, 0.0, 0.8], 1e-3, 1.0).abs() < 1e-9);
+		assert!(height(Spot::anywhere(1, [0.6, 0.0, 0.8], 1e-6), 0.0).abs() < 1e-9);
+		assert!(height(Spot::anywhere(1, [0.6, 0.0, 0.8], 1e-3), 1.0).abs() < 1e-9);
 	}
 }

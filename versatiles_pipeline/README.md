@@ -429,6 +429,12 @@ A river depends on all the land upstream, so the water of the whole planet is co
 
 Set it for all outputs of a planet or for none, or the heights will not match the colours.
 
+To test a server or a frontend, `fast=true` draws a sketch of the same planet several times as fast. It has fewer details and no single trees, and its heights differ a little.
+
+```vpl
+from_planet output=rgb fast=true
+```
+
 ### Parameters
 
 - _`seed`: u32 (optional)_ - Number that selects the planet. Defaults to `60`.
@@ -436,6 +442,7 @@ Set it for all outputs of a planet or for none, or the heights will not match th
 - _`encoding`: DemEncoding (optional)_ - Values: `mapbox`, `terrarium`. How elevation is packed into the RGB channels, for `output=dem`. Defaults to `mapbox`.
 - _`tile_size`: TileSize (optional)_ - Values: `256`, `512`. Tile size in pixels. Defaults to `512`.
 - _`rivers`: bool (optional)_ - Adds rivers and lakes, which costs time at startup and memory. Defaults to `false`.
+- _`fast`: bool (optional)_ - Draws a simpler planet several times as fast, for tests. Defaults to `false`.
 
 ---
 

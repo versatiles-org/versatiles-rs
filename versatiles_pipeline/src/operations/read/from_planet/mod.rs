@@ -93,6 +93,14 @@ use crate::{
 ///
 /// Set it for all outputs of a planet or for none, or the heights will not match
 /// the colours.
+///
+/// To test a server or a frontend, `fast=true` draws a sketch of the same planet
+/// several times as fast. It has fewer details and no single trees, and its heights
+/// differ a little.
+///
+/// ```vpl
+/// from_planet output=rgb fast=true
+/// ```
 struct Args {
 	/// Number that selects the planet. Defaults to `60`.
 	#[vpl(default = "60")]
@@ -109,6 +117,9 @@ struct Args {
 	/// Adds rivers and lakes, which costs time at startup and memory. Defaults to `false`.
 	#[vpl(default = "false")]
 	rivers: Option<bool>,
+	/// Draws a simpler planet several times as fast, for tests. Defaults to `false`.
+	#[vpl(default = "false")]
+	fast: Option<bool>,
 }
 
 /// Where the pixels of a tile are on the sphere. Pixel positions are measured
@@ -197,6 +208,8 @@ struct Renderer {
 	drainage: Option<Arc<Drainage>>,
 	style: Style,
 	tile_size: u32,
+	/// Leaves out what is slow to compute.
+	fast: bool,
 }
 
 /// The terrain at the pixels of a tile, row by row.
@@ -209,6 +222,8 @@ struct Relief {
 	slopes: Vec<[f64; 3]>,
 	/// Rivers and lakes. Empty if the planet has none.
 	water: Vec<Water>,
+	/// The fine noise. Empty if everything has its own.
+	textures: Vec<f64>,
 }
 
 impl Renderer {
@@ -264,8 +279,16 @@ impl Renderer {
 	fn relief(&self, projection: &Projection, border: u8) -> Relief {
 		let pixels = -i32::from(border)..self.tile_size.cast_signed() + i32::from(border);
 		let mut water = self.water_finder();
-		let landforms = Landforms::new(&self.terrain, projection, self.tile_size, water.as_mut());
-		let grids = Grids::new(self.terrain.seed, projection, self.tile_size);
+		let grids = Grids::new(self.terrain.seed, projection, self.tile_size, self.fast);
+		let points = if self.fast { 2.0 } else { 4.0 };
+		let landforms = Landforms::new(
+			&self.terrain,
+			projection,
+			self.tile_size,
+			grids.coarse,
+			points,
+			water.as_mut(),
+		);
 		let columns: Vec<(f64, f64)> = pixels
 			.clone()
 			.map(|px| projection.longitude(f64::from(px) + 0.5).sin_cos())
@@ -276,6 +299,7 @@ impl Renderer {
 			landforms: Vec::with_capacity(columns.len() * columns.len()),
 			slopes: Vec::with_capacity(columns.len() * columns.len()),
 			water: Vec::new(),
+			textures: Vec::new(),
 		};
 		for py in pixels.clone() {
 			let latitude = projection.latitude(f64::from(py) + 0.5);
@@ -289,7 +313,12 @@ impl Renderer {
 					cos * north,
 				];
 				let position = [cos * cos_lon, cos * sin_lon, sin];
-				let mut height = terrain::elevation(Spot::in_tile(&grids, (px, py), position, pixel), landform, slope);
+				let texture = grids.texture(position, pixel);
+				if self.fast {
+					relief.textures.push(texture);
+				}
+				let spot = Spot::in_tile(&grids, (px, py), position, pixel, texture);
+				let mut height = terrain::elevation(spot, landform, slope);
 				if let Some(finder) = &mut water {
 					let surface: Surface = finder.surface(position, pixel, &landform, height);
 					height = surface.height;
@@ -312,6 +341,7 @@ impl Renderer {
 			landforms,
 			slopes,
 			water,
+			textures,
 		} = self.relief(projection, 1);
 		let width = size + 2;
 		let columns: Vec<(f64, f64)> = (0..size)
@@ -321,16 +351,17 @@ impl Renderer {
 		let mut colors = Vec::with_capacity(size * size * 3);
 		let mut forest = Forest::default();
 		let mut finder = self.water_finder();
-		let grids = Grids::new(self.terrain.seed, projection, self.tile_size);
+		let grids = Grids::new(self.terrain.seed, projection, self.tile_size, self.fast);
 		for (y, py) in (0_i32..).zip(0..size) {
 			let Latitude { sin, cos, pixel } = projection.latitude(py as f64 + 0.5);
 			let pixel_meters = pixel * PLANET_RADIUS;
 			for ((x, px), (sin_lon, cos_lon)) in (0_i32..).zip(0..size).zip(&columns) {
 				let index = (py + 1) * width + px + 1;
 				let position = [cos * cos_lon, cos * sin_lon, sin];
+				let texture = textures.get(index).copied().unwrap_or_default();
 				colors.extend(surface::color(
 					&Ground {
-						spot: Spot::in_tile(&grids, (x, y), position, pixel),
+						spot: Spot::in_tile(&grids, (x, y), position, pixel, texture),
 						pixel_meters,
 						height: heights[index],
 						landform: landforms[index],
@@ -367,6 +398,9 @@ impl Renderer {
 			// Marked lossless, so that a `raster_format format=webp` behind this
 			// operation keeps the heights intact.
 			tile.set_format_quality(Some(100));
+		}
+		if self.fast {
+			tile.set_format_effort(Some(0));
 		}
 		Ok(tile)
 	}
@@ -407,6 +441,7 @@ impl Operation {
 			drainage,
 			style,
 			tile_size: u32::from(args.tile_size.map_or(512, |size| size.size())),
+			fast: args.fast.unwrap_or(false),
 		};
 
 		let metadata = TileSourceMetadata::new(
@@ -479,6 +514,7 @@ mod tests {
 			drainage: None,
 			style: Style::Heights(DemEncoding::Mapbox),
 			tile_size: 256,
+			fast: false,
 		}
 	}
 
@@ -815,6 +851,59 @@ mod tests {
 		Ok(())
 	}
 
+	/// The same planet at all zoom levels, only with other details.
+	#[test]
+	fn a_fast_planet_resembles_the_normal_one() {
+		let normal = renderer(1);
+		let fast = Renderer {
+			fast: true,
+			..renderer(1)
+		};
+		for (level, x, y) in [(0, 0, 0), (3, 2, 3), (6, 21, 28), (10, 340, 452), (15, 10880, 14470)] {
+			let projection = Projection::new(&TileCoord::new(level, x, y).unwrap(), 256);
+			let [normal, fast] = [&normal, &fast].map(|renderer| renderer.relief(&projection, 0).heights);
+			let count = normal.len() as f64;
+			let error = normal.iter().zip(&fast).map(|(a, b)| (a - b).abs()).sum::<f64>() / count;
+			// At low levels, the slopes from the continents down to the deep sea are only a
+			// few pixels wide, and their details are others.
+			let (limit, land_limit) = if level < 6 { (800.0, 0.15) } else { (200.0, 0.1) };
+			assert!(error > 0.0 && error < limit, "{error} m off at level {level}");
+			let land = normal
+				.iter()
+				.zip(&fast)
+				.filter(|(a, b)| (**a < 0.0) != (**b < 0.0))
+				.count() as f64
+				/ count;
+			assert!(
+				land < land_limit,
+				"{land} of the pixels changed between land and sea at level {level}"
+			);
+		}
+	}
+
+	#[test]
+	fn fast_tiles_have_no_seams() {
+		let fast = Renderer {
+			fast: true,
+			..renderer(1)
+		};
+		for (level, x, y) in [(2, 1, 1), (6, 21, 28), (10, 340, 452), (15, 10880, 14470)] {
+			// The border of one tile is the edge of the next.
+			let relief = |x: u32, border: u8| {
+				let projection = Projection::new(&TileCoord::new(level, x, y).unwrap(), 256);
+				fast.relief(&projection, border).heights
+			};
+			let (left, right) = (relief(x, 1), relief(x + 1, 0));
+			for row in 0..256 {
+				let (beyond, edge) = (left[(row + 1) * 258 + 257], right[row * 256]);
+				assert!(
+					(beyond - edge).abs() < 1e-6,
+					"{beyond} m is not {edge} m at level {level}"
+				);
+			}
+		}
+	}
+
 	#[tokio::test]
 	async fn builds_from_vpl() -> Result<()> {
 		let factory = PipelineFactory::new_dummy();
@@ -825,13 +914,16 @@ mod tests {
 				256,
 				TileSchema::RasterDEMTerrarium,
 			),
+			("from_planet fast=true", 512, TileSchema::RasterDEMMapbox),
+			("from_planet output=rgb fast=true", 512, TileSchema::RasterRGB),
 		] {
 			let op = factory.operation_from_vpl(vpl).await?;
+			let is_dem = schema != TileSchema::RasterRGB;
 			assert_eq!(op.tilejson().tile_schema, Some(schema));
 			assert_eq!(op.tilejson().tile_size.map(|s| s.size()), Some(size));
 
 			let tile = op.tile(&TileCoord::new(3, 1, 2)?).await?.unwrap();
-			assert_eq!(tile.format_quality(), Some(100));
+			assert_eq!(tile.format_quality(), is_dem.then_some(100));
 			assert!(!tile.into_blob(&Uncompressed)?.is_empty());
 		}
 		Ok(())
