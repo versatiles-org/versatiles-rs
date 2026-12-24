@@ -271,7 +271,12 @@ impl<'a> WaterFinder<'a> {
 			let drawn = valley.width.max(1.2 * pixel);
 			let strength = visible * (valley.width / drawn).powf(0.45);
 			let share = strength * ((drawn / 2.0 - valley.distance) / pixel + 0.5).clamp(0.0, 1.0);
-			if share > channel.map_or(0.0, |(share, _)| share) {
+			// In the middle of a river, several of its pieces overlap. Only with the
+			// closest one, the water has no steps.
+			let is_better = channel.map_or(share > 0.0, |(best, other)| {
+				share > best + 1e-9 || (share > best - 1e-9 && valley.distance < other.distance)
+			});
+			if is_better {
 				channel = Some((share, valley));
 			}
 		}
