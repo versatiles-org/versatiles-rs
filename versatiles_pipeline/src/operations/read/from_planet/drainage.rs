@@ -264,7 +264,6 @@ fn survey(terrain: &Terrain, globe: Globe) -> Vec<Cell> {
 			});
 		}
 	});
-	drop(pieces);
 	cells
 }
 
