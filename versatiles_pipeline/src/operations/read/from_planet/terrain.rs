@@ -1,6 +1,9 @@
 //! The heights of an invented planet: continents, sea floor, mountains and hills.
 
-use super::noise::{Fractal, Gullies, smoothstep};
+use super::{
+	coast,
+	noise::{Fractal, Gullies, smoothstep},
+};
 
 /// Bends the continents, so that they do not look like blobs. A higher gain would
 /// stretch some coasts into parallel streaks.
@@ -158,6 +161,7 @@ impl Terrain {
 			cut: 0.0,
 			buried: 0.0,
 			drowned: 0.0,
+			coast: 0.0,
 		}
 	}
 
@@ -173,7 +177,8 @@ impl Terrain {
 		let hills = landform.hills * HILLS.detail(seed, position, pixel, COARSE_PIXEL);
 		let crags = landform.crags * CRAGS.smooth(seed, position, pixel);
 		let gullies = GULLIES.height(seed, position, pixel, slope.map(|v| v / PLANET_RADIUS));
-		landform.height + hills + crags + PLANET_RADIUS * gullies
+		let height = landform.height + hills + crags + PLANET_RADIUS * gullies;
+		coast::shape(position, pixel, &landform, slope, height)
 	}
 }
 
@@ -196,11 +201,13 @@ pub struct Landform {
 	pub buried: f64,
 	/// How much of a river's course here lies in the sea, in 0..=1.
 	pub drowned: f64,
+	/// Next to the sea, how well the coast withstands it: see [`coast::resistance`].
+	pub coast: f64,
 }
 
 /// The way to where the wind comes from, about 400 km long. As on Earth, it blows
 /// from the east in the tropics and from the west beyond 30°.
-fn upwind([x, y, z]: [f64; 3]) -> [f64; 3] {
+pub fn upwind([x, y, z]: [f64; 3]) -> [f64; 3] {
 	// cos(3 * latitude) towards the east. The sine of the latitude is `z`.
 	let strength = 0.06 * (4.0 * (1.0 - z * z) - 3.0);
 	[-y * strength, x * strength, 0.0]

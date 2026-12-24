@@ -31,28 +31,31 @@ pub struct Rock {
 	pub soil: Color,
 	/// How clearly it is layered, in 0..=1.
 	layers: f64,
+	/// How well it withstands the waves of the sea, in 0..=1.
+	pub hardness: f64,
 }
 
-const fn rock(cliff: u32, soil: u32, layers: f64) -> Rock {
+const fn rock(cliff: u32, soil: u32, layers: f64, hardness: f64) -> Rock {
 	Rock {
 		cliff: rgb(cliff),
 		soil: rgb(soil),
 		layers,
+		hardness,
 	}
 }
 
 /// The rocks by the value of [`PROVINCES`] below which they are found.
 const ROCKS: [(f64, Rock); 5] = [
 	// Basalt, dark and without layers.
-	(-0.36, rock(0x4f4a47, 0x6e655c, 0.2)),
+	(-0.36, rock(0x4f4a47, 0x6e655c, 0.2, 0.9)),
 	// Granite.
-	(-0.08, rock(0x857c73, 0xc4ae8b, 0.0)),
+	(-0.08, rock(0x857c73, 0xc4ae8b, 0.0, 1.0)),
 	// Yellow sandstone.
-	(0.14, rock(0x9a8160, 0xd9b984, 0.7)),
+	(0.14, rock(0x9a8160, 0xd9b984, 0.7, 0.3)),
 	// Red sandstone, coloured by iron.
-	(0.38, rock(0x8f4e30, 0xb26a3e, 1.0)),
+	(0.38, rock(0x8f4e30, 0xb26a3e, 1.0, 0.5)),
 	// Limestone.
-	(f64::INFINITY, rock(0xb5aa94, 0xd8cbb0, 0.6)),
+	(f64::INFINITY, rock(0xb5aa94, 0xd8cbb0, 0.6, 0.7)),
 ];
 
 /// The rock at a position on the unit sphere.
@@ -70,6 +73,7 @@ pub fn rock_at(seed: u64, position: [f64; 3], pixel: f64) -> Rock {
 		cliff: mix(a.cliff, b.cliff, t),
 		soil: mix(a.soil, b.soil, t),
 		layers: a.layers + (b.layers - a.layers) * t,
+		hardness: a.hardness + (b.hardness - a.hardness) * t,
 	}
 }
 

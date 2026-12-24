@@ -8,6 +8,7 @@
 //! The only exception are rivers and lakes, which are optional: see [`drainage`].
 
 mod biomes;
+mod coast;
 mod colors;
 mod drainage;
 mod geology;
@@ -66,7 +67,8 @@ use crate::{
 /// and higher up, wet at the equator, dry around 30°, inside of continents and
 /// behind mountains. Temperature and moisture decide what grows, from tundra and
 /// taiga over savanna and dunes to rainforest. Where it is steep or bare, the rock
-/// shows, such as red sandstone or dark basalt.
+/// shows, such as red sandstone or dark basalt. Coasts are cliffs where the rock is
+/// hard and faces the wind, and beaches where it is soft or sheltered.
 ///
 /// ```vpl
 /// from_planet seed=42 output=rgb

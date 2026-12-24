@@ -4,6 +4,7 @@ use std::f64::consts::FRAC_1_SQRT_2;
 
 use super::{
 	biomes::biome_at,
+	coast::Coast,
 	colors::{Color, gradient, mix, rgb},
 	geology::rock_at,
 	ice,
@@ -57,6 +58,10 @@ const GROVES: Fractal = Fractal {
 const RIVER: Color = rgb(0x3d6470);
 const SAND: Color = rgb(0xcdbd93);
 // Not quite white, so that sunlit slopes can be brighter.
+/// How much the sand of a beach has the colour of the rock behind it.
+const SOIL_IN_SAND: f64 = 0.35;
+/// Foam of breaking waves.
+const FOAM: Color = rgb(0xdfe9e8);
 const SNOW: Color = rgb(0xe6ebf0);
 const SEA_ICE: Color = rgb(0xcfdde7);
 
@@ -176,12 +181,47 @@ fn sea(seed: u64, ground: &Ground, frost: f64) -> (Color, f64) {
 		height,
 		..
 	} = *ground;
-	let water = gradient(&SEA, -height);
+	let water = shallows(seed, ground, gradient(&SEA, -height));
 	// Water hides the shape of its ground.
 	let visible = 0.5 * (height / 40.0).exp();
 
 	let (color, ice) = ice::draw(seed, position, pixel, frost, water);
 	(color, visible * (1.0 - ice))
+}
+
+/// About how many meters it is to the shore of the sea.
+fn shore_distance(ground: &Ground) -> f64 {
+	ground.height.abs() / ground.slope.0.hypot(ground.slope.1).max(1e-4)
+}
+
+/// Colour of the sea `water` with what is only seen next to the shore: the sand
+/// below it, and the surf.
+fn shallows(seed: u64, ground: &Ground, water: Color) -> Color {
+	let Ground {
+		position,
+		pixel,
+		pixel_meters,
+		..
+	} = *ground;
+	let depth = -ground.height;
+	let visible = 1.0 - smoothstep((pixel_meters - 5.0) / 15.0);
+	// Where a river flows into the sea, its water is neither clear nor rough.
+	let visible = visible * (1.0 - smoothstep(4.0 * ground.water.green));
+	if depth > 8.0 || visible <= 0.0 {
+		return water;
+	}
+	let Coast { beach, waves, .. } = Coast::new(position, &ground.landform, ground.landform_slope);
+	let sand = mix(SAND, rock_at(seed, position, pixel).soil, SOIL_IN_SAND);
+	let clear = 0.55 * visible * (0.3 + 0.7 * beach) * (1.0 - depth / 2.5).max(0.0);
+	let water = mix(water, sand, clear);
+
+	let noise = GROVES.smooth(seed, position, pixel);
+	// Waves run up the shore, and before that they break where it gets shallow.
+	let shore = shore_distance(ground);
+	let wash = smoothstep((1.0 - shore / 14.0 + 2.0 * noise) / 0.7);
+	let breakers = 1.0 - smoothstep((shore - 45.0 - 40.0 * noise).abs() / 6.0);
+	let foam = wash.max(0.8 * breakers * smoothstep((3.0 * noise + 0.4) / 0.6));
+	mix(water, FOAM, 0.7 * visible * waves * foam)
 }
 
 /// Colour of the land without its trees, and the trees.
@@ -243,8 +283,24 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	let soil = soil.map(|v| v * (1.0 + 0.07 * vegetation + 0.05 * groves));
 	let (color, woods) = biome.draw(seed, position, pixel, steepness, soil);
 
-	let beach = smoothstep(1.0 - height / 5.0) * smoothstep(1.0 - steepness / 0.1);
-	let color = mix(color, SAND, 0.8 * beach);
+	let sand = if height < 12.0 {
+		let Coast { beach, cliff, .. } = Coast::new(position, &landform, ground.landform_slope);
+		let highest = (1.0 + 2.0 * beach) * (1.0 + 0.8 * vegetation).max(0.3);
+		(0.3 + 0.7 * beach)
+			* (1.0 - cliff)
+			* smoothstep(1.5 * (1.0 - height / highest))
+			* smoothstep(1.0 - steepness / 0.15)
+	} else {
+		0.0
+	};
+	// Waves keep the lowest sand wet and dark.
+	let wet = 0.22 * smoothstep(1.0 - shore_distance(ground) / 25.0) * (1.0 - smoothstep((pixel_meters - 5.0) / 15.0));
+	let grain = 1.0 + 0.05 * vegetation + 0.06 * groves;
+	let color = mix(
+		color,
+		mix(SAND, rock.soil, SOIL_IN_SAND).map(|v| v * grain * (1.0 - wet)),
+		sand,
+	);
 
 	// Roots hold the soil, so bare slopes show their rock first.
 	let cliff = smoothstep((steepness - 0.55 + 0.3 * biome.bare) / 0.4);
@@ -256,7 +312,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	};
 	let color = mix(mix(color, water_color, water.share), SNOW, snow);
 	// No tree grows on any of these.
-	let free = (1.0 - 0.8 * beach) * (1.0 - cliff) * (1.0 - water.share) * (1.0 - snow);
+	let free = (1.0 - sand) * (1.0 - cliff) * (1.0 - water.share) * (1.0 - snow);
 	let woods = Woods {
 		density: woods.density * free,
 		..woods
@@ -326,6 +382,7 @@ mod tests {
 			cut: 0.0,
 			buried: 0.0,
 			drowned: 0.0,
+			coast: 0.0,
 		}
 	}
 
