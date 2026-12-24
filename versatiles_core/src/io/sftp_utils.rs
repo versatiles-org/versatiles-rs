@@ -327,14 +327,14 @@ fn keepalive_interval() -> Duration {
 /// A server that ignores keepalives entirely will be reconnected every
 /// `VERSATILES_SFTP_TIMEOUT_MS` of idleness, which the retry path handles.
 fn client_config(timeout: Option<Duration>) -> Config {
-	Config {
-		// Only under `cfg(not(test))`: the in-process test server never answers
-		// keepalives, so enabling them would tear down every test session.
-		keepalive_interval: (!cfg!(test)).then(keepalive_interval),
-		keepalive_max: 3,
-		inactivity_timeout: timeout,
-		..Config::default()
-	}
+	// russh marks `Config` as non-exhaustive, so it can't be built as a literal.
+	let mut config = Config::default();
+	// Only under `cfg(not(test))`: the in-process test server never answers
+	// keepalives, so enabling them would tear down every test session.
+	config.keepalive_interval = (!cfg!(test)).then(keepalive_interval);
+	config.keepalive_max = 3;
+	config.inactivity_timeout = timeout;
+	config
 }
 
 /// Open the TCP connection the SSH transport runs over.

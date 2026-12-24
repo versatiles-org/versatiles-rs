@@ -607,10 +607,9 @@ impl TestSftpServer {
 			.lock()
 			.unwrap_or_else(std::sync::PoisonError::into_inner)
 			.push(key.public_key().clone());
-		let config = Arc::new(server::Config {
-			keys: vec![key],
-			..Default::default()
-		});
+		let mut config = server::Config::default();
+		config.keys = vec![key];
+		let config = Arc::new(config);
 
 		let fs: Fs = Arc::new(Mutex::new(HashMap::new()));
 		let drop_flag = Arc::new(AtomicBool::new(false));
