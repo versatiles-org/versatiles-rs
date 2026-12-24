@@ -596,7 +596,7 @@ fn lake_share(lakes: &[Option<f64>; 9], inside: (f64, f64)) -> Option<(f64, f64)
 			level += weight * lake;
 		}
 	}
-	(share > 0.0).then(|| (share, level / share))
+	(share > 0.0).then_some((share, level / share))
 }
 
 /// The smaller of two values, rounded where they differ by less than `radius`.

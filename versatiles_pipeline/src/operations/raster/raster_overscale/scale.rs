@@ -148,7 +148,7 @@ fn extract_elevation(image_src: &DynamicImage, coord_src: TileCoord, coord_dst: 
 			if x_part < 0.5 { x_low } else { x_high },
 			if y_part < 0.5 { y_low } else { y_high },
 		);
-		(nearest.is_some() && weight_sum > 0.0).then(|| sum / weight_sum)
+		(nearest.is_some() && weight_sum > 0.0).then_some(sum / weight_sum)
 	};
 
 	Ok(if has_alpha {
