@@ -200,20 +200,19 @@ impl<'a> WaterFinder<'a> {
 		let steepness = steepness(landform);
 		// Rivers do not build banks across a lake or the sea.
 		let flooded = 300.0 * lake.map_or(0.0, |(share, _)| smoothstep((share - 0.25) / 0.2)) + 1000.0 * landform.drowned;
-		let (mut lower, mut upper) = (f64::MIN, f64::MAX);
-		let mut nearest = f64::MAX;
-		for valley in around.valleys(bent, reach, landform.drowned) {
-			let side = valley.side(reach);
-			lower = lower.max(valley.floor() - 0.08 * side - flooded);
-			let limit = valley.level + 2.0 + steepness * side;
-			if limit < upper {
-				upper = limit;
-				nearest = valley.level;
-			}
-		}
+		let mut blend = Blend::default();
+		around
+			.valleys(bent, reach, landform.drowned)
+			.for_each(|valley| blend.add(&valley, reach));
+		let Some(valley) = blend.valley() else {
+			return;
+		};
+		let side = valley.side(reach);
+		let lower = valley.floor() - 0.08 * side - flooded;
+		let upper = valley.level + 2.0 + steepness * side;
 		// Round where the valley begins, but not close to the river, or it would dig
 		// a ditch along itself.
-		let radius = (upper - nearest).clamp(1.0, 80.0);
+		let radius = (upper - valley.level).clamp(1.0, 80.0);
 		let carved = smooth_min(landform.height.max(lower), upper, radius);
 		landform.cut = (landform.height - carved) * (1.0 - landform.buried);
 		landform.height -= landform.cut;
@@ -255,26 +254,10 @@ impl<'a> WaterFinder<'a> {
 		}
 		let steepness = steepness(landform);
 		let flooded = 300.0 * lake.map_or(0.0, |(share, _)| smoothstep((share - 0.25) / 0.2)) + 1000.0 * landform.drowned;
-		let (mut lower, mut upper) = (f64::MIN, f64::MAX);
-		let uncut = surface.height;
-		// The lake comes last. To the river, the slope down to its shore would look
-		// like a gully that is too deep, and it would fill it up to a wall.
-		let mut eroded = ground;
+		let mut blend = Blend::default();
 		let mut channel: Option<(f64, Valley)> = None;
 		for valley in around.valleys(bent, reach, landform.drowned) {
-			let side = valley.side(reach);
-			let bank = (valley.distance - valley.width / 2.0).max(0.0) * PLANET_RADIUS;
-			lower = lower.max(valley.floor() + 0.3 - 0.16 * side - flooded);
-			// On the floor of the sea, rivers matter no more.
-			let limited = valley.erode(landform.height, ground, reach);
-			let limited = limited + (ground - limited) * landform.drowned;
-			eroded = if ground < landform.height {
-				eroded.max(limited)
-			} else {
-				eroded.min(limited)
-			};
-			upper = upper.min(valley.level + 0.6 + 0.02 * bank + 1.7 * steepness * side);
-
+			blend.add(&valley, reach);
 			let size = (valley.width * PLANET_RADIUS / 60.0).min(1.0).sqrt();
 			let damp = 1.0 - smoothstep(valley.distance / (500.0 / PLANET_RADIUS + 5.0 * valley.width));
 			surface.water.green = surface.water.green.max(size * damp * (1.0 - landform.buried));
@@ -292,7 +275,19 @@ impl<'a> WaterFinder<'a> {
 				channel = Some((share, valley));
 			}
 		}
-		surface.height += (sloped(eroded).max(lower).min(upper) - uncut) * (1.0 - landform.buried);
+		if let Some(valley) = blend.valley() {
+			let side = valley.side(reach);
+			let bank = (valley.distance - valley.width / 2.0).max(0.0) * PLANET_RADIUS;
+			let lower = valley.floor() + 0.3 - 0.16 * side - flooded;
+			let upper = valley.level + 0.6 + 0.02 * bank + 1.7 * steepness * side;
+			let eroded = valley.erode(landform.height, ground, reach);
+			// On the floor of the sea, rivers matter no more.
+			let eroded = eroded + (ground - eroded) * landform.drowned;
+			// The lake comes last. To the river, the slope down to its shore would look
+			// like a gully that is too deep, and it would fill it up to a wall.
+			let shaped = sloped(eroded).max(lower).min(upper);
+			surface.height += (shaped - surface.height) * (1.0 - landform.buried);
+		}
 		if let Some((share, valley)) = channel {
 			let level = valley.level.min(surface.height);
 			surface.height += (level - surface.height) * share;
@@ -471,6 +466,41 @@ impl Piece {
 	}
 }
 
+/// Blends the pieces of the rivers around a place into one valley.
+///
+/// Every piece has its own level. If each limited the ground on its own, the sides
+/// of a valley would have a step for every piece upstream.
+#[derive(Default)]
+struct Blend {
+	weight: f64,
+	level: f64,
+	width: f64,
+	nearest: Option<f64>,
+}
+
+impl Blend {
+	fn add(&mut self, valley: &Valley, reach: f64) {
+		/// Closer than this, in planet radii, all pieces count the same.
+		const CLOSE: f64 = 30.0 / PLANET_RADIUS;
+		// Nothing at the end of the valley, where pieces come and go.
+		let fade = (1.0 - valley.distance / reach).max(1e-9);
+		let near = CLOSE * CLOSE / (valley.distance * valley.distance + CLOSE * CLOSE);
+		let weight = (fade * near) * (fade * near);
+		self.weight += weight;
+		self.level += weight * valley.level;
+		self.width += weight * valley.width;
+		self.nearest = Some(self.nearest.map_or(valley.distance, |d| d.min(valley.distance)));
+	}
+
+	fn valley(&self) -> Option<Valley> {
+		self.nearest.map(|distance| Valley {
+			distance,
+			level: self.level / self.weight,
+			width: self.width / self.weight,
+		})
+	}
+}
+
 impl Valley {
 	/// Distance in meters from the flat ground along the river. It grows without
 	/// limit towards the end of the valley, where the river must not matter anymore.
@@ -491,7 +521,7 @@ impl Valley {
 		let limit = if detail < 0.0 {
 			(above - 0.5).max(0.01)
 		} else {
-			above.abs() + 1.0
+			above.max(0.0) + 1.0
 		};
 		let limited = landform + detail.signum() * limit * (1.0 - (-detail.abs() / limit).exp());
 		let strength = 1.0 - smoothstep((self.distance / reach - 0.6) / 0.4);
@@ -577,6 +607,42 @@ mod tests {
 					"{ground} m became {far} m far from the lake"
 				);
 			}
+		}
+	}
+
+	/// Along a river that falls quickly, the sides of its valley rise evenly, and
+	/// not in a step for every piece of the river.
+	#[test]
+	fn valleys_have_no_terraces() {
+		let meters = |v: f64| v / PLANET_RADIUS;
+		let rivers = (0..12)
+			.map(|i| {
+				let start = f64::from(i);
+				Piece {
+					start: [1.0, 0.0, meters(400.0 * start)],
+					way: [0.0, 0.0, meters(400.0)],
+					level: (100.0 + 8.0 * start, 108.0 + 8.0 * start),
+					width: (meters(50.0), meters(50.0)),
+				}
+			})
+			.collect();
+		let around = Around { rivers, lakes: None };
+		let reach = meters(8000.0);
+		let height = |distance: f64| {
+			let mut blend = Blend::default();
+			around
+				.valleys([1.0, meters(distance), meters(900.0)], reach, 0.0)
+				.for_each(|valley| blend.add(&valley, reach));
+			let landform = 118.0 + 0.02 * distance;
+			blend.valley().unwrap().erode(landform, landform + 20.0, reach)
+		};
+		for i in 3..30 {
+			let distance = 100.0 * f64::from(i);
+			let rise = height(distance + 100.0) - height(distance);
+			assert!(
+				(0.8..6.0).contains(&rise),
+				"{rise} m per 100 m, {distance} m from the river"
+			);
 		}
 	}
 
