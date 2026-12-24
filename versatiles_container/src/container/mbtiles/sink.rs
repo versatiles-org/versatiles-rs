@@ -153,7 +153,15 @@ impl MBTilesTileSink {
 			self.set_metadata("tile_schema", tile_schema.as_str())?;
 		}
 
-		for key in ["name", "author", "type", "description", "version", "license"] {
+		for key in [
+			"name",
+			"attribution",
+			"author",
+			"type",
+			"description",
+			"version",
+			"license",
+		] {
 			if let Some(value) = tilejson.str(key) {
 				self.set_metadata(key, value)?;
 			}
@@ -221,6 +229,30 @@ mod tests {
 
 		let reader = MBTilesReader::open(&temp, runtime)?;
 		assert_eq!(reader.tilejson().tile_schema, Some(TileSchema::RasterDEMTerrarium));
+		Ok(())
+	}
+
+	/// The credits survive too: leaving them out breaks the licence of the data.
+	#[tokio::test]
+	async fn the_attribution_is_stored_and_read_back() -> Result<()> {
+		let temp = assert_fs::NamedTempFile::new("attribution_sink.mbtiles")?;
+		let runtime = TilesRuntime::default();
+		let sink = MBTilesTileSink::open(
+			temp.to_str().unwrap(),
+			TileFormat::PNG,
+			TileCompression::Uncompressed,
+			&runtime,
+		)?;
+		sink
+			.write_tile(&TileCoord::new(3, 1, 2)?, &Blob::from(vec![0u8; 16]))
+			.await?;
+
+		let mut tilejson = TileJSON::default();
+		tilejson.set_string("attribution", "© Test")?;
+		Box::new(sink).finish(&tilejson, &runtime).await?;
+
+		let reader = MBTilesReader::open(&temp, runtime)?;
+		assert_eq!(reader.tilejson().str("attribution"), Some("© Test"));
 		Ok(())
 	}
 
