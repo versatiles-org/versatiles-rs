@@ -261,6 +261,10 @@ vector_reduce_to_style [transform]
 vector_reduce_to_style.style: FileLocation | required | accepts=suggested[json]
 vector_reduce_to_style.source: Option<Vec<String>> | optional
 
+vector_rename_layer [transform]
+vector_rename_layer.from: String | required | names=layer-of-source
+vector_rename_layer.to: String | required | names=new-layer
+
 vector_repair [transform]
 vector_repair.drop_offenders: Option<bool> | optional | default=false
 

@@ -14,7 +14,7 @@ versatiles serve pipeline.vpl
 
 **Read:** [`from_color`](#from_color) · [`from_container`](#from_container) · [`from_csv`](#from_csv) · [`from_debug`](#from_debug) · [`from_gdal_dem`](#from_gdal_dem) · [`from_gdal_raster`](#from_gdal_raster) · [`from_geo`](#from_geo) · [`from_grid`](#from_grid) · [`from_h3`](#from_h3) · [`from_merged_vector`](#from_merged_vector) · [`from_planet`](#from_planet) · [`from_stacked`](#from_stacked) · [`from_stacked_raster`](#from_stacked_raster) · [`from_tile`](#from_tile) · [`from_tilejson`](#from_tilejson)
 
-**Transform:** [`dem_colorize`](#dem_colorize) · [`dem_contour`](#dem_contour) · [`dem_hillshade`](#dem_hillshade) · [`dem_overscale`](#dem_overscale) · [`dem_overview`](#dem_overview) · [`dem_quantize`](#dem_quantize) · [`dem_slope`](#dem_slope) · [`dem_tile_resize`](#dem_tile_resize) · [`filter`](#filter) · [`meta_update`](#meta_update) · [`raster_flatten`](#raster_flatten) · [`raster_format`](#raster_format) · [`raster_levels`](#raster_levels) · [`raster_mask`](#raster_mask) · [`raster_overscale`](#raster_overscale) · [`raster_overview`](#raster_overview) · [`raster_tile_resize`](#raster_tile_resize) · [`remap_coords`](#remap_coords) · [`vector_branch`](#vector_branch) · [`vector_filter_features`](#vector_filter_features) · [`vector_filter_layers`](#vector_filter_layers) · [`vector_filter_properties`](#vector_filter_properties) · [`vector_mask`](#vector_mask) · [`vector_overzoom`](#vector_overzoom) · [`vector_reduce_to_style`](#vector_reduce_to_style) · [`vector_repair`](#vector_repair) · [`vector_update_properties`](#vector_update_properties)
+**Transform:** [`dem_colorize`](#dem_colorize) · [`dem_contour`](#dem_contour) · [`dem_hillshade`](#dem_hillshade) · [`dem_overscale`](#dem_overscale) · [`dem_overview`](#dem_overview) · [`dem_quantize`](#dem_quantize) · [`dem_slope`](#dem_slope) · [`dem_tile_resize`](#dem_tile_resize) · [`filter`](#filter) · [`meta_update`](#meta_update) · [`raster_flatten`](#raster_flatten) · [`raster_format`](#raster_format) · [`raster_levels`](#raster_levels) · [`raster_mask`](#raster_mask) · [`raster_overscale`](#raster_overscale) · [`raster_overview`](#raster_overview) · [`raster_tile_resize`](#raster_tile_resize) · [`remap_coords`](#remap_coords) · [`vector_branch`](#vector_branch) · [`vector_filter_features`](#vector_filter_features) · [`vector_filter_layers`](#vector_filter_layers) · [`vector_filter_properties`](#vector_filter_properties) · [`vector_mask`](#vector_mask) · [`vector_overzoom`](#vector_overzoom) · [`vector_reduce_to_style`](#vector_reduce_to_style) · [`vector_rename_layer`](#vector_rename_layer) · [`vector_repair`](#vector_repair) · [`vector_update_properties`](#vector_update_properties)
 
 ## Defining a pipeline
 
@@ -1240,6 +1240,29 @@ What would reduce the tileset to nothing is refused instead: a style that draws 
 
 - **`style`: path or URL (required)** - Path or URL of the MapLibre style JSON the tileset should be reduced to.
 - _`source`: [String,...] (optional)_ - IDs of the style sources this tileset is. Defaults to the style's only vector tileset.
+
+---
+
+## vector_rename_layer
+
+Renames a layer of vector tiles.
+
+The layer gets its new name in the tiles and in the `vector_layers` of the metadata. Its features, properties and zoom range stay as they are.
+
+A name that another layer already has is refused. To put two layers together, rename the layer in a source of its own and use `from_merged_vector`.
+
+The tile schema stays the one the source declares. If the new name makes the tiles follow another one, set it with `meta_update`:
+
+```vpl
+from_container filename="hillshade.versatiles"
+  | vector_rename_layer from="hillshade-vectors" to="hillshade"
+  | meta_update schema="versatiles/hillshade@1.0"
+```
+
+### Parameters
+
+- **`from`: String (required)** - Name of the layer to rename.
+- **`to`: String (required)** - New name of the layer, which no other layer may have.
 
 ---
 

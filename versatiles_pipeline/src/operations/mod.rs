@@ -72,6 +72,7 @@ fn transform_operations() -> Vec<Registered> {
 		per_tile(vector::vector_mask::Factory {}),
 		plain(vector::vector_overzoom::Factory {}),
 		per_tile(vector::vector_reduce_to_style::Factory {}),
+		per_tile(vector::vector_rename_layer::Factory {}),
 		per_tile(vector::vector_repair::Factory {}),
 		per_tile(vector::vector_update_properties::Factory {}),
 	]
