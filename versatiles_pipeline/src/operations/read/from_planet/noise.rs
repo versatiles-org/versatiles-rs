@@ -229,22 +229,53 @@ const GENTLE: f64 = 0.04;
 
 /// Sine and cosine of waves that proceed along the vector `across`, with
 /// [`CELL`] waves per cell if its length is 1. Their phase is random and changes from cell to cell.
+///
+/// The loop is written so that compilers can turn it into vector instructions.
+/// Therefore it has no calls, and single precision, which is enough within a cell.
+#[expect(
+	clippy::cast_possible_truncation,
+	reason = "all numbers are small, and rounded on purpose"
+)]
 pub fn stripes(seed: u64, position: [f64; 3], across: [f64; 3]) -> (f64, f64) {
+	const X: [f32; 8] = [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0];
+	const Y: [f32; 8] = [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0];
+	const Z: [f32; 8] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
 	let (cell, near) = split(position);
-	let ease = near.map(fade);
-	let mut sum = (0.0, 0.0);
-	for corner in 0..8u8 {
-		let offset = [corner & 1, (corner >> 1) & 1, corner >> 2];
-		let weight: f64 = (0..3)
-			.map(|i| if offset[i] == 1 { ease[i] } else { 1.0 - ease[i] })
-			.product();
-		let distance = dot([0, 1, 2].map(|i| near[i] - f64::from(offset[i])), across);
-		let phase = (hash_corner(seed, cell, offset) >> 32) as f64 / f64::from(u32::MAX);
-		let (sin, cos) = ((distance * CELL + phase) * TAU).sin_cos();
-		sum.0 += weight * sin;
-		sum.1 += weight * cos;
+	let phases = hash_corners(seed, cell).map(|hash| (hash >> 32) as f32 / u32::MAX as f32);
+	let ease = near.map(|v| fade(v) as f32);
+	let near = near.map(|v| v as f32);
+	let across = across.map(|v| (v * CELL) as f32);
+	// From `1 - ease` at 0 to `ease` at 1.
+	let weight = |axis: usize, at: f32| at * (2.0 * ease[axis] - 1.0) + 1.0 - ease[axis];
+
+	let (mut sines, mut cosines) = ([0.0; 8], [0.0; 8]);
+	for i in 0..8 {
+		let weight = weight(0, X[i]) * weight(1, Y[i]) * weight(2, Z[i]);
+		let waves =
+			(near[0] - X[i]) * across[0] + (near[1] - Y[i]) * across[1] + (near[2] - Z[i]) * across[2] + phases[i];
+		let (sin, cos) = sin_cos_of_turns(waves);
+		sines[i] = weight * sin;
+		cosines[i] = weight * cos;
 	}
-	sum
+	(
+		f64::from(sines.iter().sum::<f32>()),
+		f64::from(cosines.iter().sum::<f32>()),
+	)
+}
+
+/// Sine and cosine of a number of full turns, with an error of about 1e-6.
+#[inline]
+fn sin_cos_of_turns(turns: f32) -> (f32, f32) {
+	/// Adding this leaves no digits after the point, so it rounds without a call.
+	const ROUND: f32 = 12_582_912.0;
+	// Half the angle, in -π/2..=π/2, where a few terms of the series are enough.
+	let half = (turns - ((turns + ROUND) - ROUND)) * std::f32::consts::PI;
+	let h2 = half * half;
+	let sin = half
+		* (1.0
+			+ h2 * (-1.0 / 6.0 + h2 * (1.0 / 120.0 + h2 * (-1.0 / 5040.0 + h2 * (1.0 / 362_880.0 - h2 / 39_916_800.0)))));
+	let cos = 1.0 + h2 * (-0.5 + h2 * (1.0 / 24.0 + h2 * (-1.0 / 720.0 + h2 * (1.0 / 40_320.0 - h2 / 3_628_800.0))));
+	(2.0 * sin * cos, 1.0 - 2.0 * sin * sin)
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -304,26 +335,38 @@ fn mix(value: u64) -> u64 {
 }
 
 /// The lattice cell a position is in, and where in that cell it is.
+#[inline]
 fn split(position: [f64; 3]) -> ([u64; 3], [f64; 3]) {
-	let floor = position.map(f64::floor);
 	#[expect(
 		clippy::cast_possible_truncation,
-		clippy::cast_sign_loss,
-		reason = "a lattice index far below 2^63; its sign bits are only hashed"
+		reason = "a lattice index far below 2^63, and rounded down on purpose"
 	)]
-	let cell = floor.map(|v| v as i64 as u64);
-	(cell, [0, 1, 2].map(|i| position[i] - floor[i]))
+	// `f64::floor` is a slow call on processors without an instruction for it.
+	let cell = position.map(|v| {
+		let towards_zero = v as i64;
+		towards_zero - i64::from(v < towards_zero as f64)
+	});
+	(
+		cell.map(i64::cast_unsigned),
+		[0, 1, 2].map(|i| position[i] - cell[i] as f64),
+	)
 }
 
-/// Random bits for the corner of a cell at `offset`.
-fn hash_corner(seed: u64, cell: [u64; 3], offset: [u8; 3]) -> u64 {
-	let [x, y, z] = [0, 1, 2].map(|i| cell[i].wrapping_add(u64::from(offset[i])));
-	mix(
-		seed
-			^ x.wrapping_mul(0x9e37_79b9_7f4a_7c15)
-			^ y.wrapping_mul(0xc2b2_ae3d_27d4_eb4f)
-			^ z.wrapping_mul(0x1656_67b1_9e37_79f9),
-	)
+/// Spreads the three coordinates of a cell over the bits of a hash.
+const PRIMES: [u64; 3] = [0x9e37_79b9_7f4a_7c15, 0xc2b2_ae3d_27d4_eb4f, 0x1656_67b1_9e37_79f9];
+
+/// For `N` cells in a row on every axis, starting at `cell`, what they add to a hash.
+#[inline]
+fn hash_axes<const N: usize>(cell: [u64; 3]) -> [[u64; N]; 3] {
+	[0, 1, 2].map(|axis| std::array::from_fn(|i| cell[axis].wrapping_add(i as u64).wrapping_mul(PRIMES[axis])))
+}
+
+/// Random bits for the 8 corners of a cell. The bits of the index are the steps
+/// along x, y and z.
+#[inline]
+fn hash_corners(seed: u64, cell: [u64; 3]) -> [u64; 8] {
+	let [x, y, z] = hash_axes::<2>(cell);
+	std::array::from_fn(|i| mix(seed ^ x[i & 1] ^ y[(i >> 1) & 1] ^ z[i >> 2]))
 }
 
 /// Calls `visit` for one random point in each of the 27 cells around a position:
@@ -335,9 +378,10 @@ pub fn scattered(seed: u64, stream: u64, position: [f64; 3], mut visit: impl FnM
 	let first = cell.map(|v| v.wrapping_sub(1));
 	// Three random numbers of 21 bits.
 	let numbers = |bits: u64| [0, 21, 42].map(|shift| ((bits >> shift) & 0x1f_ffff) as f64 / f64::from(0x1f_ffff));
+	let parts = hash_axes::<3>(first);
 	for index in 0..27u8 {
 		let offset = [index % 3, index / 3 % 3, index / 9];
-		let hash = hash_corner(seed, first, offset);
+		let hash = mix((0..3).fold(seed, |hash, axis| hash ^ parts[axis][usize::from(offset[axis])]));
 		let point = numbers(hash);
 		let way = [0, 1, 2].map(|i| near[i] + 1.0 - f64::from(offset[i]) - point[i]);
 		if dot(way, way) < 1.0 {
@@ -360,31 +404,37 @@ fn fade(t: f64) -> f64 {
 /// Perlin's gradient noise: smooth, about -1..=1, zero at every lattice point.
 fn noise(seed: u64, position: [f64; 3]) -> f64 {
 	let (cell, near) = split(position);
-	let [u, v, w] = near.map(fade);
-	let corner = |dx: u8, dy: u8, dz: u8| {
-		gradient(
-			hash_corner(seed, cell, [dx, dy, dz]),
-			near[0] - f64::from(dx),
-			near[1] - f64::from(dy),
-			near[2] - f64::from(dz),
-		)
+	let hashes = hash_corners(seed, cell);
+	let ease = near.map(fade);
+	let [x, y, z] = near.map(|v| [v, v - 1.0]);
+	let corner = |i: usize| {
+		let gradient = &GRADIENTS[(hashes[i] >> 60) as usize];
+		gradient[0] * x[i & 1] + gradient[1] * y[(i >> 1) & 1] + gradient[2] * z[i >> 2]
 	};
-	let edge = |dy: u8, dz: u8| lerp(corner(0, dy, dz), corner(1, dy, dz), u);
-	let face = |dz: u8| lerp(edge(0, dz), edge(1, dz), v);
-	lerp(face(0), face(1), w)
+	let edge = |i: usize| lerp(corner(i), corner(i + 1), ease[0]);
+	let face = |i: usize| lerp(edge(i), edge(i + 2), ease[1]);
+	lerp(face(0), face(4), ease[2])
 }
 
-/// Dot product of `(x, y, z)` with one of the 12 directions to the edges of a
-/// cube, 4 of them twice, picked by the top bits of `hash`.
-fn gradient(hash: u64, x: f64, y: f64, z: f64) -> f64 {
-	let index = hash >> 60;
-	let first = if index < 8 { x } else { y };
-	let second = match index {
-		0..4 => y,
-		12 | 14 => x,
-		_ => z,
-	};
-	(if index & 1 == 0 { first } else { -first }) + (if index & 2 == 0 { second } else { -second })
+/// The 12 directions to the edges of a cube, 4 of them twice. A table, since
+/// processors cannot predict branches that depend on a hash.
+static GRADIENTS: [[f64; 3]; 16] = gradients();
+
+const fn gradients() -> [[f64; 3]; 16] {
+	let mut table = [[0.0; 3]; 16];
+	let mut index = 0;
+	while index < 16 {
+		let first = if index < 8 { 0 } else { 1 };
+		let second = match index {
+			0..4 => 1,
+			12 | 14 => 0,
+			_ => 2,
+		};
+		table[index][first] = if index & 1 == 0 { 1.0 } else { -1.0 };
+		table[index][second] = if index & 2 == 0 { 1.0 } else { -1.0 };
+		index += 1;
+	}
+	table
 }
 
 fn lerp(a: f64, b: f64, t: f64) -> f64 {
@@ -423,6 +473,32 @@ mod tests {
 			let below = noise(7, [x - 1e-9, p[1], p[2]]);
 			let above = noise(7, [x + 1e-9, p[1], p[2]]);
 			assert!((below - above).abs() < 1e-6, "jump at {p:?}");
+		}
+	}
+
+	/// Every planet depends on these numbers.
+	#[test]
+	fn noise_never_changes() {
+		let sum = |f: &dyn Fn([f64; 3]) -> f64| positions().take(1000).map(f).sum::<f64>();
+		let noise = sum(&|p| noise(7, p).abs());
+		let (sin, cos) = (
+			sum(&|p| stripes(7, p, [0.3, -0.9, 0.8]).0),
+			sum(&|p| stripes(7, p, [0.3, -0.9, 0.8]).1),
+		);
+		assert!((noise - 219.568_288_579_3).abs() < 1e-9, "{noise}");
+		assert!(
+			(sin + 11.392_729).abs() < 1e-3 && (cos - 13.645_807).abs() < 1e-3,
+			"{sin} {cos}"
+		);
+	}
+
+	#[test]
+	fn sine_and_cosine_are_close_enough() {
+		for i in -4000..4000_i16 {
+			let turns = f32::from(i) / 777.0;
+			let (sin, cos) = sin_cos_of_turns(turns);
+			let (exact_sin, exact_cos) = (f64::from(turns) * TAU).sin_cos();
+			assert!((f64::from(sin) - exact_sin).abs() < 5e-6 && (f64::from(cos) - exact_cos).abs() < 5e-6);
 		}
 	}
 
