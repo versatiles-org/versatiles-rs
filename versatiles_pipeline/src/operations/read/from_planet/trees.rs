@@ -402,11 +402,11 @@ impl Plant {
 			// Its branches grow in tiers, each in the shade of the one above.
 			let tier = (TIERS * out).fract();
 			let visible = visibility(self.radius() / TIERS, blur);
-			(0.5 + 1.45 * direct) * (1.25 - 0.4 * out) * (1.0 + 0.55 * (tier - 0.5) * visible)
+			(0.62 + 1.02 * soft(direct)) * (1.12 - 0.24 * out) * (1.0 + 0.4 * (tier - 0.5) * visible)
 		} else {
 			let up = (1.0 - out * out).max(0.0).sqrt();
 			let direct = (out * lean * SUN.0 + up * SUN.1).max(0.0);
-			0.38 + 1.0 * direct
+			0.58 + 0.66 * soft(direct)
 		}
 	}
 
@@ -422,6 +422,12 @@ impl Plant {
 		let branches = 1.0 + 0.45 * BRANCHES.smooth(seed, direction, 1.6 * blur / near);
 		self.radius() * branches - distance
 	}
+}
+
+/// Leaves point in all directions and let light through, so a crown has no bright
+/// spot where it faces the sun, as smooth plastic has.
+fn soft(direct: f64) -> f64 {
+	1.05 * direct * (1.0 - 0.3 * direct * direct)
 }
 
 fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
