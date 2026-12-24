@@ -229,6 +229,31 @@ impl TileSchema {
 		}
 	}
 
+	/// Whether the tiles hold a single feature of VersaTiles' feature tileset
+	/// spec, such as contour lines, in any version. Such tiles are made to be
+	/// merged into a base map.
+	///
+	/// # Examples
+	/// ```
+	/// use versatiles_core::TileSchema;
+	/// assert!(TileSchema::VectorVersatilesContours1_0.is_feature());
+	/// assert!(TileSchema::try_from("versatiles/contours@2.0").unwrap().is_feature());
+	/// assert!(!TileSchema::VectorShortbread1_1.is_feature());
+	/// ```
+	#[must_use]
+	pub fn is_feature(&self) -> bool {
+		let identifier = self.as_str();
+		let name = identifier.split_once('@').map_or(identifier, |(name, _)| name);
+		matches!(
+			name,
+			"versatiles/landcover"
+				| "versatiles/contours"
+				| "versatiles/bathymetry"
+				| "versatiles/hillshade"
+				| "versatiles/mountain_peaks"
+		)
+	}
+
 	/// Whether this version knows the schema, rather than only keeping its name.
 	///
 	/// # Examples

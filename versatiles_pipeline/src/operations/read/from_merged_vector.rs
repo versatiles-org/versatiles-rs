@@ -26,6 +26,7 @@ use versatiles_geometry::vector_tile::{VectorTile, VectorTileLayer};
 
 use crate::{
 	PipelineFactory,
+	helpers::tilejson::merged_schema,
 	vpl::{VPLNode, VPLPipeline},
 };
 
@@ -35,6 +36,9 @@ use crate::{
 /// Each output tile carries the features and properties of all the sources at
 /// that coordinate, so layers with the same name end up side by side rather than
 /// one replacing the other.
+///
+/// Put the base map first. The result keeps its tile schema, such as
+/// `shortbread@1.1`, when features like contour lines are merged into it.
 struct Args {
 	/// The sources to merge, all of which must provide vector tiles.
 	#[vpl(min_sources = 2)]
@@ -149,6 +153,7 @@ impl Operation {
 		}
 
 		let metadata = TileSourceMetadata::new(tile_format, tile_compression, traversal, Some(pyramid));
+		tilejson.tile_schema = merged_schema(&sources);
 		metadata.update_tilejson(&mut tilejson);
 
 		Ok(Box::new(Self {
@@ -287,6 +292,39 @@ mod tests {
 
 	use super::*;
 	use crate::helpers::{arrange_tiles, dummy_vector_source::DummyVectorSource};
+
+	/// Merging features into a base keeps the schema of the base, even if
+	/// layers are missing, as in an extract (#364).
+	#[rstest::rstest]
+	#[case(&["shortbread@1.1", "versatiles/bathymetry@1.0"], "shortbread@1.1")]
+	#[case(&["versatiles/contours@1.0", "shortbread@1.1"], "shortbread@1.1")]
+	#[case(&["shortbread@1.0", "other", "versatiles/contours@2.0"], "shortbread@1.0")]
+	#[case(&["acme/roads@2", "shortbread@1.1"], "acme/roads@2")]
+	#[case(&["versatiles/contours@1.0", "versatiles/bathymetry@1.0"], "other")]
+	#[case(&["versatiles/contours@1.0", "versatiles/contours@1.0"], "versatiles/contours@1.0")]
+	#[case(&["other", "versatiles/bathymetry@1.0"], "other")]
+	#[tokio::test]
+	async fn the_schema_of_the_base_is_kept(
+		#[case] schemas: &[&str],
+		#[case] expected: &str,
+		#[values("from_merged_vector", "from_stacked")] operation: &str,
+	) -> Result<()> {
+		let sources = schemas
+			.iter()
+			.map(|schema| format!("from_debug format=mvt | meta_update schema=\"{schema}\""))
+			.join(", ");
+		let op = PipelineFactory::new_dummy()
+			.operation_from_vpl(&format!("{operation} [ {sources} ]"))
+			.await?;
+		assert_eq!(
+			op.tilejson()
+				.tile_schema
+				.as_ref()
+				.map(versatiles_core::TileSchema::as_str),
+			Some(expected)
+		);
+		Ok(())
+	}
 
 	pub fn check_tile(blob: &Blob) -> String {
 		let tile = VectorTile::from_blob(blob).unwrap();

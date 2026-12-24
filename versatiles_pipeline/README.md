@@ -393,6 +393,8 @@ Merges several vector tile sources into one, keeping every feature.
 
 Each output tile carries the features and properties of all the sources at that coordinate, so layers with the same name end up side by side rather than one replacing the other.
 
+Put the base map first. The result keeps its tile schema, such as `shortbread@1.1`, when features like contour lines are merged into it.
+
 ### Sources
 
 The sources to merge, all of which must provide vector tiles.

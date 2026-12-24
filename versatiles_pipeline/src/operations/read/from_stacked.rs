@@ -28,6 +28,7 @@ use versatiles_derive::context;
 
 use crate::{
 	PipelineFactory,
+	helpers::tilejson::merged_schema,
 	vpl::{VPLNode, VPLPipeline},
 };
 
@@ -94,6 +95,7 @@ impl Operation {
 		}
 
 		let metadata = TileSourceMetadata::new(tile_format, tile_compression, traversal, Some(pyramid));
+		tilejson.tile_schema = merged_schema(&sources);
 		metadata.update_tilejson(&mut tilejson);
 
 		Ok(Self {
@@ -240,6 +242,32 @@ mod tests {
 			[255, 255, 0] => "🟨".to_string(),
 			_ => panic!("Unexpected pixel color: {pixel:?}"),
 		}
+	}
+
+	/// Images keep a schema that all of them have. With several there is no
+	/// telling which one a tile follows.
+	#[rstest::rstest]
+	#[case("dem/terrarium", "dem/terrarium", "dem/terrarium")]
+	#[case("dem/terrarium", "dem/mapbox", "rgba")]
+	#[case("rgb", "rgba", "rgba")]
+	#[tokio::test]
+	async fn images_keep_a_schema_they_share(
+		#[case] first: &str,
+		#[case] second: &str,
+		#[case] expected: &str,
+	) -> Result<()> {
+		let source = |schema: &str| format!("from_debug format=png | meta_update schema=\"{schema}\"");
+		let op = PipelineFactory::new_dummy()
+			.operation_from_vpl(&format!("from_stacked [ {}, {} ]", source(first), source(second)))
+			.await?;
+		assert_eq!(
+			op.tilejson()
+				.tile_schema
+				.as_ref()
+				.map(versatiles_core::TileSchema::as_str),
+			Some(expected)
+		);
+		Ok(())
 	}
 
 	#[tokio::test]
