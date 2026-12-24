@@ -57,12 +57,14 @@ const GROVES: Fractal = Fractal {
 
 const RIVER: Color = rgb(0x3d6470);
 const SAND: Color = rgb(0xcdbd93);
-// Not quite white, so that sunlit slopes can be brighter.
 /// How much the sand of a beach has the colour of the rock behind it.
 const SOIL_IN_SAND: f64 = 0.35;
 /// Foam of breaking waves.
 const FOAM: Color = rgb(0xdfe9e8);
+// Not quite white, so that sunlit slopes can be brighter.
 const SNOW: Color = rgb(0xe6ebf0);
+/// Debris of the frost on high mountains.
+const STONES: Color = rgb(0x8d877c);
 const SEA_ICE: Color = rgb(0xcfdde7);
 
 /// Colours of the sea by depth in meters.
@@ -249,8 +251,17 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 		landform.height + landform.cut + details
 	};
 	let frost = FREEZING - sea_temperature + 0.0065 * ice_height + ice_edge;
-	let snow = smoothstep(frost / (3.0 * ice::edge_width(pixel_meters)).min(0.2));
-	// Snow slides off what is steep.
+	// In the mountains, the snow line is no line. Snow stays in hollows and in the
+	// shade, and is blown or slides off ridges and steep slopes.
+	let rugged = (landform.hills / 500.0 + landform.crags / 25.0).min(1.0);
+	let near = rugged * (1.0 - smoothstep((pixel_meters - 30.0) / 250.0));
+	let hollow = ((landform.height - height) / 45.0).clamp(-1.0, 1.0);
+	let shady = (-north * position[2].signum()).clamp(-0.7, 0.7);
+	let gentle = (0.5 - steepness).clamp(-0.8, 0.5);
+	let patches = GROVES.smooth(seed, position, pixel);
+	let stays = near * (0.9 * hollow + 0.9 * shady + 2.2 * gentle + 0.9 * patches);
+	let edge = (3.0 * ice::edge_width(pixel_meters)).min(0.2) + 0.25 * near;
+	let snow = smoothstep((frost + stays) / edge);
 	let snow = snow * (1.0 - smoothstep((steepness - 0.8) / 0.6));
 	if snow >= 1.0 {
 		return (SNOW, Woods::default());
@@ -266,7 +277,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	}
 
 	let vegetation = VEGETATION.smooth(seed, position, pixel);
-	let groves = GROVES.smooth(seed, position, pixel);
+	let groves = patches;
 	let rain = RAIN.smooth(seed, position, pixel);
 	let climate = moisture(position[2], weather, rain, &landform);
 	// Gullies collect water, and slopes facing the pole dry out more slowly.
@@ -312,9 +323,21 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	} else {
 		color
 	};
+	// Between the last plants and the snow, there are only stones.
+	let stones = rugged * smoothstep(1.0 + (frost + 0.5 * stays) / 3.0);
+	let color = mix(
+		color,
+		mix(STONES, rock.soil, 0.4).map(|v| v * (1.0 + 0.12 * groves)),
+		0.85 * stones,
+	);
 	let color = mix(mix(color, water_color, water.share), SNOW, snow);
 	// No tree grows on any of these.
-	let free = (1.0 - landform.dunes) * (1.0 - sand) * (1.0 - cliff) * (1.0 - water.share) * (1.0 - snow);
+	let free = (1.0 - landform.dunes)
+		* (1.0 - sand)
+		* (1.0 - cliff)
+		* (1.0 - water.share)
+		* (1.0 - snow)
+		* (1.0 - smoothstep(2.0 * stones));
 	let woods = Woods {
 		density: woods.density * free,
 		..woods
