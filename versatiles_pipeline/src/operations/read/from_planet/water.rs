@@ -298,9 +298,11 @@ impl<'a> WaterFinder<'a> {
 		if let Some((share, valley)) = channel {
 			// Close to sea level, its bed is below the sea. If it was level with it, tiny
 			// differences would decide what is land.
-			let bed = valley.level - 1.0 + smoothstep(valley.level / 0.3);
+			let bed = (valley.level - 1.0 + smoothstep(valley.level / 0.3)).max(-2.5);
 			let level = bed.min(surface.height);
-			surface.height += (level - surface.height) * share;
+			// Below the water of a bay, a river has no bed. Its banks would be seen.
+			let dry = 1.0 - smoothstep(-surface.height / 2.0);
+			surface.height += (level - surface.height) * share * dry;
 			// Where the river is below the sea, there is the sea.
 			if valley.level > 0.0 {
 				surface.water.share = share;
