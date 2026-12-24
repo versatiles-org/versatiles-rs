@@ -83,6 +83,10 @@ const GULLIES: Gullies = Gullies {
 	octaves: 7,
 };
 
+/// Heights in meters where the last gullies are, and where they are as deep as on
+/// land. Canyons run down the continental slopes, but the deep sea floor is a plain.
+const GULLIES_FADE: (f64, f64) = (-3500.0, -2500.0);
+
 /// Pixel size, in planet radii, that separates the large forms of the terrain
 /// from its details. About 760 m, so the large forms are at least 1.5 km wide.
 pub const COARSE_PIXEL: f64 = 1.2e-4;
@@ -181,7 +185,14 @@ pub fn elevation(spot: Spot, landform: Landform, slope: [f64; 3]) -> f64 {
 	}
 	let hills = landform.hills * spot.detail(&HILLS, COARSE_PIXEL);
 	let crags = landform.crags * spot.smooth(&CRAGS);
-	let gullies = GULLIES.height(seed, position, pixel, slope.map(|v| v / PLANET_RADIUS));
+	let (deepest, full) = GULLIES_FADE;
+	let gullied = smoothstep((landform.height - deepest) / (full - deepest));
+	// They are slow to compute, and most of the planet is deep sea.
+	let gullies = if gullied > 0.0 {
+		gullied * GULLIES.height(seed, position, pixel, slope.map(|v| v / PLANET_RADIUS))
+	} else {
+		0.0
+	};
 	// Sand fills hollows, and no water runs down on it.
 	let rough = hills + crags + PLANET_RADIUS * gullies;
 	let sand = dunes::height(seed, position, pixel, landform.dunes);
@@ -270,6 +281,28 @@ mod tests {
 			assert!((3000.0..10000.0).contains(&max), "seed {seed}: highest point {max} m");
 			assert!((-9900.0..-3000.0).contains(&min), "seed {seed}: lowest point {min} m");
 		}
+	}
+
+	#[test]
+	fn gullies_end_above_the_deep_sea_floor() {
+		// The largest difference that a slope of 20 % makes at a height.
+		let depth = |height| {
+			sphere(200)
+				.map(|position| {
+					let landform = Landform {
+						height,
+						..Terrain::new(1).landform(position, COARSE_PIXEL)
+					};
+					let spot = Spot::anywhere(1, position, 1e-6);
+					let slope = [0.0, 0.0, 0.2 * PLANET_RADIUS];
+					(elevation(spot, landform, slope) - elevation(spot, landform, [0.0; 3])).abs()
+				})
+				.fold(0.0, f64::max)
+		};
+		assert!(depth(-3600.0) < 1e-9);
+		assert!(depth(-2400.0) > 10.0);
+		assert!((depth(-2400.0) - depth(-1000.0)).abs() < 1e-6);
+		assert!(depth(-3000.0) < depth(-2400.0));
 	}
 
 	#[test]
