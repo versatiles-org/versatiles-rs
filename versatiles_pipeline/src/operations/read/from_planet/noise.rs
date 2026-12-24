@@ -81,6 +81,62 @@ impl Fractal {
 		sum
 	}
 
+	/// How many octaves have at least this wavelength, in planet radii.
+	pub fn octaves_down_to(&self, wavelength: f64) -> u32 {
+		(0..self.octaves)
+			.find(|octave| 1.0 / (self.frequency * f64::from(*octave).exp2()) < wavelength)
+			.unwrap_or(self.octaves)
+	}
+
+	/// The first `octaves` of [`smooth`](Self::smooth), for pixels that show all of them.
+	pub fn broad(&self, seed: u64, position: [f64; 3], octaves: u32) -> f64 {
+		let mut sum = 0.0;
+		let mut position = position.map(|v| v * self.frequency);
+		let mut amplitude = 1.0;
+		for octave in 0..octaves {
+			sum += noise(self.octave_seed(seed, octave), position) * amplitude;
+			position = rotate(position).map(|v| v * 2.0);
+			amplitude *= self.gain;
+		}
+		sum
+	}
+
+	/// Where to continue after the first `octave` octaves.
+	pub fn start(&self, octave: u32) -> Start {
+		let mut axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].map(|axis| axis.map(|v| v * self.frequency));
+		let (mut wavelength, mut amplitude) = (1.0 / self.frequency, 1.0);
+		for _ in 0..octave {
+			axes = axes.map(|axis| rotate(axis).map(|v| v * 2.0));
+			wavelength *= 0.5;
+			amplitude *= self.gain;
+		}
+		Start {
+			octave,
+			axes,
+			wavelength,
+			amplitude,
+		}
+	}
+
+	/// The part of [`smooth`](Self::smooth) that [`broad`](Self::broad) leaves out.
+	pub fn smooth_from(&self, start: &Start, seed: u64, position: [f64; 3], pixel: f64) -> f64 {
+		let mut sum = 0.0;
+		let [x, y, z] = start.axes;
+		let mut position = [0, 1, 2].map(|i| position[0] * x[i] + position[1] * y[i] + position[2] * z[i]);
+		let (mut wavelength, mut amplitude) = (start.wavelength, start.amplitude);
+		for octave in start.octave..self.octaves {
+			let visibility = visibility(wavelength, pixel);
+			if visibility <= 0.0 {
+				break;
+			}
+			sum += noise(self.octave_seed(seed, octave), position) * amplitude * visibility;
+			position = rotate(position).map(|v| v * 2.0);
+			wavelength *= 0.5;
+			amplitude *= self.gain;
+		}
+		sum
+	}
+
 	fn octave_seed(&self, seed: u64, octave: u32) -> u64 {
 		mix(seed ^ mix((self.stream << 32) | u64::from(octave)))
 	}
@@ -100,6 +156,16 @@ impl Fractal {
 			wavelength *= 0.5;
 		}
 	}
+}
+
+/// An octave of a [`Fractal`] to start with, see [`Fractal::start`].
+#[derive(Clone, Copy, Debug)]
+pub struct Start {
+	octave: u32,
+	/// Where the three axes of the planet point to in the lattice of the octave.
+	axes: [[f64; 3]; 3],
+	wavelength: f64,
+	amplitude: f64,
 }
 
 /// Gullies that run down a slope, each octave branching off the one before.

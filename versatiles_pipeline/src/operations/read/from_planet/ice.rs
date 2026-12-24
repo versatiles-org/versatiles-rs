@@ -2,6 +2,7 @@
 
 use super::{
 	colors::{Color, mix, rgb},
+	grids::Spot,
 	noise::{Fractal, scattered, smoothstep, visibility},
 	terrain::PLANET_RADIUS,
 };
@@ -65,14 +66,17 @@ pub fn edge_width(pixel_meters: f64) -> f64 {
 
 /// Draws ice on `water`. `frost` is how many °C it is too cold for open water.
 /// Returns the share of the ice as well.
-pub fn draw(seed: u64, position: [f64; 3], pixel: f64, frost: f64, water: Color) -> (Color, f64) {
+pub fn draw(spot: Spot, frost: f64, water: Color) -> (Color, f64) {
 	if frost <= -MELTED {
 		return (water, 0.0);
 	}
+	let Spot {
+		seed, position, pixel, ..
+	} = spot;
 	let sheet = smoothstep(frost / edge_width(pixel * PLANET_RADIUS) + 0.5);
-	let drift = DRIFT.smooth(seed, position, pixel);
-	let snow = 1.0 + 0.05 * DRIFTS.smooth(seed, position, pixel);
-	let bent = [0, 1, 2].map(|i| position[i] + BEND * BENDS[i].smooth(seed, position, pixel));
+	let drift = spot.smooth(&DRIFT);
+	let snow = 1.0 + 0.05 * spot.smooth(&DRIFTS);
+	let bent = [0, 1, 2].map(|i| position[i] + BEND * spot.smooth(&BENDS[i]));
 
 	let mut color = water;
 	let mut share = 0.0;
@@ -161,7 +165,7 @@ mod tests {
 	/// The shares of ice along a line of 100 km.
 	fn shares(frost: f64) -> Vec<f64> {
 		(0..5000)
-			.map(|i| draw(1, [0.6, f64::from(i) * 3e-6, 0.8], 1e-6, frost, WATER).1)
+			.map(|i| draw(Spot::anywhere(1, [0.6, f64::from(i) * 3e-6, 0.8], 1e-6), frost, WATER).1)
 			.collect()
 	}
 

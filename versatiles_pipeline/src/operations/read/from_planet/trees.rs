@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use super::{
 	colors::{Color, mix, rgb},
 	globe::normalize,
+	grids::Spot,
 	noise::{Fractal, scattered, smoothstep, visibility},
 	terrain::PLANET_RADIUS,
 };
@@ -94,7 +95,7 @@ pub struct Woods {
 impl Woods {
 	/// Splits the colour `average` of a biome into the ground and its trees, whose
 	/// mean density is `density`.
-	pub fn split(seed: u64, position: [f64; 3], pixel: f64, density: f64, average: Color) -> (Color, Self) {
+	pub fn split(spot: Spot, density: f64, average: Color) -> (Color, Self) {
 		if density <= 0.01 {
 			return (average, Self::default());
 		}
@@ -103,7 +104,7 @@ impl Woods {
 		let mean = cover(density);
 		let open = [0, 1, 2].map(|i| ((average[i] - mean * crown[i]) / (1.0 - mean)).clamp(0.0, 235.0));
 
-		let clumps = CLUMPS.smooth(seed, position, pixel);
+		let clumps = spot.smooth(&CLUMPS);
 		let density = (density + 0.9 * density.sqrt() * (1.1 - density) * clumps).clamp(0.0, 1.0);
 		(
 			open,
@@ -465,7 +466,7 @@ mod tests {
 
 	fn draw(position: [f64; 3], pixel: f64, density: f64, conifers: f64, average: Color) -> Color {
 		let woods = |position, pixel| {
-			let (open, woods) = Woods::split(1, position, pixel, density, average);
+			let (open, woods) = Woods::split(Spot::anywhere(1, position, pixel), density, average);
 			(open, Woods { conifers, ..woods })
 		};
 		let (open, afar) = woods(position, pixel);

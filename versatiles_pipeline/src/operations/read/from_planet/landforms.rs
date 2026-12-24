@@ -10,6 +10,7 @@ use std::ops::Range;
 use super::{
 	Projection, coast, dunes,
 	geology::rock_at,
+	grids::Spot,
 	terrain::{COARSE_PIXEL, Landform, Terrain},
 	water::WaterFinder,
 };
@@ -59,7 +60,7 @@ impl Landforms {
 				}
 				if coast::is_near(landform.height, latitude.pixel) {
 					let pixel = latitude.pixel.max(COARSE_PIXEL);
-					let hardness = rock_at(terrain.seed, position, pixel).hardness;
+					let hardness = rock_at(Spot::anywhere(terrain.seed, position, pixel)).hardness;
 					landform.coast = coast::resistance(terrain.seed, position, pixel, hardness, &landform);
 				}
 				landform.dunes = dunes::cover(terrain.seed, position, latitude.pixel, &landform);

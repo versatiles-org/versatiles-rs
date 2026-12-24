@@ -14,6 +14,7 @@ mod drainage;
 mod dunes;
 mod geology;
 mod globe;
+mod grids;
 mod ice;
 mod landforms;
 mod noise;
@@ -36,6 +37,7 @@ use versatiles_image::DynamicImage;
 
 use self::{
 	drainage::Drainage,
+	grids::{Grids, Spot},
 	landforms::Landforms,
 	surface::Ground,
 	terrain::{Landform, PLANET_RADIUS, Terrain},
@@ -217,12 +219,12 @@ impl Renderer {
 
 	/// The ground at a position a few meters from `near`, always seen as closely as
 	/// needed for a tree. So a tree is the same in every pixel and at every zoom level.
-	fn survey(&self, mut water: Option<&mut WaterFinder>, position: [f64; 3], near: &Ground) -> Ground {
+	fn survey(&self, mut water: Option<&mut WaterFinder>, position: [f64; 3], near: &Ground) -> Ground<'static> {
 		const PIXEL: f64 = 4.0 / PLANET_RADIUS;
 		let mut look = |position: [f64; 3]| {
 			let mut landform = near.landform;
 			landform.height += (0..3)
-				.map(|i| near.landform_slope[i] * (position[i] - near.position[i]))
+				.map(|i| near.landform_slope[i] * (position[i] - near.spot.position[i]))
 				.sum::<f64>();
 			let height = self.terrain.elevation(position, PIXEL, landform, near.landform_slope);
 			let surface = water.as_mut().map_or(
@@ -244,8 +246,7 @@ impl Renderer {
 			(next.height - surface.height) / (PIXEL * PLANET_RADIUS)
 		};
 		Ground {
-			position,
-			pixel: PIXEL,
+			spot: Spot::anywhere(self.terrain.seed, position, PIXEL),
 			pixel_meters: PIXEL * PLANET_RADIUS,
 			height: surface.height,
 			landform,
@@ -315,16 +316,16 @@ impl Renderer {
 		let mut colors = Vec::with_capacity(size * size * 3);
 		let mut forest = Forest::default();
 		let mut finder = self.water_finder();
+		let grids = Grids::new(self.terrain.seed, projection, self.tile_size);
 		for py in 0..size {
 			let Latitude { sin, cos, pixel } = projection.latitude(py as f64 + 0.5);
 			let pixel_meters = pixel * PLANET_RADIUS;
 			for (px, (sin_lon, cos_lon)) in columns.iter().enumerate() {
 				let index = (py + 1) * width + px + 1;
+				let position = [cos * cos_lon, cos * sin_lon, sin];
 				colors.extend(surface::color(
-					self.terrain.seed,
 					&Ground {
-						position: [cos * cos_lon, cos * sin_lon, sin],
-						pixel,
+						spot: Spot::in_tile(&grids, (px, py), position, pixel),
 						pixel_meters,
 						height: heights[index],
 						landform: landforms[index],

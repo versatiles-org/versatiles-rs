@@ -4,6 +4,7 @@ use std::f64::consts::TAU;
 
 use super::{
 	colors::{Color, mix, rgb},
+	grids::Spot,
 	noise::{Fractal, smoothstep},
 };
 
@@ -58,11 +59,11 @@ const ROCKS: [(f64, Rock); 5] = [
 	(f64::INFINITY, rock(0xb5aa94, 0xd8cbb0, 0.6, 0.7)),
 ];
 
-/// The rock at a position on the unit sphere.
-pub fn rock_at(seed: u64, position: [f64; 3], pixel: f64) -> Rock {
+/// The rock at a place.
+pub fn rock_at(spot: Spot) -> Rock {
 	/// Width of the border between two rocks.
 	const BORDER: f64 = 0.12;
-	let value = PROVINCES.smooth(seed, position, pixel);
+	let value = spot.smooth(&PROVINCES);
 	let index = ROCKS.partition_point(|(limit, _)| *limit <= value);
 	let (limit, a) = ROCKS[index];
 	let Some((_, b)) = ROCKS.get(index + 1) else {
@@ -82,11 +83,11 @@ impl Rock {
 	///
 	/// `rise` is how many meters the ground rises within a pixel. Layers thinner
 	/// than that cannot be drawn.
-	pub fn cliff_at(&self, seed: u64, position: [f64; 3], pixel: f64, height: f64, rise: f64) -> Color {
+	pub fn cliff_at(&self, spot: Spot, height: f64, rise: f64) -> Color {
 		if self.layers <= 0.01 || rise > 60.0 {
 			return self.cliff;
 		}
-		let height = height + 60.0 * FOLDS.smooth(seed, position, pixel);
+		let height = height + 60.0 * spot.smooth(&FOLDS);
 		// Thicknesses without a common multiple, so the pattern does not repeat.
 		let bands: f64 = [(130.0, 0.5), (47.0, 0.3), (19.0, 0.2)]
 			.iter()
@@ -110,7 +111,7 @@ mod tests {
 			let z = 1.0 - (2.0 * f64::from(i) + 1.0) / 4000.0;
 			let (sin, cos) = (f64::from(i) * 2.399_963).sin_cos();
 			let r = (1.0 - z * z).sqrt();
-			let rock = rock_at(1, [r * cos, r * sin, z], 1e-2);
+			let rock = rock_at(Spot::anywhere(1, [r * cos, r * sin, z], 1e-2));
 			for (index, (_, candidate)) in ROCKS.iter().enumerate() {
 				found[index] |= rock == *candidate;
 			}
@@ -121,7 +122,7 @@ mod tests {
 	#[test]
 	fn layers_too_thin_for_the_pixels_are_left_out() {
 		let sandstone = ROCKS[3].1;
-		let cliff = |rise| sandstone.cliff_at(1, [0.6, 0.0, 0.8], 1e-6, 30.0, rise);
+		let cliff = |rise| sandstone.cliff_at(Spot::anywhere(1, [0.6, 0.0, 0.8], 1e-6), 30.0, rise);
 		assert_eq!(cliff(100.0), sandstone.cliff);
 		assert_ne!(cliff(1.0), sandstone.cliff);
 	}

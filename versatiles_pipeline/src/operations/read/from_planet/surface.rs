@@ -7,6 +7,7 @@ use super::{
 	coast::Coast,
 	colors::{Color, gradient, mix, rgb},
 	geology::rock_at,
+	grids::Spot,
 	ice,
 	noise::{Fractal, smoothstep},
 	terrain::Landform,
@@ -77,12 +78,9 @@ const SEA: [(f64, Color); 5] = [
 ];
 
 /// The terrain at one pixel.
-#[derive(Clone, Copy, Debug)]
-pub struct Ground {
-	/// Position on the unit sphere.
-	pub position: [f64; 3],
-	/// Size of a pixel in planet radii.
-	pub pixel: f64,
+#[derive(Clone, Copy)]
+pub struct Ground<'a> {
+	pub spot: Spot<'a>,
 	/// Size of a pixel in meters.
 	pub pixel_meters: f64,
 	/// Height in meters.
@@ -108,19 +106,20 @@ struct Look {
 }
 
 impl Look {
-	fn new(seed: u64, ground: &Ground) -> Self {
-		let weather = WEATHER.smooth(seed, ground.position, ground.pixel);
-		let sea_temperature = sea_temperature(ground.position[2], weather);
-		let ice_edge = 4.0 * ICE.smooth(seed, ground.position, ground.pixel);
+	fn new(ground: &Ground) -> Self {
+		let spot = ground.spot;
+		let weather = spot.smooth(&WEATHER);
+		let sea_temperature = sea_temperature(spot.position[2], weather);
+		let ice_edge = 4.0 * spot.smooth(&ICE);
 		if ground.height < 0.0 {
-			let (color, visible) = sea(seed, ground, FREEZING - sea_temperature + ice_edge);
+			let (color, visible) = sea(ground, FREEZING - sea_temperature + ice_edge);
 			return Self {
 				color,
 				visible,
 				woods: Woods::default(),
 			};
 		}
-		let (color, woods) = land(seed, ground, weather, sea_temperature, ice_edge);
+		let (color, woods) = land(ground, weather, sea_temperature, ice_edge);
 		Self {
 			color,
 			visible: 1.0,
@@ -146,19 +145,20 @@ impl Look {
 ///
 /// `survey` finds the ground at the trunk of a tree next to the given one.
 pub fn color(
-	seed: u64,
 	ground: &Ground,
 	forest: &mut Forest,
-	mut survey: impl FnMut([f64; 3], &Ground) -> Ground,
+	mut survey: impl FnMut([f64; 3], &Ground) -> Ground<'static>,
 ) -> [u8; 3] {
-	let look = Look::new(seed, ground).lit(ground);
+	let look = Look::new(ground).lit(ground);
 	// No tree reaches from the shore to deep water.
-	let color = if are_visible(ground.pixel) && ground.height > -20.0 {
-		let sun = to_sun(ground.position);
-		let Ground { position, pixel, .. } = *ground;
+	let color = if are_visible(ground.spot.pixel) && ground.height > -20.0 {
+		let Spot {
+			seed, position, pixel, ..
+		} = ground.spot;
+		let sun = to_sun(position);
 		forest.draw(seed, position, pixel, sun, look.color, &look.woods, |trunk| {
 			let ground = survey(trunk, ground);
-			Look::new(seed, &ground).lit(&ground).woods
+			Look::new(&ground).lit(&ground).woods
 		})
 	} else {
 		look.woods.over(look.color)
@@ -176,18 +176,13 @@ const FREEZING: f64 = -9.0;
 
 /// Colour of the sea, and how much of the shape of its ground is visible.
 /// `frost` is how many °C it is too cold for open water.
-fn sea(seed: u64, ground: &Ground, frost: f64) -> (Color, f64) {
-	let Ground {
-		position,
-		pixel,
-		height,
-		..
-	} = *ground;
-	let water = shallows(seed, ground, gradient(&SEA, -height));
+fn sea(ground: &Ground, frost: f64) -> (Color, f64) {
+	let height = ground.height;
+	let water = shallows(ground, gradient(&SEA, -height));
 	// Water hides the shape of its ground.
 	let visible = 0.5 * (height / 40.0).exp();
 
-	let (color, ice) = ice::draw(seed, position, pixel, frost, water);
+	let (color, ice) = ice::draw(ground.spot, frost, water);
 	(color, visible * (1.0 - ice))
 }
 
@@ -198,13 +193,8 @@ fn shore_distance(ground: &Ground) -> f64 {
 
 /// Colour of the sea `water` with what is only seen next to the shore: the sand
 /// below it, and the surf.
-fn shallows(seed: u64, ground: &Ground, water: Color) -> Color {
-	let Ground {
-		position,
-		pixel,
-		pixel_meters,
-		..
-	} = *ground;
+fn shallows(ground: &Ground, water: Color) -> Color {
+	let Ground { spot, pixel_meters, .. } = *ground;
 	let depth = -ground.height;
 	let visible = 1.0 - smoothstep((pixel_meters - 5.0) / 15.0);
 	// Where a river flows into the sea, its water is neither clear nor rough.
@@ -212,12 +202,12 @@ fn shallows(seed: u64, ground: &Ground, water: Color) -> Color {
 	if depth > 8.0 || visible <= 0.0 {
 		return water;
 	}
-	let Coast { beach, waves, .. } = Coast::new(position, &ground.landform, ground.landform_slope);
-	let sand = mix(SAND, rock_at(seed, position, pixel).soil, SOIL_IN_SAND);
+	let Coast { beach, waves, .. } = Coast::new(spot.position, &ground.landform, ground.landform_slope);
+	let sand = mix(SAND, rock_at(spot).soil, SOIL_IN_SAND);
 	let clear = 0.55 * visible * (0.3 + 0.7 * beach) * (1.0 - depth / 2.5).max(0.0);
 	let water = mix(water, sand, clear);
 
-	let noise = GROVES.smooth(seed, position, pixel);
+	let noise = spot.smooth(&GROVES);
 	// Waves run up the shore, and before that they break where it gets shallow.
 	let shore = shore_distance(ground);
 	let wash = smoothstep((1.0 - shore / 14.0 + 2.0 * noise) / 0.7);
@@ -227,10 +217,9 @@ fn shallows(seed: u64, ground: &Ground, water: Color) -> Color {
 }
 
 /// Colour of the land without its trees, and the trees.
-fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge: f64) -> (Color, Woods) {
+fn land(ground: &Ground, weather: f64, sea_temperature: f64, ice_edge: f64) -> (Color, Woods) {
 	let Ground {
-		position,
-		pixel,
+		spot,
 		pixel_meters,
 		height,
 		landform,
@@ -238,6 +227,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 		water,
 		..
 	} = *ground;
+	let position = spot.position;
 	let steepness = east.hypot(north);
 
 	// The air cools by 6.5 °C per 1000 m.
@@ -258,7 +248,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	let hollow = ((landform.height - height) / 45.0).clamp(-1.0, 1.0);
 	let shady = (-north * position[2].signum()).clamp(-0.7, 0.7);
 	let gentle = (0.5 - steepness).clamp(-0.8, 0.5);
-	let patches = GROVES.smooth(seed, position, pixel);
+	let patches = spot.smooth(&GROVES);
 	let stays = near * (0.9 * hollow + 0.9 * shady + 2.2 * gentle + 0.9 * patches);
 	let edge = (3.0 * ice::edge_width(pixel_meters)).min(0.2) + 0.25 * near;
 	let snow = smoothstep((frost + stays) / edge);
@@ -276,9 +266,9 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 		return (water_color, Woods::default());
 	}
 
-	let vegetation = VEGETATION.smooth(seed, position, pixel);
+	let vegetation = spot.smooth(&VEGETATION);
 	let groves = patches;
-	let rain = RAIN.smooth(seed, position, pixel);
+	let rain = spot.smooth(&RAIN);
 	let climate = moisture(position[2], weather, rain, &landform);
 	// Gullies collect water, and slopes facing the pole dry out more slowly.
 	let gully = ((landform.height - height) / 60.0).clamp(-1.0, 1.0);
@@ -288,12 +278,12 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	// From far away, a pixel holds many patches, so their edges blur.
 	let softness = (0.35 + 0.07 * (pixel_meters / 1000.0).log2()).clamp(0.12, 1.0);
 	let biome = biome_at(temperature + 2.0 * vegetation, moisture, softness);
-	let rock = rock_at(seed, position, pixel);
+	let rock = rock_at(spot);
 
 	let sandy = mix(DESERT.color, rock.soil, 0.7 * DESERT.bare);
 	let soil = mix(mix(biome.color, rock.soil, 0.7 * biome.bare), sandy, landform.dunes);
 	let soil = soil.map(|v| v * (1.0 + 0.07 * vegetation + 0.05 * groves));
-	let (color, woods) = biome.draw(seed, position, pixel, soil);
+	let (color, woods) = biome.draw(spot, soil);
 
 	let sand = if height < 12.0 {
 		let Coast { beach, cliff, .. } = Coast::new(position, &landform, ground.landform_slope);
@@ -319,7 +309,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	let cliff = smoothstep((steepness - 0.55 + 0.3 * biome.bare) / 0.4) * (1.0 - smoothstep(landform.dunes / 0.3));
 	let color = if cliff > 0.0 {
 		let rise = steepness * pixel_meters;
-		mix(color, rock.cliff_at(seed, position, pixel, height, rise), cliff)
+		mix(color, rock.cliff_at(spot, height, rise), cliff)
 	} else {
 		color
 	};
@@ -424,8 +414,7 @@ mod tests {
 		for i in 0..360 {
 			let (sin_lon, cos_lon) = f64::from(i).to_radians().sin_cos();
 			let ground = Ground {
-				position: [cos * cos_lon, cos * sin_lon, sin],
-				pixel: 1e-3,
+				spot: Spot::anywhere(1, [cos * cos_lon, cos * sin_lon, sin], 1e-3),
 				pixel_meters: 6371.0,
 				height,
 				landform: flat(height),
@@ -433,7 +422,7 @@ mod tests {
 				slope: (0.0, 0.0),
 				water: Water::default(),
 			};
-			let color = color(1, &ground, &mut Forest::default(), |_, _| {
+			let color = color(&ground, &mut Forest::default(), |_, _| {
 				unreachable!("no tree is visible")
 			});
 			for n in 0..3 {
@@ -467,8 +456,7 @@ mod tests {
 	#[test]
 	fn slopes_facing_north_west_are_bright() {
 		let ground = |slope| Ground {
-			position: [1.0, 0.0, 0.0],
-			pixel: 1e-6,
+			spot: Spot::anywhere(1, [1.0, 0.0, 0.0], 1e-6),
 			pixel_meters: 6.4,
 			height: 100.0,
 			landform: flat(100.0),

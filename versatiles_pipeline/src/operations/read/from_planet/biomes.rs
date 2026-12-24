@@ -3,6 +3,7 @@
 
 use super::{
 	colors::{Color, mix, rgb},
+	grids::Spot,
 	noise::{Fractal, smoothstep},
 	trees::Woods,
 };
@@ -133,9 +134,9 @@ impl Biome {
 	///
 	/// Every texture is 0 on average, so the biome keeps its colour at zoom
 	/// levels too low to show it.
-	pub fn draw(&self, seed: u64, position: [f64; 3], pixel: f64, ground: Color) -> (Color, Woods) {
-		let light = 1.0 + 0.07 * GRAIN.smooth(seed, position, pixel);
-		let (open, woods) = Woods::split(seed, position, pixel, self.trees, ground.map(|v| v * light));
+	pub fn draw(&self, spot: Spot, ground: Color) -> (Color, Woods) {
+		let light = 1.0 + 0.07 * spot.smooth(&GRAIN);
+		let (open, woods) = Woods::split(spot, self.trees, ground.map(|v| v * light));
 		let conifers = self.conifers;
 		(open, Woods { conifers, ..woods })
 	}
@@ -168,7 +169,7 @@ mod tests {
 	#[test]
 	fn textures_vanish_when_seen_from_far_away() {
 		for biome in BIOMES.iter().flatten() {
-			let (open, woods) = biome.draw(1, [0.6, 0.0, 0.8], 1e-2, biome.color);
+			let (open, woods) = biome.draw(Spot::anywhere(1, [0.6, 0.0, 0.8], 1e-2), biome.color);
 			let drawn = woods.over(open);
 			assert!((0..3).all(|i| (drawn[i] - biome.color[i]).abs() < 1.0));
 		}
