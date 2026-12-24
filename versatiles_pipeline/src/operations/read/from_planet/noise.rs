@@ -189,7 +189,15 @@ fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 /// How much of a wave pixels of size `pixel` show: from nothing at 2 pixels per
 /// wavelength to all of it at 4.
 pub fn visibility(wavelength: f64, pixel: f64) -> f64 {
-	smoothstep((wavelength / pixel).log2() - 1.0)
+	let pixels = wavelength / pixel;
+	// The logarithm is slow, and only one octave of a fractal needs it.
+	if pixels >= 4.0 {
+		1.0
+	} else if pixels <= 2.0 {
+		0.0
+	} else {
+		smoothstep(pixels.log2() - 1.0)
+	}
 }
 
 /// A cubic ease from 0 at `t <= 0` to 1 at `t >= 1`.
@@ -383,6 +391,18 @@ mod tests {
 		}
 		assert!(across > 1.5 * along, "{across} across the slope, {along} along it");
 		assert!(gullies.height(7, [1.0, 0.0, 0.0], 1e-6, [0.0; 3]).abs() < 1e-12);
+	}
+
+	#[test]
+	fn visibility_is_exactly_the_ease_of_the_logarithm() {
+		for i in 0..=8000 {
+			let pixels = f64::from(i) / 1000.0;
+			assert_eq!(
+				visibility(pixels, 1.0),
+				smoothstep(pixels.log2() - 1.0),
+				"{pixels} pixels"
+			);
+		}
 	}
 
 	#[test]
