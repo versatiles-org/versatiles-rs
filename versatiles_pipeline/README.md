@@ -408,13 +408,13 @@ The planet has continents, a sea floor, mountain ranges and hills, computed from
 By default, the tiles contain heights, for terrain or for the `dem_*` operations:
 
 ```vpl
-from_planet seed=42 | dem_hillshade ramp=default
+from_planet seed=60 | dem_hillshade ramp=default
 ```
 
 With `output=rgb`, they show the same planet from above, sunlit from the north-west. Its colours follow from a climate: it is colder towards the poles and higher up, wet at the equator, dry around 30°, inside of continents and behind mountains. Temperature and moisture decide what grows, from tundra and taiga over savanna and dunes to rainforest. Where it is steep or bare, the rock shows, such as red sandstone or dark basalt. Coasts are cliffs where the rock is hard and faces the wind, and beaches where it is soft or sheltered.
 
 ```vpl
-from_planet seed=42 output=rgb
+from_planet seed=60 output=rgb
 ```
 
 Every zoom level can be generated, so set the highest one when converting to a file, for example with `filter level_max=6`.
@@ -422,7 +422,7 @@ Every zoom level can be generated, so set the highest one when converting to a f
 Set `rivers=true` to add rivers and lakes, with their valleys, to both outputs:
 
 ```vpl
-from_planet seed=42 output=rgb rivers=true
+from_planet seed=60 output=rgb rivers=true
 ```
 
 A river depends on all the land upstream, so the water of the whole planet is computed once at startup. That takes about 35 seconds of processor time, spread over all cores, and up to 400 MB of memory for each `seed`. Operations with the same `seed` share the result.
@@ -431,7 +431,7 @@ Set it for all outputs of a planet or for none, or the heights will not match th
 
 ### Parameters
 
-- _`seed`: u32 (optional)_ - Number that selects the planet. Defaults to `0`.
+- _`seed`: u32 (optional)_ - Number that selects the planet. Defaults to `60`.
 - _`output`: PlanetOutput (optional)_ - Values: `dem`, `rgb`. What the tiles show, heights or colours. Defaults to `dem`.
 - _`encoding`: DemEncoding (optional)_ - Values: `mapbox`, `terrarium`. How elevation is packed into the RGB channels, for `output=dem`. Defaults to `mapbox`.
 - _`tile_size`: TileSize (optional)_ - Values: `256`, `512`. Tile size in pixels. Defaults to `512`.

@@ -60,7 +60,7 @@ use crate::{
 /// operations:
 ///
 /// ```vpl
-/// from_planet seed=42 | dem_hillshade ramp=default
+/// from_planet seed=60 | dem_hillshade ramp=default
 /// ```
 ///
 /// With `output=rgb`, they show the same planet from above, sunlit from the
@@ -72,7 +72,7 @@ use crate::{
 /// hard and faces the wind, and beaches where it is soft or sheltered.
 ///
 /// ```vpl
-/// from_planet seed=42 output=rgb
+/// from_planet seed=60 output=rgb
 /// ```
 ///
 /// Every zoom level can be generated, so set the highest one when converting to
@@ -81,7 +81,7 @@ use crate::{
 /// Set `rivers=true` to add rivers and lakes, with their valleys, to both outputs:
 ///
 /// ```vpl
-/// from_planet seed=42 output=rgb rivers=true
+/// from_planet seed=60 output=rgb rivers=true
 /// ```
 ///
 /// A river depends on all the land upstream, so the water of the whole planet is
@@ -92,8 +92,8 @@ use crate::{
 /// Set it for all outputs of a planet or for none, or the heights will not match
 /// the colours.
 struct Args {
-	/// Number that selects the planet. Defaults to `0`.
-	#[vpl(default = "0")]
+	/// Number that selects the planet. Defaults to `60`.
+	#[vpl(default = "60")]
 	seed: Option<u32>,
 	/// What the tiles show, heights or colours. Defaults to `dem`.
 	#[vpl(default = "dem")]
@@ -389,7 +389,7 @@ impl Operation {
 				(Style::Colors, TileSchema::RasterRGB)
 			}
 		};
-		let terrain = Terrain::new(args.seed.unwrap_or(0));
+		let terrain = Terrain::new(args.seed.unwrap_or(60));
 		let drainage = if args.rivers.unwrap_or(false) {
 			log::info!("from_planet: computing the rivers and lakes of the planet");
 			Some(spawn_blocking(move || drainage_of(&terrain)).await?)
@@ -793,6 +793,20 @@ mod tests {
 				assert!(elevations(1, level, x, y).iter().all(|h| h.is_finite()));
 			}
 		}
+	}
+
+	/// The documentation and the viewer name it.
+	#[tokio::test]
+	async fn the_default_planet_is_60() -> Result<()> {
+		let factory = PipelineFactory::new_dummy();
+		let mut tiles = Vec::new();
+		for vpl in ["from_planet", "from_planet seed=60", "from_planet seed=0"] {
+			let op = factory.operation_from_vpl(vpl).await?;
+			let tile = op.tile(&TileCoord::new(1, 0, 0)?).await?.unwrap();
+			tiles.push(tile.into_blob(&Uncompressed)?);
+		}
+		assert!(tiles[0] == tiles[1] && tiles[0] != tiles[2]);
+		Ok(())
 	}
 
 	#[tokio::test]

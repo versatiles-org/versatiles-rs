@@ -5,7 +5,7 @@
 
 	versatiles serve \
 		-s '[/planet]versatiles_pipeline/examples/planet' -s frontend-dev.br.tar.gz \
-		'[planet-42,vpl](from_planet seed=42 output=rgb)' '[planet-42-dem,vpl](from_planet seed=42)'
+		'[planet-60,vpl](from_planet seed=60 output=rgb)' '[planet-60-dem,vpl](from_planet seed=60)'
 
 	Add `rivers=true` to all of them for rivers and lakes. Then open http://localhost:8080/planet/
 -->
@@ -416,7 +416,8 @@
 			}
 
 			function start(planets) {
-				const state = { planet: planets[0], level: 0 };
+				// The default planet of `from_planet`, if it is there.
+				const state = { planet: planets.includes('planet-60') ? 'planet-60' : planets[0], level: 0 };
 				const requested = new URLSearchParams(location.search).get('planet');
 				if (planets.includes(requested)) state.planet = requested;
 
@@ -539,8 +540,8 @@
 					'versatiles serve \\',
 					"  -s '[/planet]versatiles_pipeline/examples/planet' \\",
 					'  -s frontend-dev.br.tar.gz \\',
-					"  '[planet-42,vpl](from_planet seed=42 output=rgb)' \\",
-					"  '[planet-42-dem,vpl](from_planet seed=42)'",
+					"  '[planet-60,vpl](from_planet seed=60 output=rgb)' \\",
+					"  '[planet-60-dem,vpl](from_planet seed=60)'",
 				].join('\n');
 				notice.append(text, command);
 				notice.hidden = false;
