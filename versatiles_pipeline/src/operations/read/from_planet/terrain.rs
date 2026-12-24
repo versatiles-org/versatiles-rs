@@ -2,6 +2,7 @@
 
 use super::{
 	coast, dunes,
+	grids::Spot,
 	noise::{Fractal, Gullies, smoothstep},
 };
 
@@ -165,25 +166,27 @@ impl Terrain {
 			dunes: 0.0,
 		}
 	}
+}
 
-	/// Height in meters: the large forms and the details on them.
-	///
-	/// `slope` is the gradient of the landform's height, in meters per planet
-	/// radius, pointing uphill along the surface.
-	pub fn elevation(&self, position: [f64; 3], pixel: f64, landform: Landform, slope: [f64; 3]) -> f64 {
-		if pixel >= COARSE_PIXEL * 2.0 {
-			return landform.height;
-		}
-		let seed = self.seed;
-		let hills = landform.hills * HILLS.detail(seed, position, pixel, COARSE_PIXEL);
-		let crags = landform.crags * CRAGS.smooth(seed, position, pixel);
-		let gullies = GULLIES.height(seed, position, pixel, slope.map(|v| v / PLANET_RADIUS));
-		// Sand fills hollows, and no water runs down on it.
-		let rough = hills + crags + PLANET_RADIUS * gullies;
-		let sand = dunes::height(seed, position, pixel, landform.dunes);
-		let height = landform.height + rough * (1.0 - 0.85 * landform.dunes) + sand;
-		coast::shape(position, pixel, &landform, slope, height)
+/// Height in meters: the large forms and the details on them.
+///
+/// `slope` is the gradient of the landform's height, in meters per planet
+/// radius, pointing uphill along the surface.
+pub fn elevation(spot: Spot, landform: Landform, slope: [f64; 3]) -> f64 {
+	let Spot {
+		seed, position, pixel, ..
+	} = spot;
+	if pixel >= COARSE_PIXEL * 2.0 {
+		return landform.height;
 	}
+	let hills = landform.hills * spot.detail(&HILLS, COARSE_PIXEL);
+	let crags = landform.crags * spot.smooth(&CRAGS);
+	let gullies = GULLIES.height(seed, position, pixel, slope.map(|v| v / PLANET_RADIUS));
+	// Sand fills hollows, and no water runs down on it.
+	let rough = hills + crags + PLANET_RADIUS * gullies;
+	let sand = dunes::height(seed, position, pixel, landform.dunes);
+	let height = landform.height + rough * (1.0 - 0.85 * landform.dunes) + sand;
+	coast::shape(position, pixel, &landform, slope, height)
 }
 
 /// The large forms of the terrain at one position.

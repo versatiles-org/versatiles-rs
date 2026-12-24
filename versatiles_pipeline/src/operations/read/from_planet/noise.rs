@@ -88,14 +88,18 @@ impl Fractal {
 			.unwrap_or(self.octaves)
 	}
 
-	/// The first `octaves` of [`smooth`](Self::smooth), for pixels that show all of them.
-	pub fn broad(&self, seed: u64, position: [f64; 3], octaves: u32) -> f64 {
+	/// The first `octaves` of [`detail`](Self::detail), for pixels that show all of them.
+	pub fn broad(&self, seed: u64, position: [f64; 3], octaves: u32, coarse: f64) -> f64 {
 		let mut sum = 0.0;
 		let mut position = position.map(|v| v * self.frequency);
-		let mut amplitude = 1.0;
+		let (mut wavelength, mut amplitude) = (1.0 / self.frequency, 1.0);
 		for octave in 0..octaves {
-			sum += noise(self.octave_seed(seed, octave), position) * amplitude;
+			let share = 1.0 - visibility(wavelength, coarse);
+			if share > 0.0 {
+				sum += noise(self.octave_seed(seed, octave), position) * amplitude * share;
+			}
 			position = rotate(position).map(|v| v * 2.0);
+			wavelength *= 0.5;
 			amplitude *= self.gain;
 		}
 		sum
@@ -118,18 +122,21 @@ impl Fractal {
 		}
 	}
 
-	/// The part of [`smooth`](Self::smooth) that [`broad`](Self::broad) leaves out.
-	pub fn smooth_from(&self, start: &Start, seed: u64, position: [f64; 3], pixel: f64) -> f64 {
+	/// The part of [`detail`](Self::detail) that [`broad`](Self::broad) leaves out.
+	pub fn detail_from(&self, start: &Start, seed: u64, position: [f64; 3], pixel: f64, coarse: f64) -> f64 {
 		let mut sum = 0.0;
 		let [x, y, z] = start.axes;
 		let mut position = [0, 1, 2].map(|i| position[0] * x[i] + position[1] * y[i] + position[2] * z[i]);
 		let (mut wavelength, mut amplitude) = (start.wavelength, start.amplitude);
 		for octave in start.octave..self.octaves {
-			let visibility = visibility(wavelength, pixel);
-			if visibility <= 0.0 {
+			let visible = visibility(wavelength, pixel);
+			if visible <= 0.0 {
 				break;
 			}
-			sum += noise(self.octave_seed(seed, octave), position) * amplitude * visibility;
+			let share = visible - visibility(wavelength, coarse);
+			if share > 0.0 {
+				sum += noise(self.octave_seed(seed, octave), position) * amplitude * share;
+			}
 			position = rotate(position).map(|v| v * 2.0);
 			wavelength *= 0.5;
 			amplitude *= self.gain;

@@ -226,7 +226,11 @@ impl Renderer {
 			landform.height += (0..3)
 				.map(|i| near.landform_slope[i] * (position[i] - near.spot.position[i]))
 				.sum::<f64>();
-			let height = self.terrain.elevation(position, PIXEL, landform, near.landform_slope);
+			let height = terrain::elevation(
+				Spot::anywhere(self.terrain.seed, position, PIXEL),
+				landform,
+				near.landform_slope,
+			);
 			let surface = water.as_mut().map_or(
 				Surface {
 					height,
@@ -261,6 +265,7 @@ impl Renderer {
 		let pixels = -i32::from(border)..self.tile_size.cast_signed() + i32::from(border);
 		let mut water = self.water_finder();
 		let landforms = Landforms::new(&self.terrain, projection, self.tile_size, water.as_mut());
+		let grids = Grids::new(self.terrain.seed, projection, self.tile_size);
 		let columns: Vec<(f64, f64)> = pixels
 			.clone()
 			.map(|px| projection.longitude(f64::from(px) + 0.5).sin_cos())
@@ -276,7 +281,7 @@ impl Renderer {
 			let latitude = projection.latitude(f64::from(py) + 0.5);
 			let Latitude { sin, cos, pixel } = latitude;
 			let row = landforms.row(py, pixels.clone());
-			for (&(sin_lon, cos_lon), (landform, right, down)) in columns.iter().zip(row) {
+			for ((px, &(sin_lon, cos_lon)), (landform, right, down)) in pixels.clone().zip(&columns).zip(row) {
 				let (east, north) = (right / pixel, -down / pixel);
 				let slope = [
 					-sin_lon * east - sin * cos_lon * north,
@@ -284,7 +289,7 @@ impl Renderer {
 					cos * north,
 				];
 				let position = [cos * cos_lon, cos * sin_lon, sin];
-				let mut height = self.terrain.elevation(position, pixel, landform, slope);
+				let mut height = terrain::elevation(Spot::in_tile(&grids, (px, py), position, pixel), landform, slope);
 				if let Some(finder) = &mut water {
 					let surface: Surface = finder.surface(position, pixel, &landform, height);
 					height = surface.height;
@@ -317,15 +322,15 @@ impl Renderer {
 		let mut forest = Forest::default();
 		let mut finder = self.water_finder();
 		let grids = Grids::new(self.terrain.seed, projection, self.tile_size);
-		for py in 0..size {
+		for (y, py) in (0_i32..).zip(0..size) {
 			let Latitude { sin, cos, pixel } = projection.latitude(py as f64 + 0.5);
 			let pixel_meters = pixel * PLANET_RADIUS;
-			for (px, (sin_lon, cos_lon)) in columns.iter().enumerate() {
+			for ((x, px), (sin_lon, cos_lon)) in (0_i32..).zip(0..size).zip(&columns) {
 				let index = (py + 1) * width + px + 1;
 				let position = [cos * cos_lon, cos * sin_lon, sin];
 				colors.extend(surface::color(
 					&Ground {
-						spot: Spot::in_tile(&grids, (px, py), position, pixel),
+						spot: Spot::in_tile(&grids, (x, y), position, pixel),
 						pixel_meters,
 						height: heights[index],
 						landform: landforms[index],
