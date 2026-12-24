@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 use super::{
-	Projection, coast,
+	Projection, coast, dunes,
 	geology::rock_at,
 	terrain::{COARSE_PIXEL, Landform, Terrain},
 	water::WaterFinder,
@@ -19,7 +19,7 @@ const MAX_STEP: u32 = 64;
 
 /// The fields of a [`Landform`], in their order.
 type Values = [f64; FIELDS];
-const FIELDS: usize = 9;
+const FIELDS: usize = 10;
 
 /// Grid points outside of the tile on every side. Enough to interpolate the
 /// pixels right next to the tile as well.
@@ -62,6 +62,7 @@ impl Landforms {
 					let hardness = rock_at(terrain.seed, position, pixel).hardness;
 					landform.coast = coast::resistance(terrain.seed, position, pixel, hardness, &landform);
 				}
+				landform.dunes = dunes::cover(terrain.seed, position, latitude.pixel, &landform);
 				[
 					landform.height,
 					landform.hills,
@@ -72,6 +73,7 @@ impl Landforms {
 					landform.buried,
 					landform.coast,
 					landform.drowned,
+					landform.dunes,
 				]
 			}));
 		}
@@ -121,6 +123,7 @@ impl Landforms {
 					buried: sum[6].clamp(0.0, 1.0),
 					coast: sum[7],
 					drowned: sum[8].clamp(0.0, 1.0),
+					dunes: sum[9].clamp(0.0, 1.0),
 				};
 				(landform, right / step, down / step)
 			})

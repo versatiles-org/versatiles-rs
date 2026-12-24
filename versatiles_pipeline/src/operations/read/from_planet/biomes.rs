@@ -1,11 +1,9 @@
 //! What grows where: the biomes of the planet by temperature and moisture, as in
 //! a Whittaker diagram, and their textures.
 
-use std::f64::consts::TAU;
-
 use super::{
 	colors::{Color, mix, rgb},
-	noise::{Fractal, smoothstep, visibility},
+	noise::{Fractal, smoothstep},
 	trees::Woods,
 };
 
@@ -17,25 +15,6 @@ const GRAIN: Fractal = Fractal {
 	octaves: 8,
 };
 
-/// Bends the crests of the dunes, and lets them split and end.
-const DUNE_WARP: Fractal = Fractal {
-	stream: 33,
-	frequency: 1500.0,
-	gain: 0.55,
-	octaves: 6,
-};
-
-/// Where in a desert the sand has piled up to dunes.
-const DUNE_FIELDS: Fractal = Fractal {
-	stream: 34,
-	frequency: 120.0,
-	gain: 0.6,
-	octaves: 7,
-};
-
-/// Direction of the wind, across the crests of the dunes.
-const WIND: [f64; 3] = [0.36, 0.48, 0.8];
-
 /// How a biome looks from above. All shares are in 0..=1.
 #[derive(Clone, Copy, Debug)]
 pub struct Biome {
@@ -45,7 +24,7 @@ pub struct Biome {
 	/// How many of the trees are conifers.
 	conifers: f64,
 	/// How much of it dunes cover.
-	dunes: f64,
+	pub dunes: f64,
 	/// How much of the soil is bare, and shows the colour of the rock below.
 	pub bare: f64,
 }
@@ -106,6 +85,9 @@ const BIOMES: [[Biome; 4]; 5] = [
 	],
 ];
 
+/// The desert, whose sand dunes consist of.
+pub const DESERT: Biome = BIOMES[4][0];
+
 /// The biome for a temperature in °C and a moisture in 0..=1.
 ///
 /// Between two biomes, `softness` in 0..=1 is how much of the way from one to
@@ -151,33 +133,12 @@ impl Biome {
 	///
 	/// Every texture is 0 on average, so the biome keeps its colour at zoom
 	/// levels too low to show it.
-	pub fn draw(&self, seed: u64, position: [f64; 3], pixel: f64, steepness: f64, ground: Color) -> (Color, Woods) {
-		let mut light = 1.0 + 0.07 * GRAIN.smooth(seed, position, pixel);
-		let dunes = self.dunes * (1.0 - smoothstep((steepness - 0.08) / 0.2));
-		if dunes > 0.01 {
-			let field = smoothstep(1.5 * DUNE_FIELDS.smooth(seed, position, pixel) + 0.6);
-			light += 0.3 * dunes * field * dune_light(seed, position, pixel);
-		}
+	pub fn draw(&self, seed: u64, position: [f64; 3], pixel: f64, ground: Color) -> (Color, Woods) {
+		let light = 1.0 + 0.07 * GRAIN.smooth(seed, position, pixel);
 		let (open, woods) = Woods::split(seed, position, pixel, self.trees, ground.map(|v| v * light));
 		let conifers = self.conifers;
 		(open, Woods { conifers, ..woods })
 	}
-}
-
-/// Light on dunes, around 0: a long slope towards the wind in the sun, and a
-/// short one behind the crest in the shade.
-fn dune_light(seed: u64, position: [f64; 3], pixel: f64) -> f64 {
-	let along: f64 = (0..3).map(|i| position[i] * WIND[i]).sum();
-	let bend = DUNE_WARP.smooth(seed, position, pixel);
-	// Distance between two crests, in planet radii: 1.3 km, and 170 m for the
-	// small dunes on the back of the large ones.
-	[(2.0e-4, 1.0), (2.7e-5, 0.45)]
-		.iter()
-		.map(|(wavelength, strength)| {
-			let phase = TAU * along / wavelength + 7.0 * bend * (2.0e-4 / wavelength).sqrt();
-			strength * visibility(*wavelength, pixel) * (phase + 0.7 * phase.sin()).sin()
-		})
-		.sum()
 }
 
 #[cfg(test)]
@@ -207,7 +168,7 @@ mod tests {
 	#[test]
 	fn textures_vanish_when_seen_from_far_away() {
 		for biome in BIOMES.iter().flatten() {
-			let (open, woods) = biome.draw(1, [0.6, 0.0, 0.8], 1e-2, 0.0, biome.color);
+			let (open, woods) = biome.draw(1, [0.6, 0.0, 0.8], 1e-2, biome.color);
 			let drawn = woods.over(open);
 			assert!((0..3).all(|i| (drawn[i] - biome.color[i]).abs() < 1.0));
 		}

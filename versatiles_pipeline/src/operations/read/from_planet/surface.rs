@@ -3,7 +3,7 @@
 use std::f64::consts::FRAC_1_SQRT_2;
 
 use super::{
-	biomes::biome_at,
+	biomes::{DESERT, biome_at},
 	coast::Coast,
 	colors::{Color, gradient, mix, rgb},
 	geology::rock_at,
@@ -279,9 +279,10 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	let biome = biome_at(temperature + 2.0 * vegetation, moisture, softness);
 	let rock = rock_at(seed, position, pixel);
 
-	let soil = mix(biome.color, rock.soil, 0.7 * biome.bare);
+	let sandy = mix(DESERT.color, rock.soil, 0.7 * DESERT.bare);
+	let soil = mix(mix(biome.color, rock.soil, 0.7 * biome.bare), sandy, landform.dunes);
 	let soil = soil.map(|v| v * (1.0 + 0.07 * vegetation + 0.05 * groves));
-	let (color, woods) = biome.draw(seed, position, pixel, steepness, soil);
+	let (color, woods) = biome.draw(seed, position, pixel, soil);
 
 	let sand = if height < 12.0 {
 		let Coast { beach, cliff, .. } = Coast::new(position, &landform, ground.landform_slope);
@@ -303,7 +304,8 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	);
 
 	// Roots hold the soil, so bare slopes show their rock first.
-	let cliff = smoothstep((steepness - 0.55 + 0.3 * biome.bare) / 0.4);
+	// Dunes are steep without any.
+	let cliff = smoothstep((steepness - 0.55 + 0.3 * biome.bare) / 0.4) * (1.0 - smoothstep(landform.dunes / 0.3));
 	let color = if cliff > 0.0 {
 		let rise = steepness * pixel_meters;
 		mix(color, rock.cliff_at(seed, position, pixel, height, rise), cliff)
@@ -312,7 +314,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	};
 	let color = mix(mix(color, water_color, water.share), SNOW, snow);
 	// No tree grows on any of these.
-	let free = (1.0 - sand) * (1.0 - cliff) * (1.0 - water.share) * (1.0 - snow);
+	let free = (1.0 - landform.dunes) * (1.0 - sand) * (1.0 - cliff) * (1.0 - water.share) * (1.0 - snow);
 	let woods = Woods {
 		density: woods.density * free,
 		..woods
@@ -331,6 +333,11 @@ fn to_sun([x, y, z]: [f64; 3]) -> [f64; 3] {
 /// Annual mean temperature at sea level in °C, by the sine of the latitude.
 fn sea_temperature(sin_lat: f64, weather: f64) -> f64 {
 	28.0 - 52.0 * sin_lat.abs().powf(3.5) + 8.0 * weather
+}
+
+/// Annual mean temperature in °C at a height in meters.
+pub fn temperature(seed: u64, position: [f64; 3], pixel: f64, height: f64) -> f64 {
+	sea_temperature(position[2], WEATHER.smooth(seed, position, pixel)) - 0.0065 * height
 }
 
 /// Moisture of the climate, from about 0 for a desert to 1 for a rainforest.
@@ -382,6 +389,7 @@ mod tests {
 			cut: 0.0,
 			buried: 0.0,
 			drowned: 0.0,
+			dunes: 0.0,
 			coast: 0.0,
 		}
 	}

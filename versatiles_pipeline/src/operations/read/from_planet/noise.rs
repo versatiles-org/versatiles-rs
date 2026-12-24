@@ -149,14 +149,14 @@ impl Gullies {
 }
 
 /// Size of a noise cell of [`stripes`] in wavelengths, about how long a gully is.
-const CELL: f64 = 1.6;
+pub const CELL: f64 = 1.6;
 
 /// Below about this slope, gullies become wider and lose their direction.
 const GENTLE: f64 = 0.04;
 
 /// Sine and cosine of waves that proceed along the vector `across`, with
 /// [`CELL`] waves per cell if its length is 1. Their phase is random and changes from cell to cell.
-fn stripes(seed: u64, position: [f64; 3], across: [f64; 3]) -> (f64, f64) {
+pub fn stripes(seed: u64, position: [f64; 3], across: [f64; 3]) -> (f64, f64) {
 	let (cell, near) = split(position);
 	let ease = near.map(fade);
 	let mut sum = (0.0, 0.0);

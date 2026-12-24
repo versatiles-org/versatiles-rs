@@ -100,6 +100,7 @@ mod tests {
 			cut: 0.0,
 			buried: 0.0,
 			drowned: 0.0,
+			dunes: 0.0,
 			coast,
 		}
 	}

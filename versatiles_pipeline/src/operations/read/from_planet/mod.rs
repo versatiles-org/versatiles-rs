@@ -11,6 +11,7 @@ mod biomes;
 mod coast;
 mod colors;
 mod drainage;
+mod dunes;
 mod geology;
 mod globe;
 mod ice;

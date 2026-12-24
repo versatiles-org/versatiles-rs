@@ -1,7 +1,7 @@
 //! The heights of an invented planet: continents, sea floor, mountains and hills.
 
 use super::{
-	coast,
+	coast, dunes,
 	noise::{Fractal, Gullies, smoothstep},
 };
 
@@ -162,6 +162,7 @@ impl Terrain {
 			buried: 0.0,
 			drowned: 0.0,
 			coast: 0.0,
+			dunes: 0.0,
 		}
 	}
 
@@ -177,7 +178,10 @@ impl Terrain {
 		let hills = landform.hills * HILLS.detail(seed, position, pixel, COARSE_PIXEL);
 		let crags = landform.crags * CRAGS.smooth(seed, position, pixel);
 		let gullies = GULLIES.height(seed, position, pixel, slope.map(|v| v / PLANET_RADIUS));
-		let height = landform.height + hills + crags + PLANET_RADIUS * gullies;
+		// Sand fills hollows, and no water runs down on it.
+		let rough = hills + crags + PLANET_RADIUS * gullies;
+		let sand = dunes::height(seed, position, pixel, landform.dunes);
+		let height = landform.height + rough * (1.0 - 0.85 * landform.dunes) + sand;
 		coast::shape(position, pixel, &landform, slope, height)
 	}
 }
@@ -203,6 +207,8 @@ pub struct Landform {
 	pub drowned: f64,
 	/// Next to the sea, how well the coast withstands it: see [`coast::resistance`].
 	pub coast: f64,
+	/// How much of the ground dunes cover, in 0..=1.
+	pub dunes: f64,
 }
 
 /// The way to where the wind comes from, about 400 km long. As on Earth, it blows
