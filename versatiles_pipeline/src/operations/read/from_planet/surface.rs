@@ -142,7 +142,16 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 
 	// The air cools by 6.5 °C per 1000 m.
 	let temperature = sea_temperature - 0.0065 * height;
-	let snow = smoothstep((FREEZING - temperature + ice_edge) / (3.0 * ice::edge_width(pixel_meters)).min(0.2));
+	// Ice sheets fill the valleys, so it does not matter how deep a river has cut.
+	// Neither do the gullies in the sides of its valley, unlike those of mountains.
+	let ice_height = if water.still >= 1.0 {
+		height
+	} else {
+		let details = (landform.hills / 400.0 + landform.crags / 35.0).min(1.0) * (height - landform.height);
+		landform.height + landform.cut + details
+	};
+	let frost = FREEZING - sea_temperature + 0.0065 * ice_height + ice_edge;
+	let snow = smoothstep(frost / (3.0 * ice::edge_width(pixel_meters)).min(0.2));
 	// Snow slides off what is steep.
 	let snow = snow * (1.0 - smoothstep((steepness - 0.8) / 0.6));
 	if snow >= 1.0 {
@@ -150,7 +159,7 @@ fn land(seed: u64, ground: &Ground, weather: f64, sea_temperature: f64, ice_edge
 	}
 	let water_color = if water.share > 0.0 {
 		let open = mix(RIVER, gradient(&SEA, water.depth + 8.0), water.still);
-		mix(open, SEA_ICE, snow)
+		mix(open, mix(SNOW, SEA_ICE, water.still), snow)
 	} else {
 		RIVER
 	};
@@ -210,11 +219,12 @@ pub fn climate(seed: u64, position: [f64; 3], pixel: f64, landform: &Landform) -
 	moisture(position[2], weather, rain, landform)
 }
 
-/// Whether flat ground of this height is covered by ice all year.
-pub fn is_frozen(seed: u64, position: [f64; 3], pixel: f64, height: f64) -> bool {
+/// By how many °C flat ground of this height is cold enough to be covered by ice
+/// all year.
+pub fn frost(seed: u64, position: [f64; 3], pixel: f64, height: f64) -> f64 {
 	let weather = WEATHER.smooth(seed, position, pixel);
 	let temperature = sea_temperature(position[2], weather) - 0.0065 * height;
-	temperature < FREEZING + 4.0 * ICE.smooth(seed, position, pixel)
+	FREEZING + 4.0 * ICE.smooth(seed, position, pixel) - temperature
 }
 
 /// From 0 for a desert to 1 for a rainforest.
@@ -248,6 +258,8 @@ mod tests {
 			crags: 0.0,
 			continent: 0.1,
 			rain_shadow: 0.0,
+			cut: 0.0,
+			buried: 0.0,
 		}
 	}
 

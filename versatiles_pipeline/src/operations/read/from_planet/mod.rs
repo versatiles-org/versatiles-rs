@@ -549,6 +549,50 @@ mod tests {
 		assert!(share < 0.001, "{share} of the land near rivers is below the sea");
 	}
 
+	#[test]
+	fn ice_sheets_bury_rivers_and_their_valleys() {
+		let (mut frozen, mut checked) = (0, 0);
+		for seed in [7, 42] {
+			let drainage = Arc::new(Drainage::new(&Terrain::new(seed), 128));
+			let dry = renderer(seed);
+			let wet = Renderer {
+				drainage: Some(drainage.clone()),
+				..renderer(seed)
+			};
+			for (id, node) in &drainage.rivers {
+				let position = node.position.map(f64::from);
+				let height = dry.terrain.landform(position, 1e-5).height;
+				if height < 100.0
+					|| surface::frost(dry.terrain.seed, position, 1e-5, height) < 1.0
+					|| drainage
+						.globe
+						.neighbors(*id)
+						.iter()
+						.any(|n| drainage.lakes.contains_key(n))
+					|| drainage.lakes.contains_key(id)
+				{
+					continue;
+				}
+				frozen += 1;
+				let [x, y, z] = position;
+				let coord = TileCoord::from_geo(y.atan2(x).to_degrees(), z.asin().to_degrees(), 14).unwrap();
+				let projection = Projection::new(&coord, 256);
+				let (dry, wet) = (dry.relief(&projection, 0), wet.relief(&projection, 0));
+				for i in (0..256 * 256).step_by(997) {
+					// The edge of the ice may be in the same tile.
+					if wet.landforms[i].buried < 1.0 {
+						continue;
+					}
+					checked += 1;
+					assert!(wet.water[i].share < 1e-9, "a river on the ice in cell {id}");
+					let change = (dry.heights[i] - wet.heights[i]).abs();
+					assert!(change < 1.0, "a trench of {change} m in the ice in cell {id}");
+				}
+			}
+		}
+		assert!(checked > 100, "{frozen} frozen rivers, {checked} pixels");
+	}
+
 	#[tokio::test]
 	async fn rivers_are_optional() -> Result<()> {
 		for (vpl, expected) in [

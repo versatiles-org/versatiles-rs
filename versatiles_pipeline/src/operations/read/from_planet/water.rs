@@ -10,6 +10,7 @@ use super::{
 	drainage::{Drainage, GRID_SIZE, Node},
 	globe::normalize,
 	noise::{Fractal, smoothstep},
+	surface::frost,
 	terrain::{COARSE_PIXEL, Landform, PLANET_RADIUS, Terrain},
 };
 
@@ -184,7 +185,9 @@ impl<'a> WaterFinder<'a> {
 			landform.height = shore(landform.height, share, level, 1.0);
 		}
 		let reach = REACH * self.drainage.globe.cell_width();
-		if pixel > reach / 2.0 {
+		// An ice sheet fills its valleys, and rivers come out at its edge.
+		landform.buried = smoothstep(frost(self.seed, position, pixel, landform.height) / 0.6);
+		if pixel > reach / 2.0 || landform.buried >= 1.0 {
 			return;
 		}
 		let steepness = steepness(landform);
@@ -204,7 +207,9 @@ impl<'a> WaterFinder<'a> {
 		// Round where the valley begins, but not close to the river, or it would dig
 		// a ditch along itself.
 		let radius = (upper - nearest).clamp(1.0, 80.0);
-		landform.height = smooth_min(landform.height.max(lower), upper, radius);
+		let carved = smooth_min(landform.height.max(lower), upper, radius);
+		landform.cut = (landform.height - carved) * (1.0 - landform.buried);
+		landform.height -= landform.cut;
 	}
 
 	/// The water at a pixel whose ground, with all details, has the height `ground`.
@@ -236,14 +241,15 @@ impl<'a> WaterFinder<'a> {
 
 		let reach = REACH * cell_width;
 		// From far away, rivers fade out before they get too costly to look for.
-		let visible = 1.0 - smoothstep((pixel / reach - 0.25) / 0.25);
+		let visible = (1.0 - smoothstep((pixel / reach - 0.25) / 0.25)) * (1.0 - landform.buried);
 		if visible <= 0.0 {
 			return surface;
 		}
 		let steepness = steepness(landform);
 		let flooded = 300.0 * lake.map_or(0.0, |(share, _)| smoothstep((share - 0.25) / 0.2));
 		let (mut lower, mut upper) = (f64::MIN, f64::MAX);
-		let mut eroded = surface.height;
+		let uncut = surface.height;
+		let mut eroded = uncut;
 		let mut channel: Option<(f64, Valley)> = None;
 		for valley in around.valleys(bent, reach) {
 			let side = valley.side(reach);
@@ -259,7 +265,7 @@ impl<'a> WaterFinder<'a> {
 
 			let size = (valley.width * PLANET_RADIUS / 60.0).min(1.0).sqrt();
 			let damp = 1.0 - smoothstep(valley.distance / (500.0 / PLANET_RADIUS + 5.0 * valley.width));
-			surface.water.green = surface.water.green.max(size * damp);
+			surface.water.green = surface.water.green.max(size * damp * (1.0 - landform.buried));
 
 			// Never thinner than a pixel, but fainter instead.
 			let drawn = valley.width.max(1.2 * pixel);
@@ -269,7 +275,7 @@ impl<'a> WaterFinder<'a> {
 				channel = Some((share, valley));
 			}
 		}
-		surface.height = eroded.max(lower).min(upper);
+		surface.height += (eroded.max(lower).min(upper) - uncut) * (1.0 - landform.buried);
 		if let Some((share, valley)) = channel {
 			let level = valley.level.min(surface.height);
 			surface.height += (level - surface.height) * share;

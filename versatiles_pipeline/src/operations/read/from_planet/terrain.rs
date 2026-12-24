@@ -155,6 +155,8 @@ impl Terrain {
 			crags,
 			continent,
 			rain_shadow,
+			cut: 0.0,
+			buried: 0.0,
 		}
 	}
 
@@ -187,6 +189,10 @@ pub struct Landform {
 	pub continent: f64,
 	/// From -1 on mountains the wind reaches first, to 1 behind mountains.
 	pub rain_shadow: f64,
+	/// How many meters a river has cut into the ground here.
+	pub cut: f64,
+	/// How much the rivers here are buried under an ice sheet, in 0..=1.
+	pub buried: f64,
 }
 
 /// The way to where the wind comes from, about 400 km long. As on Earth, it blows

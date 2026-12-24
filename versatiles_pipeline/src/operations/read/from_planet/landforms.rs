@@ -16,8 +16,9 @@ use super::{
 /// Largest distance between grid points in pixels. Divides every tile size.
 const MAX_STEP: u32 = 64;
 
-/// Height, hills, crags, continent and rain shadow, as [`Landform`] has them.
-type Values = [f64; 5];
+/// The fields of a [`Landform`], in their order.
+type Values = [f64; FIELDS];
+const FIELDS: usize = 7;
 
 /// Grid points outside of the tile on every side. Enough to interpolate the
 /// pixels right next to the tile as well.
@@ -61,6 +62,8 @@ impl Landforms {
 					landform.crags,
 					landform.continent,
 					landform.rain_shadow,
+					landform.cut,
+					landform.buried,
 				]
 			}));
 		}
@@ -74,10 +77,10 @@ impl Landforms {
 		let step = f64::from(self.step);
 		let (j, weights, slopes) = self.taps(py);
 		let column = |i: usize, taps: &[f64; 4]| -> Values {
-			let mut sum = [0.0; 5];
+			let mut sum = [0.0; FIELDS];
 			for (k, weight) in taps.iter().enumerate() {
 				let value = &self.values[(j + k) * self.width + i];
-				for n in 0..5 {
+				for n in 0..FIELDS {
 					sum[n] += value[n] * weight;
 				}
 			}
@@ -90,11 +93,11 @@ impl Landforms {
 		columns
 			.map(|px| {
 				let (i, weights, slopes) = self.taps(px);
-				let mut sum = [0.0; 5];
+				let mut sum = [0.0; FIELDS];
 				let (mut right, mut down) = (0.0, 0.0);
 				for k in 0..4 {
 					let (value, slope) = &points[i + k];
-					for n in 0..5 {
+					for n in 0..FIELDS {
 						sum[n] += value[n] * weights[k];
 					}
 					right += value[0] * slopes[k];
@@ -106,6 +109,8 @@ impl Landforms {
 					crags: sum[2].max(0.0),
 					continent: sum[3],
 					rain_shadow: sum[4],
+					cut: sum[5],
+					buried: sum[6].clamp(0.0, 1.0),
 				};
 				(landform, right / step, down / step)
 			})

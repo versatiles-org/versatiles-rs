@@ -132,7 +132,7 @@ fn look_at(terrain: &Terrain, globe: Globe, id: u32) -> Cell {
 		let position = globe.position(id, inside);
 		let landform = terrain.landform(position, pixel);
 		if (landform.height as f32) < lowest.height {
-			let runoff = if surface::is_frozen(terrain.seed, position, pixel, landform.height) {
+			let runoff = if surface::frost(terrain.seed, position, pixel, landform.height) > 0.0 {
 				0.002
 			} else {
 				let moisture = surface::climate(terrain.seed, position, pixel, &landform);
