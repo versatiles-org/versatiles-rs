@@ -551,6 +551,8 @@ The heights are averaged over 2 × 2 pixels first, which softens the steps in ro
 
 There is no line at a height of 0, unless `zero_line` asks for one. On land near sea level it would wind around every dike and road, and it isn't the coastline either: a height equal to that of a line counts as above it, so where a DEM stores the sea as 0 m, the line only surrounds land below sea level. The other lines below sea level are drawn as usual.
 
+The tiles get the schema `versatiles/contours@1.0`, whose heights are in meters and whose `level` is 0 or 1. With other names for the layer or the properties, with `unit=feet`, or with more than two intervals, it is `other`.
+
 Lines meet exactly at the edges of the tiles, and run on for one pixel beyond them. Transparent pixels have no height, as in the tiles of `from_gdal_dem`, so lines end where the data does. A tile without any lines is left out. The tiles are read in chunks, as by `dem_hillshade`.
 
 These MapLibre layers draw the major lines thicker and write their height on them. Contour lines are jagged, and MapLibre leaves out a label where the line bends too much below it. With the defaults of `symbol-spacing` and `text-max-angle` about half of the labels or more go missing, so both are set here. The font has to be one that the `glyphs` of the style offer:
@@ -766,7 +768,7 @@ The fields and their meaning follow the TileJSON 3.0.0 specification: <https://g
 - _`fillzoom`: 0-30 (optional)_ - Zoom level from which clients should fill from the parent tile. Defaults to the source's.
 - _`legend`: String (optional)_ - Legend text. Defaults to the source's.
 - _`name`: String (optional)_ - Name of the tileset. Defaults to the source's.
-- _`schema`: TileSchema (optional)_ - Values: `rgb`, `rgba`, `dem/mapbox`, `dem/terrarium`, `dem/versatiles`, `openmaptiles`, `shortbread@1.0`, `shortbread@1.1`, `versatiles/landcover@1.0`, `other`. What the tiles contain. Defaults to the source's.
+- _`schema`: TileSchema (optional)_ - Values: `rgb`, `rgba`, `dem/mapbox`, `dem/terrarium`, `dem/versatiles`, `openmaptiles`, `shortbread@1.0`, `shortbread@1.1`, `versatiles/landcover@1.0`, `versatiles/contours@1.0`, `versatiles/bathymetry@1.0`, `versatiles/hillshade@1.0`, `versatiles/mountain_peaks@1.0`, `other`. What the tiles contain. Defaults to the source's.
 - _`tilejson`: TileJSON as JSON (optional)_ - Complete TileJSON document, as a JSON string. Defaults to the source's metadata.
 - _`tilejson_file`: path or URL (optional)_ - Path or URL of a complete TileJSON document. Defaults to the source's metadata.
 - _`tilejson_update`: TileJSON as JSON (optional)_ - Partial TileJSON document to merge on, as a JSON string. Defaults to merging nothing.

@@ -43,6 +43,13 @@ impl ContourIntervals {
 	pub fn level_min(&self) -> u8 {
 		self.0.first().map_or(0, |entry| entry.zoom)
 	}
+
+	/// Whether lines are at most major or minor, which is to say that no zoom
+	/// level has more than two intervals.
+	#[must_use]
+	pub fn only_major_and_minor(&self) -> bool {
+		self.0.iter().all(|entry| entry.intervals.len() <= 2)
+	}
 }
 
 impl TryFrom<&str> for ContourIntervals {

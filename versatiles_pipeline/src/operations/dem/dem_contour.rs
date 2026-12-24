@@ -4,7 +4,9 @@ use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use geo_types::{Coord, Geometry, MultiLineString};
 use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata};
-use versatiles_core::{TileBBox, TileCompression, TileCoord, TileFormat, TileJSON, TileStream, bounded_number};
+use versatiles_core::{
+	TileBBox, TileCompression, TileCoord, TileFormat, TileJSON, TileSchema, TileStream, bounded_number,
+};
 use versatiles_derive::context;
 use versatiles_geometry::{
 	geo::{GeoFeature, GeoProperties, GeoValue},
@@ -76,6 +78,10 @@ bounded_number! {
 /// coastline either: a height equal to that of a line counts as above it, so
 /// where a DEM stores the sea as 0 m, the line only surrounds land below sea
 /// level. The other lines below sea level are drawn as usual.
+///
+/// The tiles get the schema `versatiles/contours@1.0`, whose heights are in
+/// meters and whose `level` is 0 or 1. With other names for the layer or the
+/// properties, with `unit=feet`, or with more than two intervals, it is `other`.
 ///
 /// Lines meet exactly at the edges of the tiles, and run on for one pixel
 /// beyond them. Transparent pixels have no height, as in the tiles of
@@ -197,6 +203,21 @@ impl Style {
 		})
 	}
 
+	/// The schema of the tiles: VersaTiles' own for contour lines, unless the
+	/// names, the unit or the levels are not the ones it prescribes.
+	fn schema(&self) -> TileSchema {
+		if self.layer == "contours"
+			&& self.elevation_key == "ele"
+			&& self.level_key == "level"
+			&& self.unit == HeightUnit::Meters
+			&& self.intervals.only_major_and_minor()
+		{
+			TileSchema::VectorVersatilesContours1_0
+		} else {
+			TileSchema::VectorOther
+		}
+	}
+
 	/// The lines of the tile of `size` px at zoom `level`, from its heights in
 	/// meters with a [`BORDER`]. `None` if no line passes through the tile.
 	fn draw(&self, pixels: &[f32], size: u32, level: u8) -> Result<Option<VectorTile>> {
@@ -290,6 +311,9 @@ impl Operation {
 		let mut tilejson = source.tilejson().clone();
 		// The number of pixels of the DEM tiles, which these have none of.
 		tilejson.tile_size = None;
+		// Set rather than left to be guessed from the layer, which doesn't tell
+		// feet from meters.
+		tilejson.tile_schema = Some(style.schema());
 		let number = || String::from("Number");
 		set_single_vector_layer(
 			&mut tilejson,
@@ -367,7 +391,7 @@ mod tests {
 	use imageproc::image::{DynamicImage, Rgba, RgbaImage};
 	use rstest::rstest;
 	use versatiles_container::testing::assert_stream_counts_agree;
-	use versatiles_core::{TilePyramid, TileSchema};
+	use versatiles_core::TilePyramid;
 
 	use super::*;
 	use crate::{factory::OperationFactoryTrait, helpers::dummy_image_source::DummyImageSource};
@@ -727,7 +751,7 @@ mod tests {
 		assert_eq!(*op.metadata().tile_format(), TileFormat::MVT);
 		let tilejson = op.tilejson();
 		assert_eq!(tilejson.tile_format, Some(TileFormat::MVT));
-		assert_eq!(tilejson.tile_schema, Some(TileSchema::VectorOther));
+		assert_eq!(tilejson.tile_schema, Some(TileSchema::VectorVersatilesContours1_0));
 		assert!(tilejson.tile_size.is_none());
 		assert_eq!((tilejson.zoom_min(), tilejson.zoom_max()), (Some(4), Some(13)));
 		let layer = tilejson.vector_layers.find("contours").expect("the layer");
@@ -742,6 +766,23 @@ mod tests {
 		assert_eq!(op.tile_stream(world).await?.to_vec().await.len(), 0);
 		assert_eq!(op.tile_coord_stream(world).await?.drain_and_count().await, 0);
 		assert!(op.tile(&TileCoord::new(3, 1, 1)?).await?.is_none());
+		Ok(())
+	}
+
+	/// Only tiles that follow the schema for contour lines declare it.
+	#[rstest]
+	#[case("", "versatiles/contours@1.0")]
+	#[case("intervals=\"12:100\"", "versatiles/contours@1.0")]
+	#[case("layer=lines", "other")]
+	#[case("elevation_key=height", "other")]
+	#[case("level_key=major", "other")]
+	#[case("unit=feet intervals=\"12:500/2500\"", "other")]
+	#[case("intervals=\"12:10/50/100\"", "other")]
+	#[tokio::test]
+	async fn the_schema_is_declared_if_the_tiles_follow_it(#[case] args: &str, #[case] schema: &str) -> Result<()> {
+		let op = contour(surface(DemEncoding::Terrarium, hills), &format!("dem_contour {args}")).await?;
+		let declared = op.tilejson().tile_schema.as_ref().map(TileSchema::as_str);
+		assert_eq!(declared, Some(schema));
 		Ok(())
 	}
 

@@ -190,8 +190,29 @@ impl VectorLayers {
 			// schema, not a statement about every tileset with such a layer.
 			TileSchema::VectorVersatilesLandcover1_0
 		} else {
-			TileSchema::VectorOther
+			self.feature_schema().unwrap_or(TileSchema::VectorOther)
 		}
+	}
+
+	/// The schema of a VersaTiles feature tileset, if the only layer is one of
+	/// a feature and has all the attributes its schema requires. It may have
+	/// more, such as the names of mountain peaks.
+	///
+	/// See <https://docs.versatiles.org/compendium/specification_feature_tilesets>.
+	/// Land cover isn't among them: [`Self::tile_schema`] is stricter with it.
+	fn feature_schema(&self) -> Option<TileSchema> {
+		let (id, layer) = self.0.first_key_value().filter(|_| self.0.len() == 1)?;
+		let (required, schema): (&[&str], _) = match id.as_str() {
+			"contours" => (&["ele", "level"], TileSchema::VectorVersatilesContours1_0),
+			"bathymetry" => (&["min_depth"], TileSchema::VectorVersatilesBathymetry1_0),
+			"hillshade" => (&["shade"], TileSchema::VectorVersatilesHillshade1_0),
+			"mountain_peaks" => (&["kind"], TileSchema::VectorVersatilesMountainPeaks1_0),
+			_ => return None,
+		};
+		required
+			.iter()
+			.all(|field| layer.fields.contains_key(*field))
+			.then_some(schema)
 	}
 
 	/// Checks that all layers conform to the `TileJSON` 3.0.0 spec:
@@ -817,10 +838,10 @@ mod tests {
 		assert_eq!(vl.tile_schema(), VectorShortbread1_1);
 	}
 
-	/// Only the exact layout counts, so that a tileset of someone else's with a
+	/// For land cover only the exact layout counts, so that a tileset of someone else's with a
 	/// layer of that name isn't given VersaTiles' schema.
 	#[test]
-	fn test_tile_schema_versatiles_landcover() {
+	fn test_tile_schema_versatiles_features() {
 		use TileSchema::*;
 		let layers = |entries: &[(&str, &[&str])]| {
 			VectorLayers(
@@ -856,6 +877,30 @@ mod tests {
 		] {
 			assert_eq!(layers(&entries).tile_schema(), VectorOther, "{what}");
 		}
+
+		// The other features may have more attributes than the required ones.
+		for (id, fields, expected) in [
+			("contours", &["ele", "level"][..], VectorVersatilesContours1_0),
+			("bathymetry", &["min_depth"], VectorVersatilesBathymetry1_0),
+			("hillshade", &["shade"], VectorVersatilesHillshade1_0),
+			("mountain_peaks", &["kind"], VectorVersatilesMountainPeaks1_0),
+			(
+				"mountain_peaks",
+				&["kind", "name", "ele"],
+				VectorVersatilesMountainPeaks1_0,
+			),
+			("contours", &["ele"], VectorOther),
+			("bathymetry", &["depth"], VectorOther),
+			("hillshade", &[], VectorOther),
+			("mountain_peaks", &["name"], VectorOther),
+			("hillshade-vectors", &["shade"], VectorOther),
+		] {
+			assert_eq!(layers(&[(id, fields)]).tile_schema(), expected, "{id} {fields:?}");
+		}
+		assert_eq!(
+			layers(&[("contours", &["ele", "level"]), ("bathymetry", &["min_depth"])]).tile_schema(),
+			VectorOther
+		);
 	}
 
 	#[test]
