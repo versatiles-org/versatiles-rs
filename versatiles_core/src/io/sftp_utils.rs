@@ -334,7 +334,32 @@ fn client_config(timeout: Option<Duration>) -> Config {
 	config.keepalive_interval = (!cfg!(test)).then(keepalive_interval);
 	config.keepalive_max = 3;
 	config.inactivity_timeout = timeout;
+	offer_large_dh_groups(&mut config);
 	config
+}
+
+/// Offers the large fixed Diffie-Hellman groups too, for servers that take
+/// nothing else.
+///
+/// russh supports them, but stopped offering them by default in 0.67, because
+/// they are slow to compute. They go last among the key exchanges, so that they
+/// are used only if the server takes none of the faster ones.
+fn offer_large_dh_groups(config: &mut Config) {
+	use russh::kex;
+
+	let offered = config.preferred.kex.to_mut();
+	// The names after the last real key exchange announce protocol extensions.
+	let end = offered
+		.iter()
+		.position(|name| *name == kex::EXTENSION_SUPPORT_AS_CLIENT)
+		.unwrap_or(offered.len());
+	let groups = [
+		kex::DH_G16_SHA512,
+		kex::DH_G18_SHA512,
+		kex::DH_G17_SHA512,
+		kex::DH_G15_SHA512,
+	];
+	offered.splice(end..end, groups);
 }
 
 /// Open the TCP connection the SSH transport runs over.
@@ -769,17 +794,25 @@ mod tests {
 	}
 
 	/// The Diffie-Hellman key exchanges russh had before 0.66 made them a
-	/// feature, for servers that don't take curve25519.
+	/// feature and 0.67 stopped offering the large groups, for servers that
+	/// don't take curve25519.
 	#[test]
 	fn test_client_offers_dh_key_exchange() {
 		let offered = client_config(None).preferred.kex;
 		for name in [
 			russh::kex::DH_GEX_SHA256,
-			russh::kex::DH_G16_SHA512,
 			russh::kex::DH_G14_SHA256,
+			russh::kex::DH_G15_SHA512,
+			russh::kex::DH_G16_SHA512,
+			russh::kex::DH_G17_SHA512,
+			russh::kex::DH_G18_SHA512,
 		] {
-			assert!(offered.contains(&name), "{name:?} is not offered, only {offered:?}");
+			let count = offered.iter().filter(|offer| **offer == name).count();
+			assert_eq!(count, 1, "{name:?} should be offered once, got {offered:?}");
 		}
+		// The slow groups come after the fast ones.
+		let position = |name| offered.iter().position(|offer| *offer == name);
+		assert!(position(russh::kex::DH_G14_SHA256) < position(russh::kex::DH_G16_SHA512));
 	}
 
 	#[test]
