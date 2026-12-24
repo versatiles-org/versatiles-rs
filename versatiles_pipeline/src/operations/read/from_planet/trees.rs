@@ -28,6 +28,24 @@ const CELL: f64 = 9.0 / PLANET_RADIUS;
 /// Radius of the smallest and of the largest crown, in cells.
 const RADIUS: (f64, f64) = (0.4, 0.95);
 
+/// Branches that reach out of a crown and gaps between them, from 4 m down to 25 cm.
+/// This and [`LEAVES`] are in cells instead of planet radii, and every tree has its
+/// own piece of them.
+const BRANCHES: Fractal = Fractal {
+	stream: 35,
+	frequency: 2.2,
+	gain: 0.6,
+	octaves: 5,
+};
+
+/// Bunches of leaves on a crown, from 2 m down to 15 cm.
+const LEAVES: Fractal = Fractal {
+	stream: 36,
+	frequency: 4.0,
+	gain: 0.75,
+	octaves: 5,
+};
+
 /// How far a tree throws its shadow, in cells.
 const SHADOW: f64 = 0.6;
 
@@ -124,7 +142,18 @@ impl Forest {
 		let ground = open.map(|v| v * (1.0 - 0.45 * shadow));
 		// A crown is a dome, bright on the side of the sun.
 		let facing: f64 = (0..3).map(|i| tree.from_center[i] * sun[i]).sum();
-		let light = 1.0 + 0.4 * facing + 0.25 * (tree.shade - 0.5);
+		let light = 1.0 + 0.35 * facing + 0.25 * (tree.shade - 0.5);
+		// So are the bunches of leaves on it, and between them it is dark.
+		let leaves = |towards_sun: f64| {
+			let place = [0, 1, 2].map(|i| tree.leaves[i] + towards_sun * sun[i]);
+			LEAVES.smooth(seed, place, blur)
+		};
+		let light = if tree.share > 0.0 {
+			let bunch = leaves(0.0);
+			light * (1.0 + 0.55 * (bunch - leaves(0.1)) + 0.15 * bunch).clamp(0.45, 1.6)
+		} else {
+			light
+		};
 		let nearby = mix(ground, tree.crown.map(|v| v * light), tree.share);
 		mix(from_afar, nearby, visible)
 	}
@@ -144,12 +173,13 @@ impl Forest {
 			share: 0.0,
 			from_center: [0.0; 3],
 			shade: 0.5,
+			leaves: [0.0; 3],
 			crown: CROWN,
 		};
 		scattered(seed, CROWNS, place, |offset, [exists, size, shade], id| {
 			let largest = RADIUS.0 + (RADIUS.1 - RADIUS.0) * size;
 			let distance = offset.iter().map(|v| v * v).sum::<f64>().sqrt();
-			if distance >= largest + blur / 2.0 {
+			if distance >= (1.5 * largest).min(1.0) + blur / 2.0 {
 				return;
 			}
 			let woods = here.unwrap_or_else(|| {
@@ -163,7 +193,13 @@ impl Forest {
 			if grown <= 0.0 {
 				return;
 			}
-			let radius = grown * largest;
+			let shift = [0, 21, 42].map(|bit| ((id >> bit) & 0xfff) as f64);
+			let leaves = [0, 1, 2].map(|i| offset[i] + shift[i]);
+			// Small trees have small branches.
+			let from_trunk = [0, 1, 2].map(|i| offset[i] / grown + shift[i]);
+			let branches = 1.0 + 0.3 * BRANCHES.smooth(seed, from_trunk, blur / grown);
+			// No crown may reach further than to the next cell.
+			let radius = grown * (largest * branches).min(1.0);
 			let share = ((radius - distance) / blur + 0.5).clamp(0.0, 1.0);
 			if share > 0.0 && radius - distance > top {
 				top = radius - distance;
@@ -171,12 +207,22 @@ impl Forest {
 					share,
 					from_center: offset.map(|v| v / radius.max(distance)),
 					shade,
-					crown: woods.crown,
+					leaves,
+					crown: tint(woods.crown, shift[0] / 4095.0 - 0.5),
 				};
 			}
 		});
 		tree
 	}
+}
+
+/// Makes a crown more yellow or more blue, by `warmth` in -0.5..=0.5.
+fn tint([r, g, b]: Color, warmth: f64) -> Color {
+	[
+		r * (1.0 + 0.22 * warmth),
+		g * (1.0 + 0.06 * warmth),
+		b * (1.0 - 0.15 * warmth),
+	]
 }
 
 struct Tree {
@@ -186,6 +232,8 @@ struct Tree {
 	from_center: [f64; 3],
 	/// How bright its leaves are, in 0..=1.
 	shade: f64,
+	/// Where in [`LEAVES`] its leaves are.
+	leaves: [f64; 3],
 	crown: Color,
 }
 
