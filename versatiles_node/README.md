@@ -159,8 +159,10 @@ PMTiles is the only format with writer options today:
 | `reorder`           | boolean | Stay clustered by writing the tile data twice, at the cost of a second pass and temporary disk the size of the output |
 | `temp_dir`          | path    | Where `reorder` puts that temporary file (default: the output file's own directory)                                   |
 
-Both opt-ins matter only for a source that cannot supply Hilbert order. Writing such a source to
+Both opt-ins matter for a source that cannot supply Hilbert order. Writing such a source to
 `.pmtiles` without one of them fails; asking for both is an error, since they buy different things.
+`reorder` also makes sense for a pipeline with `raster_overview` or `dem_overview`: it works without,
+but builds many tiles several times then.
 Booleans are strings: `'true'`, `'1'` or `'yes'`, case-insensitively, and likewise for false.
 
 ```javascript

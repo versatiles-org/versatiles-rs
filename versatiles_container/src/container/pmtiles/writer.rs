@@ -88,7 +88,9 @@ impl TilesWriter for PMTilesWriter {
 	/// `allow_unclustered` costs nothing and gives up clustering;
 	/// `reorder` keeps clustering and costs an extra full pass over the tile
 	/// data plus temporary disk of the same size. `temp_dir` says where that
-	/// temporary goes.
+	/// temporary goes. `reorder` also helps a source that can supply Hilbert
+	/// order but [prefers](TileSourceMetadata::preferred_traversal) another, such
+	/// as an overview: it is then read in that order.
 	fn supported_options() -> &'static [&'static str] {
 		&[ALLOW_UNCLUSTERED, REORDER, TEMP_DIR]
 	}
@@ -389,11 +391,19 @@ impl OrderPlan {
 			 to write in a single pass, the other keeps it by writing the tile data twice. Pick one."
 		);
 
+		// A source that builds zoom levels from each other, such as an overview,
+		// can supply Hilbert order, but has to build most tiles several times for
+		// it. Reading it the way it prefers and sorting afterwards is then what
+		// `reorder` is for, although it is not needed for a clustered archive.
+		let source_prefers_another_order = parameters
+			.preferred_traversal()
+			.is_some_and(|preferred| !preferred.can_translate_to(&required));
+
 		// Reordering an already-ordered source would cost a full extra pass and
 		// change nothing, so it is skipped — but silently skipping it would look
 		// like the option was ignored.
-		let reorder = reorder_requested && !source_is_ordered;
-		if reorder_requested && source_is_ordered {
+		let reorder = reorder_requested && (!source_is_ordered || source_prefers_another_order);
+		if reorder_requested && !reorder {
 			log::info!(
 				"`{REORDER}` was requested but this source already produces Hilbert order; skipping the extra pass"
 			);
@@ -422,9 +432,13 @@ impl OrderPlan {
 
 		Ok(Self {
 			// A reorder pass reads in whatever order the source gives and sorts
-			// afterwards, so only an already-ordered source wants the chunked
-			// Hilbert traversal.
-			traversal: if source_is_ordered { required } else { Traversal::ANY },
+			// afterwards, so only a source that is read in Hilbert order wants the
+			// chunked Hilbert traversal.
+			traversal: if source_is_ordered && !reorder {
+				required
+			} else {
+				Traversal::ANY
+			},
 			reorder,
 			clustered,
 		})
@@ -704,6 +718,36 @@ mod tests {
 		let err = format!("{err:#}");
 		assert!(err.contains("ask for different things"), "unexpected: {err}");
 		assert!(err.contains("Pick one"), "unexpected: {err}");
+		Ok(())
+	}
+
+	/// An overview can supply Hilbert order, but has to build everything
+	/// several times for it. Asked to reorder, the writer reads it the way it
+	/// prefers and sorts afterwards. Without being asked, it stays at one pass:
+	/// the temporary file is the user's cost to choose.
+	#[tokio::test]
+	async fn reorder_reads_a_source_in_the_order_it_prefers() -> Result<()> {
+		let overview = || {
+			let mut metadata =
+				TileSourceMetadata::new(TileFormat::PNG, TileCompression::Uncompressed, Traversal::ANY, None);
+			metadata.set_preferred_traversal(Traversal::new(TraversalOrder::DepthFirst, 16, 16)?);
+			MockReader::new_mock(TilePyramid::new_full_up_to(3), metadata)
+		};
+
+		let runtime = |value: &str| TilesRuntime::builder().writer_option("reorder", value).build();
+		let plan = OrderPlan::negotiate(overview()?.metadata(), &runtime("true"))?;
+		assert!(plan.reorder && plan.clustered);
+		assert_eq!(plan.traversal, Traversal::ANY, "so that the preference decides");
+
+		let plan = OrderPlan::negotiate(overview()?.metadata(), &runtime("false"))?;
+		assert!(!plan.reorder && plan.clustered);
+		assert_eq!(plan.traversal.order(), &TraversalOrder::PMTiles);
+
+		// Either way, the archive is the same.
+		let sorted = write_with(&mut overview()?, &[("reorder", "true")]).await?;
+		let direct = write_with(&mut overview()?, &[]).await?;
+		assert!(read_header(&sorted)?.clustered);
+		assert_eq!(sorted, direct);
 		Ok(())
 	}
 

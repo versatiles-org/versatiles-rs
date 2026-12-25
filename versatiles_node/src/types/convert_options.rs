@@ -97,9 +97,11 @@ pub struct ConvertOptions {
 	/// - `temp_dir` — where `reorder` puts that temporary file (default: the
 	///   output file's own directory)
 	///
-	/// They matter only for a source that cannot supply Hilbert order; writing
-	/// one to `.pmtiles` without either opt-in is an error. Asking for both is
-	/// also an error, since they buy different things. Booleans are strings —
+	/// They matter for a source that cannot supply Hilbert order; writing one to
+	/// `.pmtiles` without either opt-in is an error. Asking for both is also an
+	/// error, since they buy different things. `reorder` also makes sense for a
+	/// pipeline with `raster_overview` or `dem_overview`: it works without, but
+	/// builds many tiles several times then. Booleans are strings —
 	/// `'true'`, `'1'` or `'yes'`, case-insensitively, and likewise for false.
 	///
 	/// **Example:** `{ allow_unclustered: 'true' }` when writing PMTiles
