@@ -2,7 +2,7 @@ use std::{fmt::Debug, sync::Arc};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
-use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata};
+use versatiles_container::{ReadPlan, SourceType, Tile, TileSource, TileSourceMetadata};
 use versatiles_core::{
 	GeoBBox, GeoCenter, TileBBox, TileJSON, TilePyramid, TileSchema, TileStream, VectorLayers, ZoomLevel,
 };
@@ -242,6 +242,11 @@ impl TileSource for Operation {
 			Some(pyramid) => Ok(pyramid),
 			None => self.source.tile_pyramid().await,
 		}
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		let clipped = plan.map_boxes(|bbox| self.metadata.intersection_bbox(&bbox));
+		self.source.prepare(&clipped).await
 	}
 
 	#[context("Failed to get tile stream for bbox: {:?}", bbox)]

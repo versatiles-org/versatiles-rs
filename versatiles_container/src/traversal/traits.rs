@@ -13,8 +13,8 @@ use futures::{StreamExt, future::BoxFuture, stream};
 use versatiles_core::{TileBBox, TileCoord, TileStream};
 
 use super::{
-	Traversal, TraversalTranslation, TraversalTranslationStep, progress_tracker::ProgressTracker, translate_traversals,
-	translation_between,
+	ReadPlan, Traversal, TraversalTranslation, TraversalTranslationStep, progress_tracker::ProgressTracker,
+	translate_traversals, translation_between,
 };
 use crate::{Tile, TileSource, TileSourceMetadata, TilesRuntime, TraversalCache};
 
@@ -77,6 +77,17 @@ pub trait TileSourceTraverseExt: TileSource {
 				.sum();
 			log::trace!("traverse: estimated {count} tile(s) for progress");
 
+			// Only the progress is kept here: if no source keeps the plan, its
+			// memory is free again before the first tile is read.
+			let read_progress = {
+				let plan = ReadPlan::new(traversal_steps.iter().filter_map(|step| match step {
+					Push(bboxes, _) | Stream(bboxes, _) => Some(bboxes.iter().copied()),
+					Pop(_, _) => None,
+				}));
+				self.prepare(&plan).await?;
+				plan.progress()
+			};
+
 			// Reads and writes are counted against this: a write box is padded to
 			// the destination's block size, so it is clipped to the pyramid before
 			// it is counted, as the read boxes are. Unclipped, the bar reached 100%
@@ -105,6 +116,7 @@ pub trait TileSourceTraverseExt: TileSource {
 							.await
 							.into_iter()
 							.collect::<Result<Vec<_>>>()?;
+						read_progress.finish_step();
 						tracker.inc_read(read_operations);
 					}
 					Pop(index, bbox) => {
@@ -147,6 +159,7 @@ pub trait TileSourceTraverseExt: TileSource {
 						if let Some(error) = failure.lock().expect("poisoned mutex").take() {
 							return Err(error);
 						}
+						read_progress.finish_step();
 						tracker.inc_read_write(read_operations, bbox.intersection_pyramid(&tile_pyramid).count_tiles());
 					}
 				}

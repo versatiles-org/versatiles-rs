@@ -27,7 +27,7 @@ use versatiles_image::GenericImageView;
 
 #[cfg(feature = "cli")]
 use crate::TilesRuntime;
-use crate::{SourceType, Tile, TileSourceMetadata};
+use crate::{ReadPlan, SourceType, Tile, TileSourceMetadata};
 
 /// Shared ownership of a tile source for concurrent access.
 ///
@@ -155,6 +155,25 @@ pub trait TileSource: Debug + Send + Sync + Unpin {
 		Ok(None)
 	}
 
+	/// Announces what is going to be requested with
+	/// [`tile_stream`](Self::tile_stream), before the first of these requests.
+	///
+	/// A source can use the plan to keep exactly what it needs again. An
+	/// operation that asks its own source for the same boxes, or for boxes it
+	/// can work out from them, has to pass the plan on, changed accordingly with
+	/// [`ReadPlan::map_boxes`]; otherwise the sources below never see it. If it
+	/// can't tell, it must not pass anything on. That is the default, and it
+	/// costs speed, never correctness: requests that are not in the plan have to
+	/// be answered as well.
+	///
+	/// A source can be read several times. Each new plan replaces the one before.
+	///
+	/// # Errors
+	/// Returns an error if the source can't be read as planned.
+	async fn prepare(&self, _plan: &ReadPlan) -> Result<()> {
+		Ok(())
+	}
+
 	/// Fetches a single tile at the given coordinate.
 	///
 	/// Returns:
@@ -275,6 +294,10 @@ impl TileSource for SharedTileSource {
 
 	async fn measure_tile_size(&self) -> Result<Option<TileSize>> {
 		(**self).measure_tile_size().await
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		(**self).prepare(plan).await
 	}
 
 	async fn tile(&self, coord: &TileCoord) -> Result<Option<Tile>> {

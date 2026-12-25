@@ -19,7 +19,7 @@ use futures::{Stream, StreamExt};
 use versatiles_core::utils::PrettyPrint;
 use versatiles_core::{Stage, TileBBox, TileCoord, TileJSON, TilePyramid, TileSize, TileStream};
 
-use crate::{SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata, TilesRuntime};
+use crate::{ReadPlan, SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata, TilesRuntime};
 
 /// Wraps a source and counts its work for a [`Stage`]: the CPU time of
 /// everything it does, the tiles it delivers, and how long whatever reads from
@@ -81,6 +81,10 @@ impl TileSource for MeasuredSource {
 
 	async fn measure_tile_size(&self) -> Result<Option<TileSize>> {
 		self.stage.instrument(self.source.measure_tile_size()).await
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		self.stage.instrument(self.source.prepare(plan)).await
 	}
 
 	async fn tile(&self, coord: &TileCoord) -> Result<Option<Tile>> {

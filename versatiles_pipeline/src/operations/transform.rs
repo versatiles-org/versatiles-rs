@@ -15,7 +15,9 @@ use std::{fmt::Debug, sync::Arc};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata, TileStreamErrorExt, TilesRuntime};
+use versatiles_container::{
+	ReadPlan, SourceType, Tile, TileSource, TileSourceMetadata, TileStreamErrorExt, TilesRuntime,
+};
 use versatiles_core::{TileBBox, TileCoord, TileJSON, TilePyramid, TileStream};
 use versatiles_derive::context;
 use versatiles_geometry::vector_tile::VectorTile;
@@ -199,6 +201,10 @@ impl<T: TileTransform> TileSource for TransformOp<T> {
 			Some(pyramid) => Ok(pyramid),
 			None => self.source.tile_pyramid().await,
 		}
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		self.source.prepare(plan).await
 	}
 
 	#[context("Failed to get tile stream for bbox: {:?}", bbox)]

@@ -4,11 +4,14 @@
 //! including downstream crates that pull `versatiles_container` with the `test`
 //! feature enabled.
 
+use std::sync::{Arc, Mutex};
+
 use anyhow::Result;
-use versatiles_core::TileBBox;
+use async_trait::async_trait;
+use versatiles_core::{TileBBox, TileJSON, TilePyramid, TileStream};
 use versatiles_image::{DynamicImage, ImageBuffer};
 
-use crate::TileSource;
+use crate::{ReadPlan, SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata};
 
 /// Creates a tiny 2x2 RGB test image with known pixel values.
 ///
@@ -46,6 +49,124 @@ pub async fn assert_stream_counts_agree(source: &dyn TileSource, bbox: TileBBox)
 		"TileSource invariant violated for bbox {bbox:?}: tile_coord_stream yielded {coord_count}, tile_stream yielded {tile_count}",
 	);
 	Ok(())
+}
+
+/// A source that records the [`ReadPlan`] it is given and the requests it gets,
+/// to test that an operation or a wrapper on top of it passes the plan on.
+#[derive(Debug)]
+pub struct PlanRecorder {
+	source: SharedTileSource,
+	log: PlanLog,
+}
+
+/// What a [`PlanRecorder`] has seen.
+#[derive(Clone, Debug, Default)]
+pub struct PlanLog(Arc<Mutex<PlanLogEntries>>);
+
+#[derive(Debug, Default)]
+struct PlanLogEntries {
+	plan: Option<ReadPlan>,
+	/// Each request with the step it was made in. Requests from before the plan,
+	/// such as measuring a tile, are not kept.
+	requests: Vec<(usize, TileBBox)>,
+}
+
+impl PlanRecorder {
+	/// Wraps `source`. The log fills once the recorder is read.
+	#[must_use]
+	pub fn new(source: SharedTileSource) -> (Self, PlanLog) {
+		let log = PlanLog::default();
+		(
+			Self {
+				source,
+				log: log.clone(),
+			},
+			log,
+		)
+	}
+}
+
+impl PlanLog {
+	/// The plan the source was given last.
+	#[must_use]
+	pub fn plan(&self) -> Option<ReadPlan> {
+		self.0.lock().expect("poisoned mutex").plan.clone()
+	}
+
+	/// Asserts that a finished traversal requested in each step exactly the
+	/// boxes the plan announced for it, and returns their number.
+	///
+	/// # Panics
+	/// Panics if there was no plan, if it is not finished, or if a request
+	/// differs from it.
+	#[must_use = "a plan without boxes is kept trivially, so check the number"]
+	pub fn assert_kept(&self) -> usize {
+		let log = self.0.lock().expect("poisoned mutex");
+		let plan = log.plan.as_ref().expect("the source was not given a plan");
+		assert_eq!(plan.current_step(), plan.steps().len(), "the plan is not finished");
+
+		// The boxes of one step may be read in any order.
+		let sorted = |boxes: &mut dyn Iterator<Item = TileBBox>| {
+			let mut boxes: Vec<String> = boxes.map(|bbox| bbox.to_string()).collect();
+			boxes.sort();
+			boxes
+		};
+		for (index, step) in plan.steps().enumerate() {
+			let requested = log.requests.iter().filter(|(step, _)| *step == index);
+			assert_eq!(
+				sorted(&mut requested.map(|(_, bbox)| *bbox)),
+				sorted(&mut step.iter().copied()),
+				"requests (left) differ from the plan (right) in step {index}"
+			);
+		}
+		let planned = plan.steps().map(<[TileBBox]>::len).sum();
+		assert_eq!(log.requests.len(), planned, "there were requests after the last step");
+		planned
+	}
+}
+
+#[async_trait]
+impl TileSource for PlanRecorder {
+	fn source_type(&self) -> Arc<SourceType> {
+		self.source.source_type()
+	}
+
+	fn metadata(&self) -> &TileSourceMetadata {
+		self.source.metadata()
+	}
+
+	fn tilejson(&self) -> &TileJSON {
+		self.source.tilejson()
+	}
+
+	async fn tile_pyramid(&self) -> Result<Arc<TilePyramid>> {
+		self.source.tile_pyramid().await
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		*self.log.0.lock().expect("poisoned mutex") = PlanLogEntries {
+			plan: Some(plan.clone()),
+			requests: Vec::new(),
+		};
+		Ok(())
+	}
+
+	async fn tile_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, Tile>> {
+		{
+			let mut log = self.log.0.lock().expect("poisoned mutex");
+			// An empty box is no request; plans leave them out.
+			if let Some(step) = log.plan.as_ref().map(ReadPlan::current_step)
+				&& !bbox.is_empty()
+			{
+				log.requests.push((step, bbox));
+			}
+		}
+		self.source.tile_stream(bbox).await
+	}
+
+	async fn tile_coord_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, ()>> {
+		self.source.tile_coord_stream(bbox).await
+	}
 }
 
 #[cfg(test)]

@@ -2,7 +2,7 @@ use std::{collections::HashSet, fmt::Debug, sync::Arc};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
-use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata};
+use versatiles_container::{ReadPlan, SourceType, Tile, TileSource, TileSourceMetadata};
 use versatiles_core::{GeoBBox, GeoCrop, TileBBox, TileCoord, TileJSON, TileStream, ZoomLevel};
 use versatiles_derive::context;
 
@@ -142,6 +142,11 @@ impl TileSource for Operation {
 
 	fn tilejson(&self) -> &TileJSON {
 		&self.tilejson
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		let clipped = plan.map_boxes(|bbox| self.metadata.intersection_bbox(&bbox));
+		self.source.prepare(&clipped).await
 	}
 
 	async fn tile_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, Tile>> {

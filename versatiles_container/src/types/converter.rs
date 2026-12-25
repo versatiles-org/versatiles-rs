@@ -50,8 +50,8 @@ use versatiles_core::{
 use versatiles_derive::context;
 
 use crate::{
-	BuildTrace, MeasuredSource, RemappedTileSource, SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata,
-	TilesRuntime,
+	BuildTrace, MeasuredSource, ReadPlan, RemappedTileSource, SharedTileSource, SourceType, Tile, TileSource,
+	TileSourceMetadata, TilesRuntime,
 };
 
 /// Parameters that control how tiles are transformed during reading/conversion.
@@ -435,6 +435,10 @@ impl TileSource for TilesConvertReader {
 
 	fn tilejson(&self) -> &TileJSON {
 		&self.tilejson
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		self.reader.prepare(plan).await
 	}
 
 	async fn tile(&self, coord: &TileCoord) -> Result<Option<Tile>> {

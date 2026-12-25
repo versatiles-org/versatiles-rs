@@ -12,7 +12,8 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 use futures::future::BoxFuture;
 use versatiles_container::{
-	DataLocation, SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata, TilesReader, TilesRuntime,
+	DataLocation, ReadPlan, SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata, TilesReader,
+	TilesRuntime,
 };
 use versatiles_core::{RequestErrors, TileBBox, TileCoord, TileJSON, TilePyramid, TileStream, io::DataReader};
 use versatiles_derive::context;
@@ -182,6 +183,10 @@ impl TileSource for PipelineReader {
 
 	async fn tile_pyramid(&self) -> Result<Arc<TilePyramid>> {
 		self.operation.tile_pyramid().await
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		self.operation.prepare(plan).await
 	}
 
 	/// Fetches a single tile for `coord` by executing the pipeline over that tile’s bbox.

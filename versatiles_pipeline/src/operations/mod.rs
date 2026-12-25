@@ -10,6 +10,8 @@ mod general;
 pub(crate) mod macros;
 mod raster;
 mod read;
+#[cfg(test)]
+mod read_plan_tests;
 pub(crate) mod removed;
 pub(crate) mod transform;
 pub(crate) mod vector;

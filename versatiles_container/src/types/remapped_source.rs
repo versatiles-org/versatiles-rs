@@ -13,7 +13,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use versatiles_core::{TileBBox, TileCoord, TileJSON, TilePyramid, TileRemap, TileStream};
 
-use crate::{SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata, Traversal};
+use crate::{ReadPlan, SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata, Traversal};
 
 /// Presents a source under relabelled tile coordinates.
 ///
@@ -85,6 +85,13 @@ impl TileSource for RemappedTileSource {
 
 	async fn tile_pyramid(&self) -> Result<Arc<TilePyramid>> {
 		Ok(self.pyramid.clone())
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		self
+			.source
+			.prepare(&plan.map_boxes(|bbox| self.backward.remapped_bbox(bbox)))
+			.await
 	}
 
 	async fn tile(&self, coord: &TileCoord) -> Result<Option<Tile>> {

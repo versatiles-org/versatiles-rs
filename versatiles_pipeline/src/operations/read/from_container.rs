@@ -10,7 +10,7 @@ use std::fmt::Debug;
 
 use anyhow::Result;
 use async_trait::async_trait;
-use versatiles_container::{Tile, TileSource, TileSourceMetadata};
+use versatiles_container::{ReadPlan, Tile, TileSource, TileSourceMetadata};
 use versatiles_core::{TileBBox, TileJSON, TilePyramid, TileStream};
 use versatiles_derive::context;
 
@@ -99,6 +99,10 @@ impl TileSource for Operation {
 
 	async fn tile_pyramid(&self) -> Result<std::sync::Arc<TilePyramid>> {
 		self.source.tile_pyramid().await
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		self.source.prepare(plan).await
 	}
 
 	/// Stream raw tile blobs intersecting the bounding box by delegating to
