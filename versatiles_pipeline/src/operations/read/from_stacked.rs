@@ -101,6 +101,10 @@ impl Operation {
 		}
 		tilejson.tile_schema = merged_schema(&sources);
 		metadata.update_tilejson(&mut tilejson);
+		// `merge_all` leaves this field alone. If the sources differ, or one does
+		// not say, there is no size that is known to hold for every tile.
+		let tile_size = sources.first().and_then(|source| source.tilejson().tile_size);
+		tilejson.tile_size = tile_size.filter(|_| sources.iter().all(|s| s.tilejson().tile_size == tile_size));
 
 		Ok(Self {
 			metadata,
@@ -422,6 +426,30 @@ mod tests {
 
 		let op = factory.operation_from_vpl(&stack("")).await?;
 		assert_eq!(op.metadata().preferred_traversal(), None);
+		Ok(())
+	}
+
+	/// Without a declared size, `convert` reads the lowest tile to measure it.
+	/// Of an overview, that is the whole pyramid, before the first tile is
+	/// written, and the stack dropped the size its sources declare.
+	#[rstest::rstest]
+	#[case::same(
+		"from_color format=png tile_size=256",
+		"from_color format=png tile_size=256",
+		Some(256)
+	)]
+	#[case::different("from_color format=png tile_size=256", "from_color format=png tile_size=512", None)]
+	#[case::none("from_debug format=mvt", "from_debug format=mvt", None)]
+	#[tokio::test]
+	async fn a_tile_size_all_sources_declare_is_kept(
+		#[case] first: &str,
+		#[case] second: &str,
+		#[case] expected: Option<u16>,
+	) -> Result<()> {
+		let op = PipelineFactory::new_dummy()
+			.operation_from_vpl(&format!("from_stacked [ {first}, {second} ]"))
+			.await?;
+		assert_eq!(op.tilejson().tile_size.map(|size| size.size()), expected);
 		Ok(())
 	}
 
