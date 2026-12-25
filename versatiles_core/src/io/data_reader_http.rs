@@ -153,6 +153,58 @@ fn verify_content_range(response: &reqwest::Response, range: &ByteRange) -> Resu
 	Ok(())
 }
 
+/// What a server tells about the version of the file it sends a range of.
+///
+/// Two ranges may only be put together if they come from the same version. A
+/// container whose file was replaced would otherwise be read with the index of
+/// the old file and the tiles of the new one, which gives arbitrary bytes and
+/// no error (#360).
+#[derive(Clone, Debug)]
+struct FileVersion {
+	size: Option<u64>,
+	etag: Option<String>,
+	last_modified: Option<String>,
+}
+
+impl FileVersion {
+	fn of(response: &reqwest::Response) -> Self {
+		let header = |name: &str| Some(response.headers().get(name)?.to_str().ok()?.trim().to_owned());
+		Self {
+			size: header("content-range").and_then(|value| value.rsplit_once('/')?.1.parse().ok()),
+			// Whether the tag is a weak one may differ between a server and a
+			// cache in front of it; the tag itself does not.
+			etag: header("etag").map(|tag| tag.strip_prefix("W/").unwrap_or(&tag).to_owned()),
+			last_modified: header("last-modified"),
+		}
+	}
+
+	/// How `later` shows that the file was replaced, if it does.
+	///
+	/// Only what both responses carry is compared. An `ETag` alone does not
+	/// count if size and `Last-Modified` stayed the same: several servers behind
+	/// one address can each have their own tag for the same file.
+	fn change_to(&self, later: &Self) -> Option<String> {
+		fn differ<T: PartialEq + fmt::Display>(name: &str, a: Option<&T>, b: Option<&T>) -> Option<String> {
+			let (a, b) = (a?, b?);
+			(a != b).then(|| format!("{name} was {a} and is now {b}"))
+		}
+
+		differ("its size", self.size.as_ref(), later.size.as_ref()).or_else(|| {
+			let modified = differ(
+				"'Last-Modified'",
+				self.last_modified.as_ref(),
+				later.last_modified.as_ref(),
+			);
+			let same_date = modified.is_none() && self.last_modified.is_some() && later.last_modified.is_some();
+			let same_tag = self.etag.is_some() && self.etag == later.etag;
+			if same_date || same_tag {
+				return None;
+			}
+			differ("'ETag'", self.etag.as_ref(), later.etag.as_ref()).or(modified)
+		})
+	}
+}
+
 /// Maximum number of HTTP requests allowed in flight, shared across all
 /// readers pointing at the same host.
 ///
@@ -206,6 +258,9 @@ pub struct DataReaderHttp {
 	netrc_password: OnceLock<Option<String>>,
 	request_limit: RequestLimit,
 	in_flight: Arc<Semaphore>,
+	/// The version of the file the first range came from. All others have to
+	/// come from the same one.
+	version: OnceLock<FileVersion>,
 }
 
 impl fmt::Debug for DataReaderHttp {
@@ -274,6 +329,7 @@ impl TryFrom<&Url> for DataReaderHttp {
 			netrc_password: OnceLock::new(),
 			request_limit: RequestLimit::default(),
 			in_flight,
+			version: OnceLock::new(),
 		})
 	}
 }
@@ -481,6 +537,36 @@ impl DataReaderHttp {
 			.expect("in-flight semaphore is never closed")
 	}
 
+	/// Refuses a range that comes from another version of the file than the
+	/// ranges read before.
+	///
+	/// Marked, since each half would come from the new version too.
+	fn check_version(&self, response: &reqwest::Response, range: &ByteRange) -> Result<()> {
+		let version = FileVersion::of(response);
+		// Compared before the range itself is verified: a file that became
+		// shorter fails there as well, with a message that hides the cause.
+		if let Some(change) = self.version.get().and_then(|first| first.change_to(&version)) {
+			return Err(self.replaced(range, &change));
+		}
+		verify_content_range(response, range)?;
+		// Set only now, by a response that is what was asked for. Another read
+		// may have set it in the meantime, so it is compared again.
+		let first = self.version.get_or_init(|| version.clone());
+		match first.change_to(&version) {
+			Some(change) => Err(self.replaced(range, &change)),
+			None => Ok(()),
+		}
+	}
+
+	fn replaced(&self, range: &ByteRange, change: &str) -> anyhow::Error {
+		anyhow!(
+			"could not read {range} from '{}': the file was replaced since it was opened ({change}), \
+			 and has to be opened again",
+			self.url
+		)
+		.context(SmallerRangeWontHelp)
+	}
+
 	/// Single-range read with retry/backoff, reporting each received chunk to `on_bytes`.
 	async fn try_read_range_impl(&self, range: &ByteRange, on_bytes: &(dyn Fn(u64) + Sync)) -> Result<Blob> {
 		// `last()` is checked: the range comes from a container header, and an
@@ -556,7 +642,7 @@ impl DataReaderHttp {
 				));
 			}
 
-			verify_content_range(&response, range)?;
+			self.check_version(&response, range)?;
 
 			// Bounded by the range that was asked for. `Content-Range` was checked
 			// above, but that is only the header: nothing so far constrains how
@@ -1110,6 +1196,94 @@ mod body_limit_tests {
 		let retries = RangeRetries::new(u64::MAX, &RequestLimit::default(), 32);
 		assert!(retries.after_server_error(31));
 		assert!(!retries.after_server_error(32));
+	}
+
+	fn version(size: u64, etag: &str, last_modified: &str) -> FileVersion {
+		let header = |value: &str| (!value.is_empty()).then(|| value.to_owned());
+		FileVersion {
+			size: Some(size),
+			etag: header(etag),
+			last_modified: header(last_modified),
+		}
+	}
+
+	#[rstest::rstest]
+	#[case::nothing_changed((9, "a", "Mon"), (9, "a", "Mon"), None)]
+	#[case::size((9, "a", "Mon"), (8, "a", "Mon"), Some("its size was 9 and is now 8"))]
+	#[case::etag((9, "a", ""), (9, "b", ""), Some("'ETag' was a and is now b"))]
+	#[case::date((9, "", "Mon"), (9, "", "Tue"), Some("'Last-Modified' was Mon and is now Tue"))]
+	#[case::etag_and_date((9, "a", "Mon"), (9, "b", "Tue"), Some("'ETag' was a and is now b"))]
+	#[case::two_servers_with_their_own_tags((9, "a", "Mon"), (9, "b", "Mon"), None)]
+	#[case::two_servers_with_their_own_dates((9, "a", "Mon"), (9, "a", "Tue"), None)]
+	#[case::a_header_is_missing((9, "a", "Mon"), (9, "", ""), None)]
+	#[case::no_headers((9, "", ""), (9, "", ""), None)]
+	fn a_replaced_file_is_recognised(
+		#[case] first: (u64, &str, &str),
+		#[case] later: (u64, &str, &str),
+		#[case] change: Option<&str>,
+	) {
+		let first = version(first.0, first.1, first.2);
+		let later = version(later.0, later.1, later.2);
+		assert_eq!(first.change_to(&later).as_deref(), change);
+	}
+
+	/// Serves these bodies one after the other, each as bytes 0-9 of a file
+	/// with the given size and headers. Counts the requests.
+	async fn serve_versions(versions: Vec<(u64, &'static str)>) -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let addr = listener.local_addr().unwrap();
+		let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+		let requests = Arc::clone(&count);
+		tokio::spawn(async move {
+			while let Ok((mut socket, _)) = listener.accept().await {
+				let mut request = vec![0u8; 4096];
+				let _ = socket.read(&mut request).await;
+				let n = requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+				let (size, headers) = versions[n.min(versions.len() - 1)];
+				let response = format!(
+					"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/{size}\r\nContent-Length: 10\r\n\
+					 {headers}Connection: close\r\n\r\n0123456789"
+				);
+				let _ = socket.write_all(response.as_bytes()).await;
+				let _ = socket.shutdown().await;
+			}
+		});
+		(Url::parse(&format!("http://{addr}/x")).unwrap(), count)
+	}
+
+	/// The index of the old file says nothing about the bytes of the new one,
+	/// so they used to be served as tiles (#360).
+	#[tokio::test]
+	async fn a_range_of_a_replaced_file_is_refused_at_once() {
+		let (url, requests) = serve_versions(vec![(100, "ETag: \"a\"\r\n"), (120, "ETag: \"b\"\r\n")]).await;
+		let reader = DataReaderHttp::try_from(&url).unwrap();
+		let range = ByteRange::new(0, 10);
+
+		reader.read_range(&range).await.unwrap();
+		for _ in 0..2 {
+			let error = format!("{:#}", reader.read_range(&range).await.unwrap_err());
+			assert!(error.contains("the file was replaced"), "unhelpful message: {error}");
+			assert!(
+				error.contains("size was 100 and is now 120"),
+				"unhelpful message: {error}"
+			);
+		}
+		// Neither retried nor split.
+		assert_eq!(requests.load(std::sync::atomic::Ordering::SeqCst), 3);
+
+		// Opened again, it reads the new file.
+		let reader = DataReaderHttp::try_from(&url).unwrap();
+		reader.read_range(&range).await.unwrap();
+		reader.read_range(&range).await.unwrap();
+	}
+
+	/// A cache may turn a strong tag into a weak one.
+	#[tokio::test]
+	async fn a_weak_tag_is_the_same_version_as_the_strong_one() {
+		let (url, _) = serve_versions(vec![(100, "ETag: \"a\"\r\n"), (100, "ETag: W/\"a\"\r\n")]).await;
+		let reader = DataReaderHttp::try_from(&url).unwrap();
+		reader.read_range(&ByteRange::new(0, 10)).await.unwrap();
+		reader.read_range(&ByteRange::new(0, 10)).await.unwrap();
 	}
 
 	/// A response that matches what was asked for still reads normally.
