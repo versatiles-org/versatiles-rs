@@ -65,9 +65,12 @@ use crate::{TileSource, TileSourceTraverseExt, TilesRuntime, TilesWriter, Traver
 /// append them straight to the output as they arrive. This bounds peak memory to a
 /// small number of in-flight tiles instead of materializing an entire block — which
 /// for dense low-zoom DEM can be many gigabytes.
-enum BlockMessage {
+pub(super) enum BlockMessage {
 	/// Begin a new block at the given zoom level.
 	Start(u8),
+	/// Begin with a block of which every tile is written already. Only a
+	/// resumed conversion has one.
+	Rest,
 	/// A compressed tile belonging to the current block.
 	Tile(TileCoord, Blob),
 	/// The current block is complete; finalize and write its index.
@@ -82,7 +85,7 @@ use versatiles_derive::context;
 /// This buffer decouples the parallel compressor from the serial writer; peak memory is
 /// roughly this many compressed tiles (so ≈ `depth × tile size`), independent of how
 /// large a block is. Override with `VERSATILES_WRITE_TILE_BUFFER`.
-fn tile_buffer_size() -> usize {
+pub(super) fn tile_buffer_size() -> usize {
 	std::env::var("VERSATILES_WRITE_TILE_BUFFER")
 		.ok()
 		.and_then(|s| s.trim().parse::<usize>().ok())
@@ -272,7 +275,9 @@ impl VersaTilesWriter {
 							tile_count = tile_count.saturating_add(1);
 						}
 						Some(BlockMessage::End) => break,
-						Some(BlockMessage::Start(_)) => return Err(anyhow!("writer protocol error: nested block start")),
+						Some(BlockMessage::Start(_) | BlockMessage::Rest) => {
+							return Err(anyhow!("writer protocol error: nested block start"));
+						}
 						None => return Err(anyhow!("producer dropped mid-block")),
 					}
 				}

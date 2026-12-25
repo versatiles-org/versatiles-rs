@@ -20,7 +20,9 @@ use napi::{
 	threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode},
 };
 use napi_derive::napi;
-use versatiles_container::{TileSource as RustTileSource, TilesConverterParameters, runtime::Event};
+use versatiles_container::{
+	SourceInputs, TileSource as RustTileSource, TilesConverterParameters, TilesRuntime, runtime::Event,
+};
 use versatiles_core::{GeoBBox, TilePyramid};
 
 use crate::{
@@ -33,14 +35,35 @@ use crate::{
 
 /// Internal helper function to convert tiles with options and callbacks
 ///
-/// This shared function handles the common conversion logic used by both
-/// the `convert()` function and `TileSource.convertTo()` method.
+/// For a source that is open already, as in `TileSource.convertTo()`.
 pub(crate) async fn convert_tiles_with_options(
 	reader: Arc<dyn RustTileSource>,
 	output: &str,
 	options: Option<ConvertOptions>,
 	on_progress: Option<ThreadsafeFunction<ProgressData, Unknown<'static>, ProgressData, Status, false, true>>,
 	on_message: Option<ThreadsafeFunction<MessageData, Unknown<'static>, MessageData, Status, false, true>>,
+) -> Result<()> {
+	let ssh_identity = options.as_ref().and_then(|o| o.ssh_identity.as_deref());
+	let cache_dir = options.as_ref().and_then(|o| o.cache_dir.as_deref());
+	let runtime = create_runtime_with(ssh_identity, cache_dir);
+	if options.as_ref().and_then(|o| o.resume) == Some(true) {
+		return Err(napi::Error::from_reason(
+			"`resume` works only with `convert(input, output, options)`, which opens the source itself",
+		));
+	}
+	convert_in_runtime(reader, output, options, on_progress, on_message, runtime, None).await
+}
+
+/// Converts `reader`, reporting to `runtime`, and with saved progress if there
+/// are `inputs`.
+async fn convert_in_runtime(
+	reader: Arc<dyn RustTileSource>,
+	output: &str,
+	options: Option<ConvertOptions>,
+	on_progress: Option<ThreadsafeFunction<ProgressData, Unknown<'static>, ProgressData, Status, false, true>>,
+	on_message: Option<ThreadsafeFunction<MessageData, Unknown<'static>, MessageData, Status, false, true>>,
+	runtime: TilesRuntime,
+	inputs: Option<Arc<SourceInputs>>,
 ) -> Result<()> {
 	let opts = options.unwrap_or(ConvertOptions {
 		min_zoom: None,
@@ -53,6 +76,7 @@ pub(crate) async fn convert_tiles_with_options(
 		writer_options: None,
 		ssh_identity: None,
 		cache_dir: None,
+		resume: None,
 	});
 
 	let mut tile_pyramid: Option<TilePyramid> = None;
@@ -103,10 +127,8 @@ pub(crate) async fn convert_tiles_with_options(
 		..Default::default()
 	};
 
-	// Create a new runtime for this conversion with event bridging to JavaScript.
 	// Conversion must fail loudly on silently-dropped tiles, so enable
 	// abort-on-error — the JS caller will see the rejection.
-	let runtime = create_runtime_with(opts.ssh_identity.as_deref(), opts.cache_dir.as_deref());
 	runtime.set_abort_on_error(true);
 	if let Some(writer_options) = opts.writer_options {
 		runtime.set_writer_options(writer_options.into_iter().collect());
@@ -145,7 +167,11 @@ pub(crate) async fn convert_tiles_with_options(
 	// Convert tiles using the Rust API. The destination is a string rather than a
 	// path because it may be an `sftp://` URL, which a `Path` would mangle into a
 	// local directory that does not exist.
-	napi_result!(versatiles_container::convert_tiles_container_to_str(reader, params, output, runtime).await)?;
+	if let Some(inputs) = inputs {
+		napi_result!(versatiles_container::resume_conversion(reader, params, output, &inputs, runtime).await)?;
+	} else {
+		napi_result!(versatiles_container::convert_tiles_container_to_str(reader, params, output, runtime).await)?;
+	}
 
 	Ok(())
 }
@@ -253,10 +279,17 @@ pub async fn convert(
 		options.as_ref().and_then(|o| o.ssh_identity.as_deref()),
 		options.as_ref().and_then(|o| o.cache_dir.as_deref()),
 	);
+	let (runtime, inputs) = if options.as_ref().and_then(|o| o.resume) == Some(true) {
+		let (runtime, inputs) = runtime.with_inputs();
+		(runtime, Some(inputs))
+	} else {
+		(runtime, None)
+	};
 	let reader = napi_result!(runtime.reader_from_str(&input).await)?;
 
-	// Use shared conversion logic
-	convert_tiles_with_options(reader, &output, options, on_progress, on_message).await
+	// The same runtime again: the source records there which tiles it could not
+	// read, and the conversion has to fail then.
+	convert_in_runtime(reader, &output, options, on_progress, on_message, runtime, inputs).await
 }
 
 #[cfg(test)]
@@ -309,6 +342,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		assert!(opts.min_zoom.is_none());
@@ -334,6 +368,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		assert_eq!(opts.min_zoom, Some(0));
@@ -437,6 +472,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 		assert_eq!(opts.min_zoom, min_zoom);
 		assert_eq!(opts.max_zoom, max_zoom);
@@ -472,6 +508,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 		assert_eq!(opts.bbox_border, bbox_border);
 	}
@@ -494,6 +531,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 		assert_eq!(opts.flip_y, flip_y);
 		assert_eq!(opts.swap_xy, swap_xy);
@@ -523,6 +561,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		// Condition on line 136: if min_zoom, max_zoom, or bbox is set
@@ -609,6 +648,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		// The code on line 147 checks if bbox exists before using bbox_border
@@ -672,6 +712,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
@@ -701,6 +742,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
@@ -729,6 +771,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
@@ -757,6 +800,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
@@ -785,6 +829,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
@@ -813,6 +858,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
@@ -842,6 +888,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
@@ -871,6 +918,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
@@ -918,6 +966,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
@@ -947,6 +996,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None)

@@ -312,6 +312,7 @@ versatiles convert input.mbtiles output.versatiles
 | `--dry-run`                | Check the pipeline and exit, reading no tiles                                                                  | `--dry-run`                              |
 | `--writer-option`          | Format-specific output option (repeatable)                                                                     | `--writer-option=allow_unclustered=true` |
 | `--force`                  | Replace a destination directory that is not empty                                                              | `--force`                                |
+| `--resume`                 | Save the progress about every minute, and continue from there                                                  | `--resume`                               |
 | `--stats`                  | Report CPU, memory and disk usage every 10 seconds and at the end                                              | `--stats`                                |
 | `--stats-file`             | Write CPU, memory and disk usage once a second, as JSON Lines                                                  | `--stats-file=stats.jsonl`               |
 
@@ -328,6 +329,22 @@ If a conversion finishes writing but could not read every tile, the output is co
 The output path can also be an SFTP URL (`sftp://[user[:pass]@]host[:port]/path`) to write directly to a remote server. This requires the `sftp` feature. Only formats that support streaming writes (`.versatiles`, `.pmtiles`, `.tar`) are supported over SFTP.
 
 Remote writes follow the same rule: the upload goes to `.<name>.tmp` beside the destination and is moved into place at the end, so a failed upload never leaves a corrupt file under the name clients are fetching. Replacing an existing remote file is not a single step — SFTP's `rename` refuses an existing target — so the old one is moved to `.old` first and removed once the new one is in place. There is a brief moment where the destination does not exist; what cannot happen is losing the previous upload, which is restored if the move fails.
+
+<a id="resuming-a-long-conversion"></a>
+
+**Resuming a long conversion.** With `--resume`, a conversion saves its progress about every minute. If a server goes down, the disk fills up, the process is killed or the machine restarts, run the same command again and it continues:
+
+```sh
+versatiles convert --resume planet.vpl planet.versatiles
+```
+
+- The progress is kept in `.<name>.resume` beside the output. That directory is removed once the output is complete, and never because of an error. In a container, the output directory has to be a volume.
+- A tile that cannot be read stops the run, naming the tile and the cause. It is asked for again next time, so repair or replace the source and continue. A tile the source simply does not have is no error.
+- The pipeline, the options, the covered area and the VersaTiles version have to stay the same. Otherwise the run is refused; delete the directory to start over.
+- A source file that changed in the meantime is only a warning, at the start and again at the end: tiles saved before that come from the old version. This compares size and date, or what a server tells about the file, so a change is not always noticed.
+- It needs a local `.versatiles` output. For another format, convert that file afterwards.
+- Pipelines with `raster_overview` or `dem_overview` are refused for now.
+- A plain `convert` to the same output is refused while saved progress exists.
 
 **Real-world examples:**
 

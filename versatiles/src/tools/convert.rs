@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fs, time::Instant};
 
 use anyhow::{Result, bail};
 use versatiles_container::{
-	DataLocation, DataSource, TilesConverterParameters, TilesRuntime, convert_tiles_container_to_str,
+	DataLocation, DataSource, TilesConverterParameters, TilesRuntime, convert_tiles_container_to_str, resume_conversion,
 };
 use versatiles_core::{GeoBBox, GeoCrop, TileCompression, TileFormat, TilePyramid, io::location_for_display};
 use versatiles_derive::context;
@@ -226,6 +226,10 @@ pub(crate) fn parse_bbox(text: &str) -> Result<GeoBBox> {
 
 #[derive(clap::Args, Debug)]
 #[command(arg_required_else_help = true, disable_version_flag = true)]
+#[expect(
+	clippy::struct_excessive_bools,
+	reason = "each is a separate flag of the command line"
+)]
 pub struct Subcommand {
 	/// Input tile container (path, URL, or data source expression).
 	/// Run `versatiles help source` for syntax details.
@@ -258,6 +262,15 @@ pub struct Subcommand {
 	/// the inputs have been read.
 	#[arg(long, display_order = 4, verbatim_doc_comment)]
 	dry_run: bool,
+
+	/// save the progress about every minute, and continue from there
+	///
+	/// The same command starts a conversion and continues it after a crash, a
+	/// reboot or an error. Only for a local *.versatiles output, and not yet for
+	/// pipelines with an overview. The progress is kept in ".<output>.resume"
+	/// beside the output, and removed once the output is complete.
+	#[arg(long, display_order = 4, verbatim_doc_comment)]
+	resume: bool,
 
 	#[command(flatten)]
 	stats: StatsOptions,
@@ -296,6 +309,14 @@ async fn convert(arguments: &Subcommand, runtime: &TilesRuntime) -> Result<()> {
 		"convert: opening source '{}'",
 		location_for_display(&arguments.input_file)
 	);
+	// Only a resumed conversion compares the versions of its sources, and asking
+	// servers for them takes requests.
+	let (runtime, inputs) = if arguments.resume {
+		let (runtime, inputs) = runtime.with_inputs();
+		(runtime, Some(inputs))
+	} else {
+		(runtime.clone(), None)
+	};
 	let open_start = Instant::now();
 	let reader = runtime.reader_from_str(&arguments.input_file).await?;
 	log::trace!("convert: source opened in {:.2}s", open_start.elapsed().as_secs_f32());
@@ -311,7 +332,11 @@ async fn convert(arguments: &Subcommand, runtime: &TilesRuntime) -> Result<()> {
 		location_for_display(&arguments.output_file)
 	);
 	let stream_start = Instant::now();
-	convert_tiles_container_to_str(reader, parameters, &arguments.output_file, runtime.clone()).await?;
+	if let Some(inputs) = inputs {
+		resume_conversion(reader, parameters, &arguments.output_file, &inputs, runtime).await?;
+	} else {
+		convert_tiles_container_to_str(reader, parameters, &arguments.output_file, runtime).await?;
+	}
 	log::trace!(
 		"convert: tile streaming complete in {:.2}s",
 		stream_start.elapsed().as_secs_f32()

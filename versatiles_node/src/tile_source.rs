@@ -1071,6 +1071,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		let result = source

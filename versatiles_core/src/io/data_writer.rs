@@ -59,7 +59,7 @@
 //! }
 //! ```
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 
 use crate::{Blob, ByteRange};
@@ -121,5 +121,13 @@ pub trait DataWriterTrait: Send + Sync {
 	/// no-op. After `finalize` returns `Ok`, the destination holds all written bytes.
 	async fn finalize(&mut self) -> Result<()> {
 		Ok(())
+	}
+
+	/// Makes everything written so far survive a crash of the machine.
+	///
+	/// Only local files can. The default is an error, not a no-op, since whoever
+	/// asks relies on it.
+	async fn sync(&mut self) -> Result<()> {
+		bail!("this destination cannot make sure that its data is on disk")
 	}
 }

@@ -48,7 +48,9 @@ use versatiles_derive::context;
 use crate::{
 	DataSource, DirectoryReader, DirectoryWriter, MBTilesReader, MBTilesWriter, NullWriter, PMTilesReader,
 	PMTilesWriter, SharedTileSource, TarTilesReader, TarTilesWriter, TileSource, TilesReader, TilesRuntime, TilesWriter,
-	VersaTilesReader, VersaTilesWriter, is_null_destination,
+	VersaTilesReader, VersaTilesWriter,
+	container::ensure_no_unfinished_run,
+	is_null_destination,
 	types::{
 		data_location::DataLocation, data_source::looks_like_vpl, staged_output::StagedOutput,
 		tile_sink::destination_is_directory, url_reader::open_url_reader,
@@ -329,6 +331,7 @@ impl ContainerRegistry {
 		})?;
 
 		check_writer_options(&runtime.writer_options(), entry, &extension)?;
+		ensure_no_unfinished_run(&path)?;
 
 		// The one place that decides where this output lands. Writers are handed
 		// a path that does not exist, write a complete container there, and touch
@@ -340,6 +343,25 @@ impl ContainerRegistry {
 		result?;
 
 		Self::publish(staged, &runtime, &path)
+	}
+
+	/// Checks that `destination` is one that
+	/// [`resume_conversion`](crate::resume_conversion) can write.
+	pub(crate) fn check_resumable(&self, destination: &str, runtime: &TilesRuntime) -> Result<()> {
+		let extension = Path::new(destination).extension().unwrap_or_default();
+		let extension = sanitize_extension(&extension.to_string_lossy());
+		if destination.contains("://") || extension != "versatiles" {
+			bail!(
+				"only a local .versatiles file can be written with saved progress. Write one first, and convert that \
+				 to '{}'",
+				location_for_display(destination)
+			);
+		}
+		let entry = self
+			.writers
+			.get(&extension)
+			.ok_or_else(|| anyhow!("file extension '{extension}' unknown"))?;
+		check_writer_options(&runtime.writer_options(), entry, &extension)
 	}
 
 	/// Puts a finished output where it belongs — the only place that decides.

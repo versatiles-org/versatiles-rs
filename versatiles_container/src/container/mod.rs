@@ -42,3 +42,4 @@ mod tile_path;
 
 mod versatiles;
 pub use versatiles::{VersaTilesReader, VersaTilesSink, VersaTilesWriter};
+pub(crate) use versatiles::{ensure_no_unfinished_run, write_resumable};

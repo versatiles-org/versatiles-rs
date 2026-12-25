@@ -62,6 +62,40 @@ impl<'a> BlockBuilder<'a> {
 		})
 	}
 
+	/// Continue a block of which `tiles` are written already, behind `offset`.
+	/// The writer has to be at the end of them.
+	#[context("continuing a block at level {level}")]
+	pub fn resume(
+		level: u8,
+		writer: &'a mut dyn DataWriterTrait,
+		offset: u64,
+		tiles: Vec<(TileCoord, ByteRange)>,
+	) -> Result<Self> {
+		let mut actual_bbox = TileBBox::new_empty(level)?;
+		for (coord, _) in &tiles {
+			actual_bbox.insert_coord(coord)?;
+		}
+		Ok(Self {
+			writer,
+			initial_offset: offset,
+			block_coords: tiles.first().map(|(coord, _)| (coord.x / 256, coord.y / 256)),
+			tile_positions: tiles,
+			actual_bbox,
+			tile_hash_lookup: HashMap::new(),
+		})
+	}
+
+	/// What [`resume`](Self::resume) needs to continue this block: its offset and
+	/// its tiles.
+	pub fn state(&self) -> (u64, &[(TileCoord, ByteRange)]) {
+		(self.initial_offset, &self.tile_positions)
+	}
+
+	/// The writer, to sync what is written of the block.
+	pub fn writer(&mut self) -> &mut dyn DataWriterTrait {
+		self.writer
+	}
+
 	/// Write a single tile to the block.
 	///
 	/// The tile is written immediately to the underlying writer. Only the

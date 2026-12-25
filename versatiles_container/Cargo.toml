@@ -38,7 +38,7 @@ astral-tokio-tar.workspace = true
 tempfile.workspace = true
 terminal_size = "0.4.4"
 time = { version = "0.3.55", default-features = false, features = ["formatting", "local-offset"] }
-tokio = { workspace = true, features = ["macros", "rt"] }
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
 uuid = { version = "1.30.0", features = ["v4"] }
 
 versatiles_core = { workspace = true, default-features = false }
@@ -51,6 +51,7 @@ approx.workspace = true
 assert_fs.workspace = true
 rstest.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["process"] }
 wildmatch.workspace = true
 
 versatiles_core = { workspace = true, features = ["test"] }

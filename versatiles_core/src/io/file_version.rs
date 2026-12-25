@@ -1,4 +1,11 @@
-use std::fmt;
+use std::{
+	fmt,
+	time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::Result;
+
+use crate::json::JsonObject;
 
 /// What a server tells about the version of a file, enough to notice that the
 /// file was replaced.
@@ -33,6 +40,40 @@ impl FileVersion {
 			etag: header("etag").map(|tag| tag.strip_prefix("W/").unwrap_or(&tag).to_owned()),
 			last_modified: header("last-modified"),
 		}
+	}
+
+	/// The version of a local file, by its size and date.
+	#[must_use]
+	pub fn of_local_file(size: u64, modified: Option<SystemTime>) -> Self {
+		let since_epoch = modified.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+		Self {
+			size: Some(size),
+			etag: None,
+			last_modified: since_epoch.map(|time| format!("{}.{:09}", time.as_secs(), time.subsec_nanos())),
+		}
+	}
+
+	/// This version as JSON, to compare it with one in a later run.
+	#[must_use]
+	pub fn to_json(&self) -> JsonObject {
+		let mut json = JsonObject::new();
+		// As text, since a JSON number is not exact for every size.
+		json.set_optional("size", &self.size.map(|size| size.to_string()));
+		json.set_optional("etag", &self.etag);
+		json.set_optional("last_modified", &self.last_modified);
+		json
+	}
+
+	/// Reads what [`to_json`](Self::to_json) returned.
+	///
+	/// # Errors
+	/// Returns an error if a field has the wrong type.
+	pub fn from_json(json: &JsonObject) -> Result<Self> {
+		Ok(Self {
+			size: json.string("size")?.map(|size| size.parse()).transpose()?,
+			etag: json.string("etag")?,
+			last_modified: json.string("last_modified")?,
+		})
 	}
 
 	/// How `later` shows that the file was replaced, if it does.

@@ -1,5 +1,6 @@
 use pretty_assertions::assert_eq;
-use versatiles_core::json::JsonValue;
+use versatiles_container::TilesRuntime;
+use versatiles_core::{TileCompression, TileCoord, json::JsonValue};
 
 use crate::test_utilities::*;
 
@@ -283,4 +284,63 @@ fn e2e_vpl_from_stacked_raster_bbox() {
 
 	let (_temp_dir, bounds) = get_bounds_from_vpl(&vpl);
 	assert_eq!(bounds, [10.0, 50.0, 16.0, 56.0]);
+}
+
+async fn all_tiles(path: &std::path::Path) -> std::collections::HashMap<TileCoord, Vec<u8>> {
+	let reader = TilesRuntime::new_silent()
+		.reader_from_str(path.to_str().unwrap())
+		.await
+		.unwrap();
+	let mut tiles = std::collections::HashMap::new();
+	for bbox in reader
+		.tile_pyramid()
+		.await
+		.unwrap()
+		.iter()
+		.map(versatiles_core::TileCover::to_bbox)
+	{
+		for (coord, tile) in reader.tile_stream(bbox).await.unwrap().to_vec().await {
+			tiles.insert(
+				coord,
+				tile.into_blob(&TileCompression::Uncompressed).unwrap().into_vec(),
+			);
+		}
+	}
+	tiles
+}
+
+#[tokio::test]
+async fn e2e_convert_resume_writes_a_complete_container() {
+	let input = get_testdata("berlin.mbtiles");
+	let (temp_dir, output) = get_temp_output("resumed.versatiles");
+	versatiles_run(&format!("convert --resume {input} {}", output.to_str().unwrap()));
+
+	let (_temp_dir, normal) = get_temp_output("normal.versatiles");
+	versatiles_run(&format!("convert {input} {}", normal.to_str().unwrap()));
+	assert_eq!(tilejson(&output), tilejson(&normal));
+	let (tiles, expected) = (all_tiles(&output).await, all_tiles(&normal).await);
+	assert!(!expected.is_empty());
+	assert!(tiles == expected, "the tiles differ");
+	// Nothing is left beside the output.
+	assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 1);
+}
+
+#[test]
+fn e2e_convert_resume_refuses_what_it_cannot_do() {
+	let input = get_testdata("berlin.mbtiles");
+	let (temp_dir, output) = get_temp_output("resumed.pmtiles");
+	let result = versatiles_output(&format!("convert --resume {input} {}", output.to_str().unwrap()));
+	assert!(!result.success);
+	assert_contains!(&result.stderr, "only a local .versatiles file");
+
+	let vpl = temp_dir.path().join("overview.vpl");
+	std::fs::write(&vpl, "from_debug format=png | filter level_max=3 | raster_overview").unwrap();
+	let output = temp_dir.path().join("out.versatiles");
+	let result = versatiles_output(&format!(
+		"convert --resume {} {}",
+		vpl.to_str().unwrap(),
+		output.to_str().unwrap()
+	));
+	assert!(!result.success);
+	assert_contains!(&result.stderr, "overview");
 }

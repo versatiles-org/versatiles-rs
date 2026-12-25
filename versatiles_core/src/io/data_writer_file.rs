@@ -88,6 +88,23 @@ impl DataWriterFile {
 			writer: BufWriter::new(File::create(path)?),
 		})
 	}
+
+	/// Opens an existing file to continue behind its first `length` bytes. What
+	/// is behind them is cut off.
+	///
+	/// # Errors
+	/// Returns an error if the file does not exist or is shorter.
+	#[context("while reopening file writer for path {:?} at {}", path, length)]
+	pub fn reopen(path: &Path, length: u64) -> Result<DataWriterFile> {
+		let mut file = File::options().write(true).open(path)?;
+		let found = file.metadata()?.len();
+		ensure!(found >= length, "the file has only {found} bytes");
+		file.set_len(length)?;
+		file.seek(SeekFrom::Start(length))?;
+		Ok(DataWriterFile {
+			writer: BufWriter::new(file),
+		})
+	}
 }
 
 #[async_trait]
@@ -180,6 +197,13 @@ impl DataWriterTrait for DataWriterFile {
 	#[context("while flushing buffered data to file")]
 	async fn finalize(&mut self) -> Result<()> {
 		self.writer.flush()?;
+		Ok(())
+	}
+
+	#[context("while syncing file to disk")]
+	async fn sync(&mut self) -> Result<()> {
+		self.writer.flush()?;
+		self.writer.get_ref().sync_data()?;
 		Ok(())
 	}
 }

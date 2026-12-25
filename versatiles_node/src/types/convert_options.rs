@@ -139,6 +139,21 @@ pub struct ConvertOptions {
 	///
 	/// **Default:** `VERSATILES_CACHE_DIR`, if set, otherwise in memory
 	pub cache_dir: Option<String>,
+
+	/// Save the progress about every minute, and continue from there
+	///
+	/// The same call starts a conversion and continues it after a crash, a
+	/// reboot or an error — the same thing the CLI's `--resume` does. The
+	/// progress is kept in `.<output>.resume` beside the output, and removed once
+	/// the output is complete.
+	///
+	/// Only `convert()` supports it, only for a local `.versatiles` output, and
+	/// not yet for pipelines with an overview; anything else is an error.
+	/// `TileSource.convertTo()` does not, since it cannot tell whether the source
+	/// is still the same one.
+	///
+	/// **Default:** `false`
+	pub resume: Option<bool>,
 }
 
 #[cfg(test)]
@@ -160,6 +175,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		let cloned = options.clone();
@@ -185,6 +201,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		assert!(options.min_zoom.is_none());
@@ -209,6 +226,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		assert_eq!(options.min_zoom, Some(0));
@@ -229,6 +247,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		assert_eq!(options.bbox, Some(bbox));
@@ -248,6 +267,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		assert_eq!(options.compress, Some("gzip".to_string()));
@@ -266,6 +286,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		assert_eq!(options.flip_y, Some(true));
@@ -285,6 +306,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		assert_eq!(options.min_zoom, Some(5));
@@ -310,6 +332,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		if let Some(bbox) = &options.bbox {
@@ -336,6 +359,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		assert_eq!(options.bbox_border, Some(0));
@@ -354,6 +378,7 @@ mod tests {
 			writer_options: None,
 			ssh_identity: None,
 			cache_dir: None,
+			resume: None,
 		};
 
 		assert_eq!(options.bbox_border, Some(100));

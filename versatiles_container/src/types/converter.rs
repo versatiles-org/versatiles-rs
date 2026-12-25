@@ -40,7 +40,7 @@
 //! }
 //! ```
 
-use std::{path::Path, sync::Arc};
+use std::{fmt::Write, path::Path, sync::Arc};
 
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
@@ -50,8 +50,8 @@ use versatiles_core::{
 use versatiles_derive::context;
 
 use crate::{
-	BuildTrace, MeasuredSource, ReadPlan, RemappedTileSource, SharedTileSource, SourceType, Tile, TileSource,
-	TileSourceMetadata, TilesRuntime,
+	BuildTrace, MeasuredSource, ReadPlan, RemappedTileSource, SharedTileSource, SourceInputs, SourceType, Tile,
+	TileSource, TileSourceMetadata, TilesRuntime, container::write_resumable,
 };
 
 /// Parameters that control how tiles are transformed during reading/conversion.
@@ -286,6 +286,66 @@ pub async fn convert_tiles_container_to_str(
 	// output away from the destination. A second decision at this level is what
 	// once moved the *previous* conversion aside instead of the new one.
 
+	runtime.events().step("Conversion complete".to_string());
+	Ok(())
+}
+
+/// Like [`convert_tiles_container_to_str`], but saves its progress about every
+/// minute, so that a run that was stopped can be continued.
+///
+/// The same call starts a conversion and continues it. The progress is kept in
+/// `.<name>.resume` beside the destination, which has to be a local
+/// `.versatiles` file. Any tile that cannot be read stops the run; nothing that
+/// was saved is lost, and the next run asks for that tile again.
+///
+/// `inputs` has to belong to `reader`: open it with the runtime that
+/// [`TilesRuntime::with_inputs`] returns.
+///
+/// # Errors
+/// Returns an error if the source or the destination does not support this, if
+/// the saved run had another pipeline, other options or another version of
+/// `VersaTiles`, or if reading or writing fails. A source file that changed is
+/// only a warning.
+#[context("Converting tiles with saved progress")]
+pub async fn resume_conversion(
+	reader: SharedTileSource,
+	cp: TilesConverterParameters,
+	destination: &str,
+	inputs: &SourceInputs,
+	runtime: TilesRuntime,
+) -> Result<()> {
+	runtime.registry().check_resumable(destination, &runtime)?;
+	runtime.events().step("Starting conversion".to_string());
+
+	let trace = runtime.build_trace_of(reader.metadata());
+	// Quality and effort are not in the metadata, but decide the bytes.
+	let (quality, effort) = (cp.format_quality, cp.format_effort);
+	let (flip_y, swap_xy) = (cp.flip_y, cp.swap_xy);
+	let converter = TilesConvertReader::new_from_reader(reader, cp).await?;
+	let pyramid = converter.tile_pyramid().await?;
+	check_tile_count(&pyramid, resolve_tile_count_limit(), trace.as_deref())?;
+
+	let metadata = converter.metadata();
+	let mut options = format!("format {}", metadata.tile_format());
+	if let Some(quality) = quality {
+		let _ = write!(options, ", quality {quality}");
+	}
+	if let Some(effort) = effort {
+		let _ = write!(options, ", effort {effort}");
+	}
+	let _ = write!(options, ", compression {}", metadata.tile_compression());
+	if flip_y {
+		options.push_str(", flip-y");
+	}
+	if swap_xy {
+		options.push_str(", swap-xy");
+	}
+
+	let write = write_resumable(&converter, Path::new(destination), &options, inputs, runtime.clone());
+	match runtime.stage("encode & write", runtime.last_stage()) {
+		Some(stage) => stage.instrument(write).await?,
+		None => write.await?,
+	}
 	runtime.events().step("Conversion complete".to_string());
 	Ok(())
 }

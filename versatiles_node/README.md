@@ -139,10 +139,25 @@ Convert tiles from one format to another.
   - `writerOptions` (object): Format-specific settings for the writer, see below
   - `sshIdentity` (string): Private key file for an `sftp://` input, see below
   - `cacheDir` (string): Directory for a disk cache instead of the in-memory one, see below
+  - `resume` (boolean): Save the progress and continue from there, see below
 - `onProgress` (function, optional): Progress callback `(data: ProgressData) => void`
 - `onMessage` (function, optional): Message callback `(data: MessageData) => void`
 
 **Returns:** `Promise<void>`
+
+#### Resuming a long conversion
+
+With `resume: true`, `convert()` saves its progress about every minute in `.<output>.resume` beside
+the output. The same call starts a conversion and continues it, so after a crash, an outage or a full
+disk, run it again:
+
+```javascript
+await convert('planet.vpl', 'planet.versatiles', { resume: true });
+```
+
+It needs a local `.versatiles` output, and refuses pipelines with `raster_overview` or
+`dem_overview`. `TileSource.convertTo()` does not support it. The rules are those of the CLI's
+[`--resume`](https://github.com/versatiles-org/versatiles-rs#resuming-a-long-conversion).
 
 #### Writer options
 

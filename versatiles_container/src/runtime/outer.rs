@@ -9,7 +9,8 @@ use versatiles_core::{RequestErrors, Stage, StageStats};
 
 use super::{EventBus, RuntimeBuilder, RuntimeInner};
 use crate::{
-	BuildTrace, CacheType, DataLocation, DataSource, ProgressHandle, SharedTileSource, SourceInputs, TileSourceMetadata,
+	BuildTrace, CacheType, ContainerRegistry, DataLocation, DataSource, ProgressHandle, SharedTileSource, SourceInputs,
+	TileSourceMetadata,
 };
 
 /// Immutable runtime configuration and services for tile processing operations
@@ -93,6 +94,10 @@ impl TilesRuntime {
 		(runtime, inputs)
 	}
 
+	pub(crate) fn registry(&self) -> &ContainerRegistry {
+		&self.inner.registry
+	}
+
 	pub(crate) fn inputs(&self) -> Option<&SourceInputs> {
 		self.inputs.as_deref()
 	}
@@ -103,6 +108,15 @@ impl TilesRuntime {
 	pub fn note_input_path(&self, path: &Path) {
 		if let Some(inputs) = self.inputs() {
 			inputs.note_path(path);
+		}
+	}
+
+	/// Notes the text of a pipeline that is about to be built, if this runtime is
+	/// one of [`with_inputs`](Self::with_inputs), so that a resumed conversion can
+	/// tell that it is still the same one.
+	pub fn note_pipeline(&self, vpl: &str) {
+		if let Some(inputs) = self.inputs() {
+			inputs.note_pipeline(vpl);
 		}
 	}
 

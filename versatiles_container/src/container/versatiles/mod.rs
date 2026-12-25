@@ -52,6 +52,9 @@ mod types;
 mod reader;
 pub use reader::VersaTilesReader;
 
+mod resume;
+pub use resume::{ensure_no_unfinished_run, write_resumable};
+
 mod sink;
 pub use sink::VersaTilesSink;
 

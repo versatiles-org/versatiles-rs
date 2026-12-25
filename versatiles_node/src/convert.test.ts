@@ -20,6 +20,28 @@ function getTempPMTilesPath(): string {
 	return path.join(tmpdir(), `output-test-${randomUUID()}.pmtiles`);
 }
 
+describe('resume', () => {
+	const container = `from_container filename='${MBTILES_PATH}'`;
+
+	it('writes the same tiles as without', async () => {
+		const outputPath = getTempOutputPath();
+		await convert(MBTILES_PATH, outputPath, { resume: true });
+		const reader = await TileSource.fromPath(outputPath);
+		const source = await TileSource.fromPath(MBTILES_PATH);
+		expect(await reader.getTile(14, 8800, 5377)).toEqual(await source.getTile(14, 8800, 5377));
+		expect(fs.existsSync(path.join(path.dirname(outputPath), `.${path.basename(outputPath)}.resume`))).toBe(false);
+		fs.unlinkSync(outputPath);
+	});
+
+	it('is refused where it cannot work', async () => {
+		await expect(convert(MBTILES_PATH, getTempPMTilesPath(), { resume: true })).rejects.toThrow(
+			/only a local \.versatiles file/,
+		);
+		const source = await TileSource.fromVpl(container);
+		await expect(source.convertTo(getTempOutputPath(), { resume: true })).rejects.toThrow(/works only with `convert/);
+	});
+});
+
 describe('convertTo()', () => {
 	it('should convert from MBTiles to versatiles format', async () => {
 		const outputPath = getTempOutputPath();

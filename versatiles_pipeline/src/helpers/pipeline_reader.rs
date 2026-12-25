@@ -140,6 +140,7 @@ impl<'a> PipelineReader {
 		runtime: TilesRuntime,
 	) -> BoxFuture<'a, Result<PipelineReader>> {
 		Box::pin(async move {
+			runtime.note_pipeline(vpl);
 			let pipeline = parse_vpl(vpl)?;
 			Self::from_pipeline(pipeline, name, dir, runtime).await
 		})

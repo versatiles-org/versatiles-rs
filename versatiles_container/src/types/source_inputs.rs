@@ -1,6 +1,7 @@
 //! Which files a source was opened from, and whether they were replaced since.
 
 use std::{
+	collections::BTreeMap,
 	path::{Path, PathBuf},
 	sync::{Mutex, PoisonError},
 	time::Duration,
@@ -24,7 +25,11 @@ const VERSION_TIMEOUT: Duration = Duration::from_secs(10);
 /// opened with it. [`changes`](Self::changes) then tells which of the files are
 /// other ones now, so that a server knows which sources to open again (#360).
 #[derive(Debug, Default)]
-pub struct SourceInputs(Mutex<Vec<Input>>);
+pub struct SourceInputs {
+	files: Mutex<Vec<Input>>,
+	/// The text of every pipeline.
+	pipelines: Mutex<Vec<String>>,
+}
 
 #[derive(Clone, Debug)]
 enum Input {
@@ -84,7 +89,7 @@ impl SourceInputs {
 			return;
 		};
 
-		let mut inputs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut inputs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
 		// The first one counts: something was opened from it already.
 		if !inputs
 			.iter()
@@ -107,7 +112,7 @@ impl SourceInputs {
 			}
 		};
 
-		let mut inputs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut inputs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
 		if !inputs
 			.iter()
 			.any(|input| matches!(input, Input::Remote { url: other, .. } if other == url))
@@ -120,6 +125,37 @@ impl SourceInputs {
 		}
 	}
 
+	pub(crate) fn note_pipeline(&self, vpl: &str) {
+		let mut pipelines = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner);
+		pipelines.push(vpl.to_owned());
+	}
+
+	/// The text of every pipeline, in an order that does not depend on which one
+	/// was opened first.
+	pub(crate) fn pipelines(&self) -> Vec<String> {
+		let mut pipelines = self.pipelines.lock().unwrap_or_else(PoisonError::into_inner).clone();
+		pipelines.sort();
+		pipelines
+	}
+
+	/// The files read, without the pipelines, each with its version as far as it
+	/// is known.
+	pub(crate) fn versions(&self) -> BTreeMap<String, FileVersion> {
+		let inputs = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+		let versions = inputs.iter().map(|input| match input {
+			Input::Local { path, version } => {
+				let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+				let version = version.as_ref();
+				(
+					path.display().to_string(),
+					version.map_or_else(FileVersion::default, |v| FileVersion::of_local_file(v.size, v.modified)),
+				)
+			}
+			Input::Remote { url, version, .. } => (url_for_display(url), version.clone().unwrap_or_default()),
+		});
+		versions.filter(|(name, _)| !is_vpl(name)).collect()
+	}
+
 	/// Which files changed since they were noted, each with the reason, for a
 	/// log message.
 	///
@@ -127,13 +163,19 @@ impl SourceInputs {
 	/// changed. One that is gone or cannot be asked about now does not: opening
 	/// it again would fail.
 	pub async fn changes(&self, runtime: &TilesRuntime) -> Vec<String> {
-		let inputs = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+		let inputs = self.files.lock().unwrap_or_else(PoisonError::into_inner).clone();
 		join_all(inputs.iter().map(|input| input.change(runtime)))
 			.await
 			.into_iter()
 			.flatten()
 			.collect()
 	}
+}
+
+fn is_vpl(name: &str) -> bool {
+	Path::new(name)
+		.extension()
+		.is_some_and(|extension| extension.eq_ignore_ascii_case("vpl"))
 }
 
 impl Input {
