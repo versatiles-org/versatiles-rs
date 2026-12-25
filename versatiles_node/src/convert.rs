@@ -13,7 +13,7 @@
 //! - **Transformations**: Flip Y-axis or swap X/Y coordinates
 //! - **Progress monitoring**: Real-time progress updates and messages
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use napi::{
 	bindgen_prelude::*,
@@ -36,8 +36,10 @@ use crate::{
 /// Internal helper function to convert tiles with options and callbacks
 ///
 /// For a source that is open already, as in `TileSource.convertTo()`.
+/// `source_runtime` is the one it was opened with.
 pub(crate) async fn convert_tiles_with_options(
 	reader: Arc<dyn RustTileSource>,
+	source_runtime: &TilesRuntime,
 	output: &str,
 	options: Option<ConvertOptions>,
 	on_progress: Option<ThreadsafeFunction<ProgressData, Unknown<'static>, ProgressData, Status, false, true>>,
@@ -51,7 +53,41 @@ pub(crate) async fn convert_tiles_with_options(
 			"`resume` works only with `convert(input, output, options)`, which opens the source itself",
 		));
 	}
+	let _forwarding = ErrorForwarding::new(source_runtime, &runtime);
 	convert_in_runtime(reader, output, options, on_progress, on_message, runtime, None).await
+}
+
+/// Reports the errors of a source to the conversion that reads it, until it is
+/// dropped.
+///
+/// The conversion cannot use the runtime of the source instead: that one lives
+/// as long as the source, so a single tile that `getTile()` could not read would
+/// make every later conversion fail. The other way round, an error counts for
+/// every conversion that is running, since it does not tell who asked for the
+/// tile. Failing without need is better than leaving out a tile.
+struct ErrorForwarding(Arc<Mutex<Option<TilesRuntime>>>);
+
+impl ErrorForwarding {
+	fn new(from: &TilesRuntime, to: &TilesRuntime) -> Self {
+		let target = Arc::new(Mutex::new(Some(to.clone())));
+		// Listeners cannot be removed, so this one must not keep the conversion.
+		let listener_target = Arc::clone(&target);
+		from.events().subscribe(move |event| {
+			if let Event::Error { message } = event {
+				let target = listener_target.lock().unwrap_or_else(PoisonError::into_inner).clone();
+				if let Some(runtime) = target {
+					runtime.record_error("source", &anyhow::anyhow!(message.clone()));
+				}
+			}
+		});
+		Self(target)
+	}
+}
+
+impl Drop for ErrorForwarding {
+	fn drop(&mut self) {
+		self.0.lock().unwrap_or_else(PoisonError::into_inner).take();
+	}
 }
 
 /// Converts `reader`, reporting to `runtime`, and with saved progress if there
@@ -686,7 +722,7 @@ mod tests {
 		let temp_dir = tempfile::TempDir::new().unwrap();
 		let output_path = temp_dir.path().join("output.versatiles");
 
-		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), None, None, None).await;
+		let result = convert_tiles_with_options(reader, &runtime, output_path.to_str().unwrap(), None, None, None).await;
 
 		assert!(result.is_ok());
 		assert!(output_path.exists());
@@ -715,7 +751,15 @@ mod tests {
 			resume: None,
 		};
 
-		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
+		let result = convert_tiles_with_options(
+			reader,
+			&runtime,
+			output_path.to_str().unwrap(),
+			Some(options),
+			None,
+			None,
+		)
+		.await;
 
 		assert!(result.is_ok());
 		assert!(output_path.exists());
@@ -745,7 +789,15 @@ mod tests {
 			resume: None,
 		};
 
-		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
+		let result = convert_tiles_with_options(
+			reader,
+			&runtime,
+			output_path.to_str().unwrap(),
+			Some(options),
+			None,
+			None,
+		)
+		.await;
 
 		assert!(result.is_ok());
 		assert!(output_path.exists());
@@ -774,7 +826,15 @@ mod tests {
 			resume: None,
 		};
 
-		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
+		let result = convert_tiles_with_options(
+			reader,
+			&runtime,
+			output_path.to_str().unwrap(),
+			Some(options),
+			None,
+			None,
+		)
+		.await;
 
 		assert!(result.is_ok());
 		assert!(output_path.exists());
@@ -803,7 +863,15 @@ mod tests {
 			resume: None,
 		};
 
-		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
+		let result = convert_tiles_with_options(
+			reader,
+			&runtime,
+			output_path.to_str().unwrap(),
+			Some(options),
+			None,
+			None,
+		)
+		.await;
 
 		assert!(result.is_ok());
 		assert!(output_path.exists());
@@ -832,7 +900,15 @@ mod tests {
 			resume: None,
 		};
 
-		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
+		let result = convert_tiles_with_options(
+			reader,
+			&runtime,
+			output_path.to_str().unwrap(),
+			Some(options),
+			None,
+			None,
+		)
+		.await;
 
 		assert!(result.is_ok());
 		assert!(output_path.exists());
@@ -861,7 +937,15 @@ mod tests {
 			resume: None,
 		};
 
-		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
+		let result = convert_tiles_with_options(
+			reader,
+			&runtime,
+			output_path.to_str().unwrap(),
+			Some(options),
+			None,
+			None,
+		)
+		.await;
 
 		assert!(result.is_ok());
 		assert!(output_path.exists());
@@ -891,7 +975,15 @@ mod tests {
 			resume: None,
 		};
 
-		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
+		let result = convert_tiles_with_options(
+			reader,
+			&runtime,
+			output_path.to_str().unwrap(),
+			Some(options),
+			None,
+			None,
+		)
+		.await;
 
 		assert!(result.is_err());
 		let err_msg = result.unwrap_err().to_string();
@@ -921,7 +1013,15 @@ mod tests {
 			resume: None,
 		};
 
-		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
+		let result = convert_tiles_with_options(
+			reader,
+			&runtime,
+			output_path.to_str().unwrap(),
+			Some(options),
+			None,
+			None,
+		)
+		.await;
 
 		assert!(result.is_err());
 	}
@@ -935,7 +1035,7 @@ mod tests {
 		let temp_dir = tempfile::TempDir::new().unwrap();
 		let output_path = temp_dir.path().join("output.versatiles");
 
-		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), None, None, None).await;
+		let result = convert_tiles_with_options(reader, &runtime, output_path.to_str().unwrap(), None, None, None).await;
 
 		assert!(result.is_ok());
 		assert!(output_path.exists());
@@ -969,7 +1069,15 @@ mod tests {
 			resume: None,
 		};
 
-		let result = convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None).await;
+		let result = convert_tiles_with_options(
+			reader,
+			&runtime,
+			output_path.to_str().unwrap(),
+			Some(options),
+			None,
+			None,
+		)
+		.await;
 
 		assert!(result.is_ok(), "Failed to convert to {output_filename}");
 		assert!(output_path.exists(), "Output file {output_filename} does not exist");
@@ -999,9 +1107,16 @@ mod tests {
 			resume: None,
 		};
 
-		convert_tiles_with_options(reader, output_path.to_str().unwrap(), Some(options), None, None)
-			.await
-			.unwrap();
+		convert_tiles_with_options(
+			reader,
+			&runtime,
+			output_path.to_str().unwrap(),
+			Some(options),
+			None,
+			None,
+		)
+		.await
+		.unwrap();
 
 		// Try to read back the converted file
 		let runtime2 = create_runtime();

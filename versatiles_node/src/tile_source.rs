@@ -58,6 +58,9 @@ fn runtime_for(options: Option<&SourceOptions>) -> TilesRuntime {
 #[derive(Clone)]
 pub struct TileSource {
 	reader: Arc<dyn RustTileSource>,
+	/// The runtime `reader` was opened with, where it reports tiles it cannot
+	/// read.
+	runtime: TilesRuntime,
 }
 
 #[napi]
@@ -102,11 +105,14 @@ impl TileSource {
 	pub async fn from_path(path: String, options: Option<SourceOptions>) -> Result<Self> {
 		let runtime = runtime_for(options.as_ref());
 		let source = napi_result!(runtime.reader_from_str(&path).await)?;
-		Ok(Self::new(source))
+		Ok(Self::new(source, runtime))
 	}
 
-	fn new(source: Arc<dyn RustTileSource>) -> Self {
-		Self { reader: source }
+	fn new(source: Arc<dyn RustTileSource>, runtime: TilesRuntime) -> Self {
+		Self {
+			reader: source,
+			runtime,
+		}
 	}
 
 	/// Create a new reader from this TileSource (for server use)
@@ -185,8 +191,8 @@ impl TileSource {
 		} else {
 			std::env::current_dir()?
 		};
-		let source = napi_result!(PipelineReader::open_str(&vpl, &path, runtime).await)?;
-		Ok(Self::new(Arc::new(source)))
+		let source = napi_result!(PipelineReader::open_str(&vpl, &path, runtime.clone()).await)?;
+		Ok(Self::new(Arc::new(source), runtime))
 	}
 
 	/// Create a TileSource from a pipeline definition (JSON)
@@ -213,8 +219,9 @@ impl TileSource {
 		} else {
 			std::env::current_dir()?
 		};
-		let source = napi_result!(PipelineReader::from_pipeline(pipeline, "from pipeline", &path, runtime).await)?;
-		Ok(Self::new(Arc::new(source)))
+		let source =
+			napi_result!(PipelineReader::from_pipeline(pipeline, "from pipeline", &path, runtime.clone()).await)?;
+		Ok(Self::new(Arc::new(source), runtime))
 	}
 
 	/// Convert this tile source to another format
@@ -310,7 +317,15 @@ impl TileSource {
 		on_message: Option<ThreadsafeFunction<MessageData, Unknown<'static>, MessageData, Status, false, true>>,
 	) -> Result<()> {
 		// Use shared conversion logic
-		convert_tiles_with_options(self.reader.clone(), &output, options, on_progress, on_message).await
+		convert_tiles_with_options(
+			self.reader.clone(),
+			&self.runtime,
+			&output,
+			options,
+			on_progress,
+			on_message,
+		)
+		.await
 	}
 
 	/// Get a single tile at the specified coordinates

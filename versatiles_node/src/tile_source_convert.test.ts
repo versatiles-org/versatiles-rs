@@ -29,6 +29,41 @@ describe('TileSource.convertTo()', () => {
 		expect(stats.size).toBeGreaterThan(0);
 	});
 
+	describe('with a damaged tile', () => {
+		let directory: string;
+		let source: TileSource;
+
+		beforeEach(async () => {
+			directory = fs.mkdtempSync(path.join(tmpdir(), 'test-damaged-'));
+			const tiles = path.join(directory, 'tiles');
+			await (await TileSource.fromVpl('from_debug format=png | filter level_min=1 level_max=2')).convertTo(tiles);
+			fs.writeFileSync(path.join(tiles, '2', '3', '3.png'), 'damaged');
+			source = await TileSource.fromVpl(`from_container filename='${tiles}' | raster_flatten`);
+		});
+
+		afterEach(() => {
+			fs.rmSync(directory, { recursive: true });
+		});
+
+		it('should fail instead of leaving the tile out', async () => {
+			const messages: string[] = [];
+			await expect(
+				source.convertTo(outputPath, null, null, ({ type, message }) => {
+					if (type === 'error') messages.push(message);
+				}),
+			).rejects.toThrow(/read error/);
+			expect(fs.existsSync(outputPath)).toBe(false);
+			expect(messages.join()).toMatch(/2\/3\/3/);
+			fs.unlinkSync(outputPath.replace('.versatiles', '.incomplete.versatiles'));
+		});
+
+		it('should not fail because of an earlier error', async () => {
+			await expect(source.getTile(2, 3, 3)).rejects.toThrow();
+			await source.convertTo(outputPath, { maxZoom: 1 });
+			expect(fs.existsSync(outputPath)).toBe(true);
+		});
+	});
+
 	it('should convert with zoom filter options', async () => {
 		const source = await TileSource.fromPath(MBTILES_PATH);
 		await source.convertTo(outputPath, {
