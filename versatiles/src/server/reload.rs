@@ -513,6 +513,10 @@ mod tests {
 	#[case::tar("t.tar")]
 	#[tokio::test]
 	async fn a_replaced_container_is_opened_again(#[case] file: &str) {
+		// Windows refuses to replace a file that SQLite has open.
+		if cfg!(windows) && file.ends_with(".mbtiles") {
+			return;
+		}
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join(file);
 		write_container(&path, SMALL).await;
