@@ -1,6 +1,7 @@
 //! The directory a resumable conversion keeps its state in.
 
 use std::{
+	collections::HashSet,
 	ffi::OsString,
 	fs::{File, TryLockError},
 	io::Write,
@@ -14,6 +15,10 @@ const LOCK: &str = "lock";
 const JOB: &str = "job.json";
 const JOURNAL: &str = "journal";
 const OUTPUT: &str = "output";
+/// Tiles of unfinished blocks, one file each.
+pub const BUFFER: &str = "buffer";
+/// Blocks that overviews keep, in one directory per overview.
+pub const OVERVIEW: &str = "overview";
 
 /// `.<name>.resume` beside the destination, so that publishing the output stays
 /// an atomic rename.
@@ -107,6 +112,56 @@ impl WorkDir {
 		write().with_context(|| format!("writing {path:?}"))
 	}
 
+	/// The path of the file `name`, whose directory is created.
+	pub fn create_parent(&self, name: &str) -> Result<PathBuf> {
+		let path = self.path.join(name);
+		if let Some(parent) = path.parent() {
+			std::fs::create_dir_all(parent).with_context(|| format!("creating {parent:?}"))?;
+		}
+		Ok(path)
+	}
+
+	/// The directories below this one, each before those inside it.
+	fn sub_dirs(&self) -> Result<Vec<PathBuf>> {
+		let mut dirs: Vec<PathBuf> = [BUFFER, OVERVIEW].map(|name| self.path.join(name)).into();
+		dirs.retain(|dir| dir.is_dir());
+		let overview = self.path.join(OVERVIEW);
+		if overview.is_dir() {
+			for entry in std::fs::read_dir(&overview)? {
+				let entry = entry?;
+				if entry.file_type()?.is_dir() {
+					dirs.push(entry.path());
+				}
+			}
+		}
+		Ok(dirs)
+	}
+
+	/// Makes sure that new files survive a power failure, once they are synced.
+	pub fn sync_dirs(&self) -> Result<()> {
+		let mut dirs = self.sub_dirs()?;
+		dirs.push(self.path.clone());
+		for dir in dirs {
+			sync_dir(&dir).with_context(|| format!("syncing {dir:?}"))?;
+		}
+		Ok(())
+	}
+
+	/// Deletes the buffers and overview blocks that are not in `files`.
+	pub fn delete_unlisted(&self, files: &[(String, u64)]) -> Result<()> {
+		let listed: HashSet<PathBuf> = files.iter().map(|(name, _)| self.path.join(name)).collect();
+		for dir in self.sub_dirs()? {
+			for entry in std::fs::read_dir(&dir)? {
+				let entry = entry?;
+				let path = entry.path();
+				if entry.file_type()?.is_file() && !listed.contains(&path) {
+					std::fs::remove_file(&path).with_context(|| format!("deleting {path:?}"))?;
+				}
+			}
+		}
+		Ok(())
+	}
+
 	/// Moves the finished output to `destination` and removes the directory.
 	pub fn publish(self, destination: &Path) -> Result<()> {
 		std::fs::rename(self.output(), destination).with_context(|| format!("moving the output to {destination:?}"))?;
@@ -122,11 +177,19 @@ impl WorkDir {
 	///
 	/// The output is in place by now, so a failure is only worth a warning.
 	pub fn remove(self) {
+		// The journal goes first: it lists what is deleted here.
+		let journal = self.path.join(JOURNAL);
+		if let Err(error) = std::fs::remove_file(&journal) {
+			log::warn!("could not remove {journal:?}: {error}");
+			return;
+		}
+		if let Err(error) = self.remove_sub_dirs() {
+			log::warn!("could not remove everything in {:?}: {error:#}", self.path);
+		}
 		let Self { path, lock } = self;
 		// Windows cannot delete an open file.
 		drop(lock);
-		// The journal goes first. With it, the next run needs the job as well.
-		for name in [JOURNAL, JOB, "journal.new", "job.json.new", LOCK] {
+		for name in [JOB, "journal.new", "job.json.new", LOCK] {
 			let file = path.join(name);
 			if file.exists()
 				&& let Err(error) = std::fs::remove_file(&file)
@@ -137,6 +200,16 @@ impl WorkDir {
 		if let Err(error) = std::fs::remove_dir(&path) {
 			log::warn!("could not remove {path:?}: {error}");
 		}
+	}
+}
+
+impl WorkDir {
+	fn remove_sub_dirs(&self) -> Result<()> {
+		self.delete_unlisted(&[])?;
+		for dir in self.sub_dirs()?.into_iter().rev() {
+			std::fs::remove_dir(dir)?;
+		}
+		Ok(())
 	}
 }
 

@@ -13,6 +13,8 @@ mod read;
 #[cfg(test)]
 mod read_plan_tests;
 pub(crate) mod removed;
+#[cfg(test)]
+mod resume_tests;
 pub(crate) mod transform;
 pub(crate) mod vector;
 

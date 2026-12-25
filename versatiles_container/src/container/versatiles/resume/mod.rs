@@ -6,11 +6,13 @@
 //!
 //! The container is written block by block. Inside a block the tiles can be in
 //! any order in the file, so progress can be saved at any tile: what is written
-//! is listed in a journal, and the rest of the block is requested later.
+//! is listed in a journal, and the rest of the block is requested later. A source
+//! that is built to be read depth-first works differently, see [`depth_first`].
 //!
 //! A tile that cannot be read stops the run. It is never left out, and never
 //! counted as done.
 
+mod depth_first;
 mod job;
 mod journal;
 mod work_dir;
@@ -18,6 +20,7 @@ mod work_dir;
 use std::{
 	any::Any,
 	collections::HashSet,
+	fmt::{Display, Write},
 	panic::AssertUnwindSafe,
 	path::Path,
 	sync::{Arc, Mutex, PoisonError},
@@ -25,8 +28,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use futures::{FutureExt, SinkExt, StreamExt, channel::mpsc, stream};
-use journal::{Journal, PartialBlock, fingerprint};
+use futures::{FutureExt, SinkExt, StreamExt, channel::mpsc, stream, stream::BoxStream};
+use journal::{Fingerprint, Journal, PartialBlock};
 use versatiles_core::{
 	Blob, GeoBBox, TileBBox, TileCompression, TileCoord, TileStream,
 	compression::compress,
@@ -43,7 +46,7 @@ use super::{
 };
 use crate::{
 	ProgressHandle, ReadPlan, ReadProgress, SourceInputs, TileSource, TilesRuntime, Traversal, TraversalOrder,
-	runtime::Event,
+	TraversalTranslationStep, runtime::Event, translate_traversals,
 };
 
 /// How much work a crash can cost.
@@ -86,15 +89,13 @@ async fn write_saving_every(
 	let destination = std::path::absolute(destination)?;
 	// Now, not after days of work.
 	ensure!(!destination.is_dir(), "{destination:?} is a directory");
-	let read_sizes = read_sizes(reader)?;
-	let pyramid = reader.tile_pyramid().await?;
-	let blocks = Traversal::new_any_size(256, 256)?.traverse_pyramid(&pyramid)?;
+	let work = Work::of(reader).await?;
 
 	let mut job = Job {
 		version: env!("CARGO_PKG_VERSION").to_string(),
-		pipelines: inputs.pipelines().iter().map(|text| hash(text)).collect(),
+		pipelines: inputs.pipelines().iter().map(hash).collect(),
 		options: options.to_string(),
-		plan: hash(&format!("{blocks:?}")),
+		plan: work.fingerprint(),
 		sources: inputs.versions(),
 		changes: Vec::new(),
 	};
@@ -112,11 +113,11 @@ async fn write_saving_every(
 			return Err(anyhow!(conflict).context(how_to_restart()));
 		}
 		ensure!(
-			journal.steps <= blocks.len(),
-			"the journal lists more blocks than there are"
+			journal.steps <= work.len(),
+			"the journal lists more steps than there are"
 		);
 
-		if journal.steps == blocks.len() && !dir.output().exists() && destination.exists() {
+		if journal.steps == work.len() && !dir.output().exists() && destination.exists() {
 			// Stopped after the output was moved and before the directory was removed.
 			dir.remove();
 			runtime.events().step("The conversion was already finished".to_string());
@@ -134,9 +135,9 @@ async fn write_saving_every(
 			}
 		}
 		runtime.events().step(format!(
-			"Continuing a saved conversion: {} of {} blocks are finished",
+			"Continuing a saved conversion: {} of {} steps are finished",
 			journal.steps,
-			blocks.len()
+			work.len()
 		));
 		DataWriterFile::reopen(&dir.output(), journal.output_length).with_context(how_to_restart)?
 	} else {
@@ -147,18 +148,25 @@ async fn write_saving_every(
 	};
 	dir.save_job(&job.to_json())?;
 
-	if let Err(error) = write_blocks(
-		interval,
-		reader,
-		&blocks,
-		read_sizes,
-		&mut journal,
-		&mut writer,
-		&dir,
-		&runtime,
-	)
-	.await
-	{
+	let result = match work {
+		Work::Blocks { blocks, sizes } => {
+			write_blocks(
+				interval,
+				reader,
+				&blocks,
+				sizes,
+				&mut journal,
+				&mut writer,
+				&dir,
+				&runtime,
+			)
+			.await
+		}
+		Work::DepthFirst(steps) => {
+			depth_first::write_steps(interval, reader, steps, &mut journal, &mut writer, &dir, &runtime).await
+		}
+	};
+	if let Err(error) = result {
 		return Err(error.context(format!(
 			"the conversion stopped. Its progress is saved in {:?}: run it again to continue",
 			dir.path()
@@ -182,31 +190,69 @@ async fn write_saving_every(
 	Ok(())
 }
 
-/// The sizes of the boxes to request: for a new block and for the rest of one.
-///
-/// Refuses a source that is built to be read depth-first: an overview keeps
-/// scaled blocks for the zoom levels above, and those are not saved.
-fn read_sizes(reader: &dyn TileSource) -> Result<(u32, u32)> {
-	let metadata = reader.metadata();
-	let traversals = [Some(metadata.traversal()), metadata.preferred_traversal()];
-	ensure!(
-		!traversals
-			.iter()
-			.flatten()
-			.any(|traversal| *traversal.order() == TraversalOrder::DepthFirst),
-		"a pipeline with an overview (`raster_overview`, `dem_overview`) cannot be resumed yet. Run it without \
-		 resuming, or write the highest zoom level first, resumable, and build the overview from that file in a second run"
-	);
-	let (min, max) = (metadata.traversal().min_size()?, metadata.traversal().max_size()?);
-	ensure!(
-		min <= 256,
-		"the source can only be read in blocks of {min}x{min} tiles or more"
-	);
-	Ok((max.min(256), REST_SIZE.clamp(min, max)))
+/// What has to be done to write a source, in an order that is the same in every
+/// run.
+enum Work {
+	/// Whole blocks of the container, and the sizes of the boxes to request: for a
+	/// new block, and for the rest of one.
+	Blocks { blocks: Vec<TileBBox>, sizes: (u32, u32) },
+	/// The steps of a source that is built to be read depth-first: small boxes,
+	/// of which the blocks are put together.
+	DepthFirst(Vec<TraversalTranslationStep>),
 }
 
-fn hash(text: &str) -> String {
-	format!("{:016x}", fingerprint(text.as_bytes()))
+impl Work {
+	async fn of(reader: &dyn TileSource) -> Result<Self> {
+		let metadata = reader.metadata();
+		let pyramid = reader.tile_pyramid().await?;
+		let write = Traversal::new_any_size(256, 256)?;
+		let depth_first = metadata
+			.preferred_traversal()
+			.into_iter()
+			.chain([metadata.traversal()])
+			.find(|traversal| *traversal.order() == TraversalOrder::DepthFirst);
+		if let Some(read) = depth_first {
+			ensure!(
+				depth_first::can_be_saved(reader).await?,
+				"the progress of this pipeline cannot be saved: the overview in it (`raster_overview`, `dem_overview`) is \
+				 inside a stack or below an operation that reads neighbouring tiles. Write the part with the overview to a \
+				 file first, with saved progress, and use that file in the pipeline"
+			);
+			let steps = translate_traversals(&pyramid, read, &write)?;
+			return Ok(Self::DepthFirst(depth_first::split_steps(steps)));
+		}
+
+		let (min, max) = (metadata.traversal().min_size()?, metadata.traversal().max_size()?);
+		ensure!(
+			min <= 256,
+			"the source can only be read in blocks of {min}x{min} tiles or more"
+		);
+		Ok(Self::Blocks {
+			blocks: write.traverse_pyramid(&pyramid)?,
+			sizes: (max.min(256), REST_SIZE.clamp(min, max)),
+		})
+	}
+
+	/// The number of steps.
+	fn len(&self) -> usize {
+		match self {
+			Self::Blocks { blocks, .. } => blocks.len(),
+			Self::DepthFirst(steps) => steps.len(),
+		}
+	}
+
+	fn fingerprint(&self) -> String {
+		match self {
+			Self::Blocks { blocks, .. } => hash(format_args!("{blocks:?}")),
+			Self::DepthFirst(steps) => hash(format_args!("{steps:?}")),
+		}
+	}
+}
+
+fn hash(value: impl Display) -> String {
+	let mut fingerprint = Fingerprint::default();
+	let _ = write!(fingerprint, "{value}");
+	format!("{:016x}", fingerprint.0)
 }
 
 fn warn(runtime: &TilesRuntime, message: String) {
@@ -251,17 +297,6 @@ async fn write_blocks(
 	dir: &WorkDir,
 	runtime: &TilesRuntime,
 ) -> Result<()> {
-	let first_error = Arc::new(Mutex::new(None));
-	let first_error_clone = Arc::clone(&first_error);
-	runtime.events().subscribe(move |event| {
-		if let Event::Error { message } = event {
-			first_error_clone
-				.lock()
-				.unwrap_or_else(PoisonError::into_inner)
-				.get_or_insert_with(|| message.clone());
-		}
-	});
-
 	let written: HashSet<TileCoord> = journal
 		.partial
 		.iter()
@@ -292,9 +327,7 @@ async fn write_blocks(
 	let progress = runtime.create_progress("processing tiles", count);
 
 	let (sender, receiver) = mpsc::channel(tile_buffer_size());
-	// Some operations panic on a tile they cannot decode. That must not cost the
-	// tiles that are not saved yet either.
-	let read = AssertUnwindSafe(read_blocks(
+	let read = read_blocks(
 		reader,
 		steps,
 		written,
@@ -302,13 +335,41 @@ async fn write_blocks(
 		read_progress,
 		progress.clone(),
 		runtime.clone(),
-	));
+	);
+	let save = save_blocks(interval, receiver, journal, writer, dir);
+	run_both(read, save, runtime).await?;
+	progress.finish();
+	Ok(())
+}
+
+/// Runs `read` until it is done or a tile cannot be read, and then `save` until
+/// it has saved everything it got.
+///
+/// `read` has to own the sender of the channel between the two.
+async fn run_both(
+	read: impl Future<Output = Result<()>>,
+	save: impl Future<Output = Result<()>>,
+	runtime: &TilesRuntime,
+) -> Result<()> {
+	let first_error = Arc::new(Mutex::new(None));
+	let first_error_clone = Arc::clone(&first_error);
+	runtime.events().subscribe(move |event| {
+		if let Event::Error { message } = event {
+			first_error_clone
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.get_or_insert_with(|| message.clone());
+		}
+	});
+
+	// Some operations panic on a tile they cannot decode. That must not cost the
+	// tiles that are not saved yet either.
 	let mut read = Box::pin(
-		read
+		AssertUnwindSafe(read)
 			.catch_unwind()
 			.map(|result| result.unwrap_or_else(|panic| Err(anyhow!(panic_message(panic.as_ref()))))),
 	);
-	let mut save = Box::pin(save_blocks(interval, receiver, journal, writer, dir));
+	let mut save = Box::pin(save);
 
 	let result = tokio::select! {
 		result = &mut read => result,
@@ -329,9 +390,40 @@ async fn write_blocks(
 			message.as_deref().unwrap_or("see the errors above")
 		);
 	}
-	result?;
-	progress.finish();
+	result
+}
+
+fn no_errors(runtime: &TilesRuntime) -> Result<()> {
+	// Errors are recorded before their stream ends, so none is missed after it.
+	ensure!(runtime.error_count() == 0, "a tile could not be read");
 	Ok(())
+}
+
+/// The tiles in `boxes`, except for those already `written`, as they go into the
+/// container.
+///
+/// The items own their error, so that a caller decides what it means.
+fn encoded_tiles<'a>(
+	reader: &'a dyn TileSource,
+	boxes: Vec<TileBBox>,
+	written: Arc<HashSet<TileCoord>>,
+	runtime: &TilesRuntime,
+) -> BoxStream<'a, (TileCoord, Result<Blob>)> {
+	let compression: TileCompression = *reader.metadata().tile_compression();
+	let runtime = runtime.clone();
+	let streams = stream::iter(boxes).map(move |bbox| {
+		let runtime = runtime.clone();
+		async move {
+			reader.tile_stream(bbox).await.unwrap_or_else(|error| {
+				runtime.record_error(&format!("reading tiles in {bbox:?}"), &error);
+				TileStream::empty()
+			})
+		}
+	});
+	TileStream::from_streams(streams)
+		.filter_map(move |coord, tile| (!written.contains(&coord)).then_some(tile))
+		.map_parallel_try(move |_, tile| tile.into_blob(&compression))
+		.inner
 }
 
 /// The part of `bbox` around the tiles that are not `written`, if there are any.
@@ -373,7 +465,6 @@ async fn read_blocks(
 	progress: ProgressHandle,
 	runtime: TilesRuntime,
 ) -> Result<()> {
-	let compression: TileCompression = *reader.metadata().tile_compression();
 	let stopped = |_| anyhow!("the writer stopped");
 	let written = Arc::new(written);
 	let blocks_done = |steps: &[TileBBox]| steps.iter().map(TileBBox::count_tiles).sum::<u64>();
@@ -385,31 +476,15 @@ async fn read_blocks(
 		let level = step.first().map(TileBBox::level);
 		if let Some(level) = level {
 			sender.send(BlockMessage::Start(level)).await.map_err(stopped)?;
-			let written = Arc::clone(&written);
-			let mut tiles = TileStream::from_streams(stream::iter(step).map(|bbox| {
-				let runtime = runtime.clone();
-				async move {
-					reader.tile_stream(bbox).await.unwrap_or_else(|error| {
-						runtime.record_error(&format!("reading tiles in {bbox:?}"), &error);
-						TileStream::empty()
-					})
-				}
-			}))
-			.filter_map(move |coord, tile| (!written.contains(&coord)).then_some(tile))
-			.map_parallel_try(move |_, tile| tile.into_blob(&compression))
-			.inner;
+			let mut tiles = encoded_tiles(reader, step, Arc::clone(&written), &runtime);
 			while let Some((coord, blob)) = tiles.next().await {
-				match blob {
-					Ok(blob) => sender.send(BlockMessage::Tile(coord, blob)).await.map_err(stopped)?,
-					Err(error) => runtime.record_error("encoding", &error),
-				}
+				sender.send(BlockMessage::Tile(coord, blob?)).await.map_err(stopped)?;
 				progress.inc(1);
 			}
 		} else {
 			sender.send(BlockMessage::Rest).await.map_err(stopped)?;
 		}
-		// Errors are recorded before their stream ends, so none is missed here.
-		ensure!(runtime.error_count() == 0, "a tile could not be read");
+		no_errors(&runtime)?;
 		sender.send(BlockMessage::End).await.map_err(stopped)?;
 		read_progress.finish_step();
 		progress.set_position(position);
@@ -513,6 +588,7 @@ impl Journal {
 			output_length: 0,
 			blocks: BlockIndex::new_empty(),
 			partial: None,
+			files: Vec::new(),
 		}
 	}
 }

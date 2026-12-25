@@ -23,6 +23,8 @@ struct TestSource {
 	panics: Option<TileCoord>,
 	/// Whether every tenth tile takes a millisecond.
 	slow: bool,
+	/// Whether it registers a block to keep, as an overview does.
+	keeps_blocks: bool,
 	/// The number of tiles requested.
 	requested: AtomicU64,
 }
@@ -56,8 +58,17 @@ fn source(runtime: &TilesRuntime) -> Result<TestSource> {
 		broken: HashSet::new(),
 		panics: None,
 		slow: false,
+		keeps_blocks: false,
 		requested: AtomicU64::new(0),
 	})
+}
+
+/// `source`, to be read like an overview.
+fn depth_first(mut source: TestSource) -> Result<TestSource> {
+	let traversal = Traversal::new(TraversalOrder::DepthFirst, 16, 16)?;
+	source.metadata.set_preferred_traversal(traversal);
+	source.keeps_blocks = true;
+	Ok(source)
 }
 
 /// `None` for a gap. Some tiles are short, so that equal ones share their bytes.
@@ -81,6 +92,20 @@ impl TileSource for TestSource {
 
 	fn tilejson(&self) -> &TileJSON {
 		&self.tilejson
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		if let Some(kept_blocks) = plan.kept_blocks().filter(|_| self.keeps_blocks) {
+			let block = Arc::new(vec![
+				(TileCoord::new(9, 0, 0)?, Some(Blob::from("kept"))),
+				(TileCoord::new(9, 1, 0)?, None),
+			]);
+			let kept = vec![(TileCoord::new(9, 0, 0)?, block)];
+			let expected = kept.clone();
+			let saved = kept_blocks.register(move || kept.clone());
+			assert!(saved.is_empty() || saved == expected);
+		}
+		Ok(())
 	}
 
 	async fn tile_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, Tile>> {
@@ -246,12 +271,22 @@ async fn one_run_writes_the_same_as_the_normal_writer() -> Result<()> {
 
 /// Dropping the run leaves the files as a killed process does, except for what
 /// was not saved anyway.
+#[rstest::rstest]
+#[case::whole_blocks(false, STOPS)]
+// It saves only between its 17 steps.
+#[case::depth_first(true, 5)]
 #[tokio::test]
-async fn a_run_stopped_again_and_again_gives_the_same_tiles() -> Result<()> {
+async fn a_run_stopped_again_and_again_gives_the_same_tiles(
+	#[case] is_depth_first: bool,
+	#[case] max_stops: u64,
+) -> Result<()> {
 	let setup = Setup::new()?;
 	let mut stops = 0;
 	loop {
 		let mut source = source(&runtime())?;
+		if is_depth_first {
+			source = depth_first(source)?;
+		}
 		source.slow = true;
 		tokio::select! {
 			result = setup.run_with(&source, Duration::from_millis(20), "") => {
@@ -259,11 +294,11 @@ async fn a_run_stopped_again_and_again_gives_the_same_tiles() -> Result<()> {
 				break;
 			}
 			// Times without a pattern.
-			() = setup.after_a_save(stops * 37 % 50), if stops < STOPS => stops += 1,
+			() = setup.after_a_save(stops * 37 % 50), if stops < max_stops => stops += 1,
 		}
 		assert!(!setup.output().exists());
 	}
-	assert_eq!(stops, STOPS, "finished too early");
+	assert_eq!(stops, max_stops, "finished too early");
 	setup.assert_complete().await
 }
 
@@ -275,17 +310,27 @@ async fn child_process() -> Result<()> {
 	};
 	let output = PathBuf::from(dir).join("out.versatiles");
 	let mut source = source(&runtime())?;
+	if std::env::var_os("RESUME_TEST_DEPTH_FIRST").is_some() {
+		source = depth_first(source)?;
+	}
 	source.slow = true;
 	let (inputs, runtime) = (SourceInputs::default(), source.runtime.clone());
 	write_saving_every(Duration::from_millis(20), &source, &output, "", &inputs, runtime).await
 }
 
+#[rstest::rstest]
+#[case::whole_blocks(false)]
+#[case::depth_first(true)]
 #[tokio::test]
-async fn a_killed_process_is_continued() -> Result<()> {
+async fn a_killed_process_is_continued(#[case] is_depth_first: bool) -> Result<()> {
 	let setup = Setup::new()?;
 	let mut kills = 0;
 	loop {
-		let mut child = tokio::process::Command::new(std::env::current_exe()?)
+		let mut command = tokio::process::Command::new(std::env::current_exe()?);
+		if is_depth_first {
+			command.env("RESUME_TEST_DEPTH_FIRST", "1");
+		}
+		let mut child = command
 			.args(["--exact", "container::versatiles::resume::tests::child_process"])
 			.env("RESUME_TEST_DIR", setup.dir.path())
 			.stdout(Stdio::null())
@@ -431,16 +476,44 @@ async fn two_runs_cannot_share_an_output() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_source_that_has_to_be_read_depth_first_is_refused() -> Result<()> {
+async fn an_overview_that_does_not_know_the_plan_is_refused() -> Result<()> {
 	let setup = Setup::new()?;
-	let mut source = source(&runtime())?;
-	source
-		.metadata
-		.set_preferred_traversal(Traversal::new(TraversalOrder::DepthFirst, 16, 16)?);
+	let mut source = depth_first(source(&runtime())?)?;
+	source.keeps_blocks = false;
 	let error = setup.run(&source).await.unwrap_err();
 	assert!(format!("{error:#}").contains("overview"), "{error:#}");
 	assert!(!setup.work_dir().exists());
 	Ok(())
+}
+
+/// Only the blocks the source keeps differ from other operations, so the tests
+/// with real overviews are in `versatiles_pipeline`.
+#[tokio::test]
+async fn a_depth_first_source_is_continued_after_an_error() -> Result<()> {
+	let setup = Setup::new()?;
+	// One in each block of level 9, in the order they are read in.
+	for (x, y) in [(230, 240), (270, 240), (230, 280), (285, 280)] {
+		let mut source = depth_first(source(&runtime())?)?;
+		source.broken.insert(TileCoord::new(9, x, y)?);
+		let error = format!("{:#}", setup.run(&source).await.unwrap_err());
+		assert!(error.contains("the server is down"), "{error}");
+		assert!(setup.work_dir().join("overview/0/9-0-0").exists());
+	}
+	// Files a crash could have left, and more tiles than the journal lists.
+	std::fs::write(setup.work_dir().join("buffer/99"), "left over")?;
+	std::fs::write(setup.work_dir().join("overview/0/3-0-0"), "left over")?;
+	for entry in std::fs::read_dir(setup.work_dir().join("buffer"))? {
+		let path = entry?.path();
+		let mut bytes = std::fs::read(&path)?;
+		bytes.extend([7; 100]);
+		std::fs::write(&path, bytes)?;
+	}
+
+	let source = depth_first(source(&runtime())?)?;
+	setup.run(&source).await?;
+	let all = source.metadata.tile_pyramid().context("pyramid")?.count_tiles();
+	assert!(source.requested.load(Ordering::Relaxed) < all / 2);
+	setup.assert_complete().await
 }
 
 /// A crash can happen between any two parts of a save, and of the end.
@@ -496,5 +569,30 @@ async fn an_empty_source_gives_an_empty_container() -> Result<()> {
 	source.metadata.set_tile_pyramid(TilePyramid::new_empty());
 	setup.run(&source).await?;
 	assert_eq!(tiles(&setup.output()).await?.len(), 0);
+	Ok(())
+}
+
+/// The steps are the same in every run, and none is much work: the progress can
+/// be saved only between them.
+#[tokio::test]
+async fn depth_first_steps_are_small_and_always_the_same() -> Result<()> {
+	let source = depth_first(source(&runtime())?)?;
+	let work = Work::of(&source).await?;
+	for _ in 0..20 {
+		assert_eq!(Work::of(&source).await?.fingerprint(), work.fingerprint());
+	}
+	let Work::DepthFirst(steps) = work else {
+		bail!("the source is depth-first")
+	};
+	let mut count = 0;
+	for step in &steps {
+		println!("{step:?}");
+		if let TraversalTranslationStep::Push(boxes, _) | TraversalTranslationStep::Stream(boxes, _) = step {
+			let tiles: u64 = boxes.iter().map(TileBBox::count_tiles).sum();
+			assert!(tiles <= 1024, "{step:?}");
+			count += tiles;
+		}
+	}
+	assert_eq!(count, source.metadata.tile_pyramid().context("pyramid")?.count_tiles());
 	Ok(())
 }

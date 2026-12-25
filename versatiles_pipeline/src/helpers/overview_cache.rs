@@ -226,6 +226,34 @@ impl BlockCache {
 		*self.schedule.lock().expect("poisoned schedule lock") = Some(Arc::new(schedule));
 	}
 
+	/// Puts blocks from an earlier run where [`follow`](Self::follow) has left
+	/// room for them, as far as they are still needed.
+	pub async fn restore(&self, blocks: Vec<(TileCoord, ScaledBlock)>) {
+		for (key, block) in blocks {
+			if let Some((schedule, step)) = self.schedule()
+				&& let Some(need) = schedule.need(key)
+				&& need.until > step
+			{
+				self.reserve(key, block, Some(need.until)).await;
+			}
+		}
+	}
+
+	/// The blocks that the schedule needs in the current step or later. Without
+	/// a schedule, there are none.
+	pub fn scheduled_blocks(&self) -> Vec<(TileCoord, ScaledBlock)> {
+		if self.schedule().is_none() {
+			return Vec::new();
+		}
+		let pending = self.pending.lock().expect("poisoned pending lock");
+		pending
+			.blocks
+			.iter()
+			.filter(|(_, (_, until))| until.is_some())
+			.map(|(key, (block, _))| (*key, Arc::clone(block)))
+			.collect()
+	}
+
 	/// The schedule and its current step, unless there is none or it is
 	/// finished. Drops the blocks that were needed until here.
 	fn schedule(&self) -> Option<(Arc<Schedule>, u32)> {
@@ -679,7 +707,7 @@ mod tests {
 		let pyramid = TilePyramid::new_full_up_to(6);
 		let boxes = Traversal::new(TraversalOrder::PMTiles, 16, 16)?.traverse_pyramid(&pyramid)?;
 		let plan = ReadPlan::new(boxes.into_iter().map(|bbox| [bbox]));
-		cache.follow(Schedule::new(&plan, &pyramid, 6)?.0);
+		cache.follow(Schedule::new(&plan, &pyramid, 6, [])?.0);
 		Ok(())
 	}
 

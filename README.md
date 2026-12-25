@@ -343,7 +343,8 @@ versatiles convert --resume planet.vpl planet.versatiles
 - The pipeline, the options, the covered area and the VersaTiles version have to stay the same. Otherwise the run is refused; delete the directory to start over.
 - A source file that changed in the meantime is only a warning, at the start and again at the end: tiles saved before that come from the old version. This compares size and date, or what a server tells about the file, so a change is not always noticed.
 - It needs a local `.versatiles` output. For another format, convert that file afterwards.
-- Pipelines with `raster_overview` or `dem_overview` are refused for now.
+- Pipelines with `raster_overview` or `dem_overview` also save what these need for the lower zoom levels. That is only possible if nothing but operations that work tile by tile follow, such as `filter`, `meta_update` or `raster_flatten`. Otherwise, for example in a stack, the run is refused at the start: write the part with the overview to a file first.
+- If a pipeline builds the higher zoom levels of an overview but leaves them out (`raster_overview | filter level_max=8`), much is read between two saves, and lost when the run stops. A warning at the start tells how much. Write all levels and leave some out in a second conversion.
 - A plain `convert` to the same output is refused while saved progress exists.
 
 **Real-world examples:**

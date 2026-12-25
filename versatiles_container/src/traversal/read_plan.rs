@@ -9,6 +9,8 @@ use std::sync::{
 
 use versatiles_core::TileBBox;
 
+use super::KeptBlocks;
+
 /// What a consumer is going to request from a source, in order.
 ///
 /// [`traverse_all_tiles`](crate::TileSourceTraverseExt::traverse_all_tiles)
@@ -37,6 +39,7 @@ pub struct ReadPlan {
 	/// For each step, the index in `boxes` its boxes end at.
 	ends: Arc<[usize]>,
 	progress: ReadProgress,
+	kept_blocks: Option<Arc<KeptBlocks>>,
 }
 
 impl ReadPlan {
@@ -63,7 +66,23 @@ impl ReadPlan {
 			boxes: boxes.into(),
 			ends: ends.into(),
 			progress,
+			kept_blocks: None,
 		}
+	}
+
+	/// This plan, for a conversion that saves its progress: operations have to
+	/// register the blocks they keep between steps.
+	#[must_use]
+	pub fn with_kept_blocks(mut self, kept_blocks: Arc<KeptBlocks>) -> Self {
+		self.kept_blocks = Some(kept_blocks);
+		self
+	}
+
+	/// Where to register blocks that are kept between steps. `None` if the
+	/// conversion does not save its progress.
+	#[must_use]
+	pub fn kept_blocks(&self) -> Option<&KeptBlocks> {
+		self.kept_blocks.as_deref()
 	}
 
 	/// The plan for the source of an operation that answers a request for a box
@@ -88,7 +107,8 @@ impl ReadPlan {
 	where
 		S: IntoIterator<Item = TileBBox>,
 	{
-		let plan = Self::with_progress(steps, self.progress.clone());
+		let mut plan = Self::with_progress(steps, self.progress.clone());
+		plan.kept_blocks.clone_from(&self.kept_blocks);
 		assert_eq!(plan.ends.len(), self.ends.len(), "a derived plan needs the same steps");
 		plan
 	}

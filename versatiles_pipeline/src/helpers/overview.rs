@@ -23,6 +23,20 @@ use super::{
 /// Tile size assumed when a source declares none and none could be measured.
 const DEFAULT_TILE_SIZE: u32 = 512;
 
+/// More source tiles in one step than this are worth a warning if the progress is
+/// saved, which happens only between steps: as many as a block of a
+/// `.versatiles` container has.
+const MAX_UNSAVED_READS: u64 = 256 * 256;
+
+/// The most tiles that a step of `plan` reads, if that is too many to lose.
+fn unsaved_reads(plan: &ReadPlan) -> Option<u64> {
+	plan
+		.steps()
+		.map(|step| step.iter().map(TileBBox::count_tiles).sum())
+		.max()
+		.filter(|count| *count > MAX_UNSAVED_READS)
+}
+
 /// Scaling function type used to downscale tiles by a factor of 2.
 pub type ScaleDownFn = Arc<dyn Fn(&DynamicImage) -> Result<DynamicImage> + Send + Sync>;
 
@@ -161,7 +175,7 @@ pub struct OverviewCore {
 	/// reported as missing. That is what makes the operation answer the same
 	/// thing however the requests arrive — a tile server asking for one tile
 	/// out of nowhere gets the same bytes as a converter walking the pyramid.
-	pub cache: BlockCache,
+	pub cache: Arc<BlockCache>,
 	/// Which requests wait for which block the cache computes, so that a block
 	/// stops once all of them are cancelled, and only then (#265).
 	shared: SharedWork<TileCoord>,
@@ -249,7 +263,7 @@ impl OverviewCore {
 			|size| u32::from(size.size()),
 		);
 
-		let cache = BlockCache::new(level_base);
+		let cache = Arc::new(BlockCache::new(level_base));
 		let request_budget = parse_request_budget(std::env::var(REQUEST_BUDGET_ENV).ok().as_deref());
 
 		// A preference, not a requirement. Every zoom level here is built from
@@ -285,15 +299,31 @@ impl OverviewCore {
 	/// is going to be read from the source.
 	///
 	/// Starts with an empty cache, so that the source gets exactly the requests
-	/// it is told about.
+	/// it is told about. A conversion that is being continued starts with the
+	/// blocks it had when it was saved.
 	#[context("Failed to prepare the overview")]
 	pub async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
 		let pyramid = self
 			.metadata
 			.tile_pyramid()
 			.ok_or_else(|| anyhow::anyhow!("tile_pyramid not set on overview"))?;
-		let (schedule, source_plan) = Schedule::new(plan, &pyramid, self.level_base)?;
+		let saved = plan.kept_blocks().map_or_else(Vec::new, |kept_blocks| {
+			let cache = Arc::clone(&self.cache);
+			kept_blocks.register(move || cache.scheduled_blocks())
+		});
+		let present = saved.iter().map(|(key, _)| *key);
+		let (schedule, source_plan) = Schedule::new(plan, &pyramid, self.level_base, present)?;
 		self.cache.follow(schedule);
+		self.cache.restore(saved).await;
+		if plan.kept_blocks().is_some()
+			&& let Some(count) = unsaved_reads(&source_plan)
+		{
+			log::warn!(
+				"overview: up to {count} source tiles are read without saving the progress in between, because some levels \
+				 below the highest one are built but not written. To lose less when the conversion stops, write all levels \
+				 and leave some out in a second conversion"
+			);
+		}
 		self.source.prepare(&source_plan).await
 	}
 
@@ -774,6 +804,18 @@ impl std::fmt::Debug for OverviewCore {
 
 #[cfg(test)]
 mod tests {
+	#[test]
+	fn only_steps_that_are_too_long_to_lose_are_reported() -> Result<()> {
+		let block = TileBBox::from_min_and_size(9, 0, 0, 256, 256)?;
+		let more = TileBBox::from_min_and_size(9, 256, 0, 1, 1)?;
+		assert_eq!(unsaved_reads(&ReadPlan::new([vec![block], vec![more]])), None);
+		assert_eq!(
+			unsaved_reads(&ReadPlan::new([vec![more], vec![block, more]])),
+			Some(65537)
+		);
+		Ok(())
+	}
+
 	use anyhow::Result;
 	use versatiles_core::{GeoBBox, TileFormat, TilePyramid};
 	use versatiles_image::traits::DynamicImageTraitOperation;

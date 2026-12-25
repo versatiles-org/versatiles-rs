@@ -60,12 +60,19 @@ pub struct Schedule {
 
 impl Schedule {
 	/// Goes through `plan` for an overview that covers `pyramid` and is built
-	/// from `level_base`. Also returns the plan for its source.
-	pub fn new(plan: &ReadPlan, pyramid: &TilePyramid, level_base: u8) -> Result<(Self, ReadPlan)> {
+	/// from `level_base`, and has the blocks `present` already. Also returns the
+	/// plan for its source.
+	pub fn new(
+		plan: &ReadPlan,
+		pyramid: &TilePyramid,
+		level_base: u8,
+		present: impl IntoIterator<Item = TileCoord>,
+	) -> Result<(Self, ReadPlan)> {
+		let unused = Need { until: 0, once: false };
 		let mut walk = Walk {
 			pyramid,
 			level_base,
-			needs: HashMap::new(),
+			needs: present.into_iter().map(|key| (key, unused)).collect(),
 			step: 0,
 			reads: Vec::new(),
 		};
@@ -184,7 +191,7 @@ mod tests {
 		exported.set_level_max(*levels.end());
 		let boxes = Traversal::new(order, 16, 16)?.traverse_pyramid(&exported)?;
 		let plan = ReadPlan::new(boxes.into_iter().map(|bbox| [bbox]));
-		let (schedule, source) = Schedule::new(&plan, &pyramid, 6)?;
+		let (schedule, source) = Schedule::new(&plan, &pyramid, 6, [])?;
 		assert_eq!(source.steps().len(), plan.steps().len());
 		Ok((schedule, source.steps().map(<[TileBBox]>::to_vec).collect()))
 	}

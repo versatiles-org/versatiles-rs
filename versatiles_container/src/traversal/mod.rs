@@ -3,6 +3,7 @@
 //! `order`, `processing`, and `size` submodules, which collectively provide traversal
 //! control, ordering logic, processing strategies, and size calculations.
 
+mod kept_blocks;
 mod order;
 mod processing;
 mod progress_tracker;
@@ -11,6 +12,7 @@ mod size;
 mod traits;
 
 use anyhow::Result;
+pub use kept_blocks::{KeptBlock, KeptBlocks};
 pub use order::TraversalOrder;
 pub use processing::{TraversalTranslation, TraversalTranslationStep, translate_traversals, translation_between};
 pub use read_plan::{ReadPlan, ReadProgress};

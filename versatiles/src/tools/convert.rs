@@ -266,8 +266,9 @@ pub struct Subcommand {
 	/// save the progress about every minute, and continue from there
 	///
 	/// The same command starts a conversion and continues it after a crash, a
-	/// reboot or an error. Only for a local *.versatiles output, and not yet for
-	/// pipelines with an overview. The progress is kept in ".<output>.resume"
+	/// reboot or an error. Only for a local *.versatiles output, and not if a
+	/// stack or an operation that reads neighbouring tiles follows an overview
+	/// in the pipeline. The progress is kept in ".<output>.resume"
 	/// beside the output, and removed once the output is complete.
 	#[arg(long, display_order = 4, verbatim_doc_comment)]
 	resume: bool,

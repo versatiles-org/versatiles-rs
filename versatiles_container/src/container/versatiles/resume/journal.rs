@@ -25,6 +25,8 @@ pub struct Journal {
 	pub blocks: BlockIndex,
 	/// The tiles of the next step that are written already.
 	pub partial: Option<PartialBlock>,
+	/// The other files that are needed, with their valid lengths.
+	pub files: Vec<(String, u64)>,
 }
 
 /// A block of which some tiles are written.
@@ -61,6 +63,12 @@ impl Journal {
 		} else {
 			writer.write_u8(0)?;
 		}
+		writer.write_u64(u64::try_from(self.files.len())?)?;
+		for (name, length) in &self.files {
+			writer.write_u64(u64::try_from(name.len())?)?;
+			writer.write_string(name)?;
+			writer.write_u64(*length)?;
+		}
 		let mut bytes = writer.into_blob().into_vec();
 		let checksum = fingerprint(&bytes);
 		bytes.extend(checksum.to_be_bytes());
@@ -96,11 +104,17 @@ impl Journal {
 		} else {
 			None
 		};
+		let mut files = Vec::new();
+		for _ in 0..reader.read_u64()? {
+			let length = reader.read_u64()?;
+			files.push((reader.read_string(length)?, reader.read_u64()?));
+		}
 		Ok(Self {
 			steps,
 			output_length,
 			blocks,
 			partial,
+			files,
 		})
 	}
 }
@@ -108,9 +122,32 @@ impl Journal {
 /// FNV-1a. Unlike the hashes of the standard library, it is the same in every
 /// build, so that another build of the same version can continue.
 pub fn fingerprint(bytes: &[u8]) -> u64 {
-	bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-		(hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
-	})
+	Fingerprint::default().add(bytes).0
+}
+
+/// [`fingerprint`] of what is written to it, for text that would be too long to
+/// keep.
+pub struct Fingerprint(pub u64);
+
+impl Default for Fingerprint {
+	fn default() -> Self {
+		Self(0xcbf2_9ce4_8422_2325)
+	}
+}
+
+impl Fingerprint {
+	fn add(self, bytes: &[u8]) -> Self {
+		Self(bytes.iter().fold(self.0, |hash, byte| {
+			(hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+		}))
+	}
+}
+
+impl std::fmt::Write for Fingerprint {
+	fn write_str(&mut self, text: &str) -> std::fmt::Result {
+		self.0 = Self(self.0).add(text.as_bytes()).0;
+		Ok(())
+	}
 }
 
 #[cfg(test)]
@@ -133,6 +170,7 @@ mod tests {
 				offset: 1150,
 				tiles: vec![(TileCoord::new(9, 1, 2)?, ByteRange::new(0, 50))],
 			}),
+			files: vec![("buffer/7".to_string(), 99)],
 		})
 	}
 
@@ -141,6 +179,7 @@ mod tests {
 		let mut journal = journal()?;
 		assert_eq!(Journal::decode(&journal.encode()?)?, journal);
 		journal.partial = None;
+		journal.files = Vec::new();
 		journal.blocks = BlockIndex::new_empty();
 		assert_eq!(Journal::decode(&journal.encode()?)?, journal);
 		Ok(())

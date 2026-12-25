@@ -155,8 +155,9 @@ disk, run it again:
 await convert('planet.vpl', 'planet.versatiles', { resume: true });
 ```
 
-It needs a local `.versatiles` output, and refuses pipelines with `raster_overview` or
-`dem_overview`. `TileSource.convertTo()` does not support it. The rules are those of the CLI's
+It needs a local `.versatiles` output, and refuses pipelines in which a stack or an operation that
+reads neighbouring tiles (such as `dem_hillshade`) follows a `raster_overview` or `dem_overview`.
+`TileSource.convertTo()` does not support it. The rules are those of the CLI's
 [`--resume`](https://github.com/versatiles-org/versatiles-rs#resuming-a-long-conversion).
 
 #### Writer options

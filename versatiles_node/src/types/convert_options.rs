@@ -148,7 +148,8 @@ pub struct ConvertOptions {
 	/// the output is complete.
 	///
 	/// Only `convert()` supports it, only for a local `.versatiles` output, and
-	/// not yet for pipelines with an overview; anything else is an error.
+	/// not if a stack or an operation that reads neighbouring tiles follows an
+	/// overview in the pipeline; anything else is an error.
 	/// `TileSource.convertTo()` does not, since it cannot tell whether the source
 	/// is still the same one.
 	///

@@ -325,6 +325,26 @@ async fn e2e_convert_resume_writes_a_complete_container() {
 	assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 1);
 }
 
+#[tokio::test]
+async fn e2e_convert_resume_supports_overviews() {
+	let (temp_dir, output) = get_temp_output("resumed.versatiles");
+	let vpl = temp_dir.path().join("overview.vpl");
+	std::fs::write(
+		&vpl,
+		"from_debug format=png | filter level_min=5 level_max=5 | raster_overview",
+	)
+	.unwrap();
+	let vpl = vpl.to_str().unwrap();
+	versatiles_run(&format!("convert --resume {vpl} {}", output.to_str().unwrap()));
+
+	let normal = temp_dir.path().join("normal.versatiles");
+	versatiles_run(&format!("convert {vpl} {}", normal.to_str().unwrap()));
+	let (tiles, expected) = (all_tiles(&output).await, all_tiles(&normal).await);
+	assert_eq!(expected.len(), 1365);
+	assert!(tiles == expected, "the tiles differ");
+	assert_eq!(std::fs::read_dir(temp_dir.path()).unwrap().count(), 3);
+}
+
 #[test]
 fn e2e_convert_resume_refuses_what_it_cannot_do() {
 	let input = get_testdata("berlin.mbtiles");
@@ -334,7 +354,11 @@ fn e2e_convert_resume_refuses_what_it_cannot_do() {
 	assert_contains!(&result.stderr, "only a local .versatiles file");
 
 	let vpl = temp_dir.path().join("overview.vpl");
-	std::fs::write(&vpl, "from_debug format=png | filter level_max=3 | raster_overview").unwrap();
+	std::fs::write(
+		&vpl,
+		"from_stacked_raster [ from_debug format=png | filter level_max=3 | raster_overview ]",
+	)
+	.unwrap();
 	let output = temp_dir.path().join("out.versatiles");
 	let result = versatiles_output(&format!(
 		"convert --resume {} {}",
