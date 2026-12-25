@@ -58,6 +58,7 @@ use std::fmt::Debug;
 use anyhow::Result;
 use async_trait::async_trait;
 
+use super::FileVersion;
 use crate::{Blob, ByteRange};
 
 /// Type alias for a boxed dynamic implementation of the `DataReaderTrait`.
@@ -117,5 +118,16 @@ pub trait DataReaderTrait: Debug + Send + Sync {
 	/// `None` for a local file or data in memory.
 	fn url(&self) -> Option<&reqwest::Url> {
 		None
+	}
+
+	/// Asks the server which version of the file it has now, to compare with
+	/// [`FileVersion::change_to`].
+	///
+	/// `None` where there is no server to ask: a local file or data in memory.
+	///
+	/// # Errors
+	/// Returns an error if the server cannot be asked or refuses to answer.
+	async fn file_version(&self) -> Result<Option<FileVersion>> {
+		Ok(None)
 	}
 }

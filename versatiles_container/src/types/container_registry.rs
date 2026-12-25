@@ -263,6 +263,7 @@ impl ContainerRegistry {
 				if !path.exists() {
 					bail!("path '{path:?}' does not exist")
 				}
+				runtime.note_input_path(&path);
 
 				if path.is_dir() {
 					return Ok(DirectoryReader::open(&path, runtime)

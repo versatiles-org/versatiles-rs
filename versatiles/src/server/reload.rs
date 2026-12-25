@@ -1,8 +1,12 @@
-use std::sync::{Arc, Mutex};
+use std::{
+	collections::HashMap,
+	sync::{Arc, Mutex},
+};
 
 use anyhow::{Context, Result, bail};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
+use futures::future::join_all;
 use versatiles_container::TilesRuntime;
 
 use super::sources::{ServerTileSource, StaticSource};
@@ -123,6 +127,8 @@ impl ReloadHandle {
 	async fn apply_tile_source_diff(&self, new_configs: &[TileSourceConfig]) {
 		let old_configs = self.current_tile_configs.lock().unwrap().clone();
 
+		let mut unchanged = self.unchanged_sources(&old_configs, new_configs).await;
+
 		// What the server holds once this reload is through. Not simply
 		// `new_configs`: a source that failed to open is left out, so that the
 		// next reload sees it as still to do and tries again.
@@ -135,22 +141,10 @@ impl ReloadHandle {
 				continue;
 			};
 
-			// A source whose config changed in its aliases only keeps running.
-			let running = old_configs
-				.iter()
-				.any(|old| same_source(old, new))
-				.then(|| self.tile_sources.get(&new_name).map(|entry| Arc::clone(entry.value())))
-				.flatten()
-				.filter(|source| source.id == new_name);
-
-			let source = if let Some(source) = running {
+			let source = if let Some(source) = unchanged.remove(&new_name) {
 				source
 			} else {
-				let opened = match self.runtime.reader(new.src.clone()).await {
-					Ok(reader) => ServerTileSource::from(reader, &new_name),
-					Err(e) => Err(e.context("opening the source")),
-				};
-				match opened {
+				match ServerTileSource::open(new.src.clone(), &new_name, &self.runtime).await {
 					Ok(source) => {
 						let source = Arc::new(source);
 						let replaced = self
@@ -215,6 +209,36 @@ impl ReloadHandle {
 		}
 
 		*self.current_tile_configs.lock().unwrap() = applied_configs;
+	}
+
+	/// The running sources that stay as they are, by name: their config opens
+	/// the same source, at most with other aliases, and none of their files was
+	/// replaced since (#360).
+	async fn unchanged_sources(
+		&self,
+		old_configs: &[TileSourceConfig],
+		new_configs: &[TileSourceConfig],
+	) -> HashMap<String, Arc<ServerTileSource>> {
+		let running = new_configs
+			.iter()
+			.filter(|new| old_configs.iter().any(|old| same_source(old, new)))
+			.filter_map(|new| {
+				let name = config_name(new)?;
+				let source = Arc::clone(self.tile_sources.get(&name)?.value());
+				(source.id == name).then_some((name, source))
+			});
+
+		// All at once, since each may have to ask a server.
+		let checked = join_all(running.map(|(name, source)| async move {
+			let changes = source.changed_inputs(&self.runtime).await;
+			if changes.is_empty() {
+				return Some((name, source));
+			}
+			log::info!("reload: opening tile source '{name}' again: {}", changes.join(", "));
+			None
+		}))
+		.await;
+		checked.into_iter().flatten().collect()
 	}
 
 	/// Builds what is new or changed, and swaps the whole list in at once.
@@ -364,9 +388,10 @@ mod tests {
 	use std::path::{Path, PathBuf};
 
 	use versatiles_container::{DataLocation, DataSource};
+	use versatiles_core::TileJSON;
 
 	use super::*;
-	use crate::server::Url;
+	use crate::server::{Url, sources::TileResponse};
 
 	/// A handle wired to `path`, holding nothing yet.
 	fn handle(config_path: PathBuf) -> ReloadHandle {
@@ -376,7 +401,7 @@ mod tests {
 			static_sources: Arc::new(ArcSwap::from_pointee(Vec::new())),
 			current_tile_configs: Arc::new(Mutex::new(Vec::new())),
 			mounted_static: Arc::new(Mutex::new(Vec::new())),
-			runtime: TilesRuntime::new_silent(),
+			runtime: crate::runtime::create_test_runtime(),
 		}
 	}
 
@@ -453,6 +478,127 @@ mod tests {
 		)];
 		handle.apply_tile_source_diff(&renamed).await;
 		assert_eq!(loaded_names(&handle), ["osm", "osm-vector"]);
+	}
+
+	/// Writes a container with the tiles of `vpl`, replacing `path` the way
+	/// `versatiles convert` does.
+	async fn write_container(path: &Path, vpl: &str) {
+		let runtime = crate::runtime::create_test_runtime();
+		let reader = runtime.reader_from_str(&format!("[,vpl]({vpl})")).await.unwrap();
+		runtime.write_to_path(reader, path).await.unwrap();
+	}
+
+	const SMALL: &str = "from_debug format=png | filter level_max=1";
+	const LARGE: &str = "from_debug format=png | filter level_max=2";
+
+	/// The highest zoom level of the source called `t`.
+	async fn max_level(handle: &ReloadHandle) -> u8 {
+		let response = served(handle, "t")
+			.get_data(&Url::new("tiles.json".to_owned()))
+			.await
+			.unwrap();
+		let TileResponse::Data(response) = response else {
+			panic!("no tiles.json")
+		};
+		let json = TileJSON::try_from(&response.blob).unwrap();
+		json.zoom_max().unwrap()
+	}
+
+	/// Replacing the file under a running server and sending SIGHUP used to do
+	/// nothing, since the path in the config is the same (#360).
+	#[rstest::rstest]
+	#[case::versatiles("t.versatiles")]
+	#[case::pmtiles("t.pmtiles")]
+	#[case::mbtiles("t.mbtiles")]
+	#[case::tar("t.tar")]
+	#[tokio::test]
+	async fn a_replaced_container_is_opened_again(#[case] file: &str) {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join(file);
+		write_container(&path, SMALL).await;
+		let config = [tile_config(Some("t"), path.to_str().unwrap())];
+		let handle = handle(PathBuf::from("unused"));
+		handle.apply_tile_source_diff(&config).await;
+		let first = served(&handle, "t");
+
+		handle.apply_tile_source_diff(&config).await;
+		assert!(Arc::ptr_eq(&first, &served(&handle, "t")), "nothing was replaced");
+
+		write_container(&path, LARGE).await;
+		assert_eq!(max_level(&handle).await, 1);
+		handle.apply_tile_source_diff(&config).await;
+		assert_eq!(max_level(&handle).await, 2);
+
+		// The new file is the one compared from now on.
+		let second = served(&handle, "t");
+		handle.apply_tile_source_diff(&config).await;
+		assert!(Arc::ptr_eq(&second, &served(&handle, "t")));
+	}
+
+	/// A pipeline depends on its VPL file, and on every file in it.
+	#[tokio::test]
+	async fn a_pipeline_is_opened_again_when_one_of_its_files_is_replaced() {
+		let dir = tempfile::tempdir().unwrap();
+		write_container(&dir.path().join("a.versatiles"), SMALL).await;
+		write_container(&dir.path().join("b.versatiles"), LARGE).await;
+		std::fs::write(dir.path().join("inner.vpl"), "from_container filename='a.versatiles'").unwrap();
+		let vpl = dir.path().join("t.vpl");
+		std::fs::write(
+			&vpl,
+			"from_container filename='inner.vpl' | meta_update tilejson_update_file='meta.json'",
+		)
+		.unwrap();
+		let meta = dir.path().join("meta.json");
+		std::fs::write(&meta, r#"{"name":"one"}"#).unwrap();
+
+		let config = [tile_config(Some("t"), vpl.to_str().unwrap())];
+		let handle = handle(PathBuf::from("unused"));
+		handle.apply_tile_source_diff(&config).await;
+		let first = served(&handle, "t");
+		handle.apply_tile_source_diff(&config).await;
+		assert!(Arc::ptr_eq(&first, &served(&handle, "t")));
+
+		// The container inside the pipeline inside the pipeline.
+		write_container(&dir.path().join("a.versatiles"), LARGE).await;
+		handle.apply_tile_source_diff(&config).await;
+		assert_eq!(max_level(&handle).await, 2);
+
+		// A file an operation reads by itself.
+		let before = served(&handle, "t");
+		std::fs::write(&meta, r#"{"name":"another"}"#).unwrap();
+		handle.apply_tile_source_diff(&config).await;
+		assert!(!Arc::ptr_eq(&before, &served(&handle, "t")));
+
+		// The VPL file itself.
+		std::fs::write(&vpl, "from_container filename='b.versatiles' | filter level_max=0").unwrap();
+		handle.apply_tile_source_diff(&config).await;
+		assert_eq!(max_level(&handle).await, 0);
+	}
+
+	/// While an upload is running or after a deletion, the old source is still
+	/// better than none, and the next reload finds the finished file.
+	#[tokio::test]
+	async fn a_broken_or_missing_file_keeps_the_running_source() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("t.versatiles");
+		write_container(&path, SMALL).await;
+		let config = [tile_config(Some("t"), path.to_str().unwrap())];
+		let handle = handle(PathBuf::from("unused"));
+		handle.apply_tile_source_diff(&config).await;
+		let first = served(&handle, "t");
+
+		std::fs::remove_file(&path).unwrap();
+		handle.apply_tile_source_diff(&config).await;
+		assert!(Arc::ptr_eq(&first, &served(&handle, "t")));
+
+		std::fs::write(&path, "half a file").unwrap();
+		handle.apply_tile_source_diff(&config).await;
+		assert!(Arc::ptr_eq(&first, &served(&handle, "t")));
+
+		std::fs::remove_file(&path).unwrap();
+		write_container(&path, LARGE).await;
+		handle.apply_tile_source_diff(&config).await;
+		assert_eq!(max_level(&handle).await, 2);
 	}
 
 	/// Aliases are names only: changing them must not reopen the source.

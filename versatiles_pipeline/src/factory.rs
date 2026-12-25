@@ -642,7 +642,12 @@ impl PipelineFactory {
 	/// never read this machine's files into the tiles it makes.
 	#[context("Failed to resolve location '{location:?}' against base dir")]
 	pub fn resolve_location(&self, location: &DataLocation) -> Result<DataLocation> {
-		location.resolved(&self.dir)
+		let location = location.resolved(&self.dir)?;
+		// Every file an operation reads passes here before it is opened.
+		if let DataLocation::Path(path) = &location {
+			self.runtime.note_input_path(path);
+		}
+		Ok(location)
 	}
 
 	/// Resolves a path to a file that has to be local — a GDAL input, an SSH

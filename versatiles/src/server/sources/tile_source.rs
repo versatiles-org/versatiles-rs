@@ -1,7 +1,7 @@
-use std::fmt::Debug;
+use std::{fmt::Debug, sync::Arc};
 
-use anyhow::{Result, bail, ensure};
-use versatiles_container::{SharedTileSource, TileSource};
+use anyhow::{Context, Result, bail, ensure};
+use versatiles_container::{DataSource, SharedTileSource, SourceInputs, TileSource, TilesRuntime};
 use versatiles_core::{Blob, CancelToken, TileCompression, TileCoord, TileType};
 use versatiles_derive::context;
 
@@ -16,6 +16,9 @@ pub struct ServerTileSource {
 	pub tile_mime: String,
 	pub compression: TileCompression,
 	tile_type: TileType,
+	/// The files it was opened from. `None` for a source that was handed over
+	/// open, which the server cannot open again.
+	inputs: Option<Arc<SourceInputs>>,
 }
 
 impl ServerTileSource {
@@ -84,7 +87,26 @@ impl ServerTileSource {
 			tile_mime,
 			compression,
 			tile_type,
+			inputs: None,
 		})
+	}
+
+	/// Opens `src` to be served under `id`, and keeps track of its files.
+	pub async fn open(src: DataSource, id: &str, runtime: &TilesRuntime) -> Result<ServerTileSource> {
+		let (runtime, inputs) = runtime.with_inputs();
+		let reader = runtime.reader(src).await.context("opening the source")?;
+		Ok(ServerTileSource {
+			inputs: Some(inputs),
+			..Self::from(reader, id)?
+		})
+	}
+
+	/// Which of its files were replaced since it was opened, for the log.
+	pub async fn changed_inputs(&self, runtime: &TilesRuntime) -> Vec<String> {
+		match &self.inputs {
+			Some(inputs) => inputs.changes(runtime).await,
+			None => Vec::new(),
+		}
 	}
 
 	/// A human-readable description of where these tiles come from, e.g.

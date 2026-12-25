@@ -705,13 +705,25 @@ versatiles help config
 When started with `-c`, the server reloads its configuration without downtime on `SIGHUP`:
 
 ```sh
-# Reload after editing production.yaml
+# Reload after editing production.yaml or replacing a container
 kill -HUP $(pidof versatiles)
 ```
 
-Tile sources are updated incrementally: an unchanged source is left alone, and a changed one is opened first and then swapped in, so it stays available throughout. If a source cannot be opened, the previous one keeps serving, the error is logged, and the next reload tries again. Static sources are handled the same way, and the new list is swapped in at once; where several static sources share a URL prefix and one of them cannot be built, none of the old ones is kept for it, because the prefix does not say which one it replaces. In-flight requests always complete against the version they started with.
+Tile sources are updated incrementally: an unchanged source is left alone, and one whose config or files changed is opened first and then swapped in, so it stays available throughout. If a source cannot be opened, the previous one keeps serving, the error is logged, and the next reload tries again. Static sources are handled the same way, and the new list is swapped in at once; where several static sources share a URL prefix and one of them cannot be built, none of the old ones is kept for it, because the prefix does not say which one it replaces. In-flight requests always complete against the version they started with.
 
 Tile and static sources given on the command line stay, and so do the command line's settings: a reload applies them on top of the file again, as the start did. Of the settings, only `follow_symlinks` takes effect on a reload; the others need a restart. A config that names two tile sources for the same URL is refused as a whole: the error is logged and the server keeps running as it is.
+
+**Replacing a container:**
+
+A running server doesn't notice a replaced container by itself. To put a new version into service without a restart or failed requests:
+
+1. Upload the new file under another name, next to the old one.
+2. Rename it to the name of the old one (`mv new.versatiles tiles.versatiles`). Never overwrite the old file in place: the server is still reading it and would send wrong bytes as tiles. `versatiles convert` writes a local file this way already.
+3. Send `SIGHUP`. The server opens the new file, swaps it in, and closes the old one.
+
+This includes the VPL file of a pipeline and the files it names. A file that is only referred to by another one, such as the images of a GDAL `.vrt`, isn't checked, and neither are static sources; restart the server for those. A directory of tiles is opened again on every reload.
+
+A container on an HTTP(S) server can't be kept open, so requests fail between its replacement and the reload. To avoid that, give each version its own URL, and change the config before the reload.
 
 **Graceful shutdown:**
 

@@ -26,7 +26,10 @@ use reqwest::Url;
 use russh_sftp::{client::error::Error as SftpError, protocol::StatusCode};
 use tokio::sync::{Mutex, Notify, Semaphore};
 
-use super::sftp_utils::{self, RawSftp, SshHandle};
+use super::{
+	FileVersion,
+	sftp_utils::{self, RawSftp, SshHandle},
+};
 use crate::{Blob, ByteRange};
 
 /// How many read requests one range keeps in flight at most. Only a range
@@ -306,6 +309,30 @@ impl Connection {
 		// but if they did, this is an error rather than two files sharing an id.
 		inner.next_file_id = id.checked_add(1).context("SFTP file ids are exhausted")?;
 		Ok((id, size))
+	}
+
+	/// The version of the file that is at `path` now, whichever file an open
+	/// handle still reads.
+	///
+	/// # Errors
+	/// Returns an error if the connection is not established, or if the remote
+	/// file cannot be stat'ed.
+	pub async fn file_version(&self, path: &str) -> Result<FileVersion> {
+		let sftp = {
+			let inner = self.inner.lock().await;
+			let live = inner.live.as_ref();
+			Arc::clone(&live.ok_or_else(|| anyhow!("SFTP connection is not established"))?.sftp)
+		};
+		let attrs = sftp
+			.stat(path.to_owned())
+			.await
+			.with_context(|| format!("failed to stat remote file {path:?}"))?
+			.attrs;
+		Ok(FileVersion {
+			size: attrs.size,
+			etag: None,
+			last_modified: attrs.mtime.map(|seconds| seconds.to_string()),
+		})
 	}
 
 	/// Drop a file handle once its source is gone. Best-effort.

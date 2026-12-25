@@ -8,7 +8,9 @@ use anyhow::{Result, bail};
 use versatiles_core::{Stage, StageStats};
 
 use super::{EventBus, RuntimeBuilder, RuntimeInner};
-use crate::{BuildTrace, CacheType, DataLocation, DataSource, ProgressHandle, SharedTileSource, TileSourceMetadata};
+use crate::{
+	BuildTrace, CacheType, DataLocation, DataSource, ProgressHandle, SharedTileSource, SourceInputs, TileSourceMetadata,
+};
 
 /// Immutable runtime configuration and services for tile processing operations
 ///
@@ -23,6 +25,8 @@ use crate::{BuildTrace, CacheType, DataLocation, DataSource, ProgressHandle, Sha
 #[derive(Clone)]
 pub struct TilesRuntime {
 	pub(crate) inner: Arc<RuntimeInner>,
+	/// Where the files opened with this handle are noted, if anyone asked.
+	pub(crate) inputs: Option<Arc<SourceInputs>>,
 }
 
 /// Reports the settings a reader's behaviour actually depends on, and nothing
@@ -72,6 +76,34 @@ impl TilesRuntime {
 	#[must_use]
 	pub fn builder() -> RuntimeBuilder {
 		RuntimeBuilder::default()
+	}
+
+	/// This runtime, but noting every file opened with it.
+	///
+	/// For one source: open it with the returned runtime, and the returned
+	/// [`SourceInputs`] tells later whether its files were replaced. Everything
+	/// else is shared with this runtime.
+	#[must_use]
+	pub fn with_inputs(&self) -> (Self, Arc<SourceInputs>) {
+		let inputs = Arc::new(SourceInputs::default());
+		let runtime = Self {
+			inner: Arc::clone(&self.inner),
+			inputs: Some(Arc::clone(&inputs)),
+		};
+		(runtime, inputs)
+	}
+
+	pub(crate) fn inputs(&self) -> Option<&SourceInputs> {
+		self.inputs.as_deref()
+	}
+
+	/// Notes a local file that is about to be opened, if this runtime is one
+	/// of [`with_inputs`](Self::with_inputs). Containers and URLs are noted by
+	/// themselves; this is for files an operation opens on its own.
+	pub fn note_input_path(&self, path: &Path) {
+		if let Some(inputs) = self.inputs() {
+			inputs.note_path(path);
+		}
 	}
 
 	/// Get the cache type configuration

@@ -49,7 +49,7 @@ use tokio::{
 };
 
 use super::{
-	DataReaderTrait, MissingHttpPassword, http_credentials,
+	DataReaderTrait, FileVersion, MissingHttpPassword, http_credentials,
 	network_reader::{NetworkReader, RETRIES_BEFORE_SPLIT, RequestLimit, SmallerRangeWontHelp},
 	retry::env_u64,
 };
@@ -151,58 +151,6 @@ fn verify_content_range(response: &reqwest::Response, range: &ByteRange) -> Resu
 	}
 
 	Ok(())
-}
-
-/// What a server tells about the version of the file it sends a range of.
-///
-/// Two ranges may only be put together if they come from the same version. A
-/// container whose file was replaced would otherwise be read with the index of
-/// the old file and the tiles of the new one, which gives arbitrary bytes and
-/// no error (#360).
-#[derive(Clone, Debug)]
-struct FileVersion {
-	size: Option<u64>,
-	etag: Option<String>,
-	last_modified: Option<String>,
-}
-
-impl FileVersion {
-	fn of(response: &reqwest::Response) -> Self {
-		let header = |name: &str| Some(response.headers().get(name)?.to_str().ok()?.trim().to_owned());
-		Self {
-			size: header("content-range").and_then(|value| value.rsplit_once('/')?.1.parse().ok()),
-			// Whether the tag is a weak one may differ between a server and a
-			// cache in front of it; the tag itself does not.
-			etag: header("etag").map(|tag| tag.strip_prefix("W/").unwrap_or(&tag).to_owned()),
-			last_modified: header("last-modified"),
-		}
-	}
-
-	/// How `later` shows that the file was replaced, if it does.
-	///
-	/// Only what both responses carry is compared. An `ETag` alone does not
-	/// count if size and `Last-Modified` stayed the same: several servers behind
-	/// one address can each have their own tag for the same file.
-	fn change_to(&self, later: &Self) -> Option<String> {
-		fn differ<T: PartialEq + fmt::Display>(name: &str, a: Option<&T>, b: Option<&T>) -> Option<String> {
-			let (a, b) = (a?, b?);
-			(a != b).then(|| format!("{name} was {a} and is now {b}"))
-		}
-
-		differ("its size", self.size.as_ref(), later.size.as_ref()).or_else(|| {
-			let modified = differ(
-				"'Last-Modified'",
-				self.last_modified.as_ref(),
-				later.last_modified.as_ref(),
-			);
-			let same_date = modified.is_none() && self.last_modified.is_some() && later.last_modified.is_some();
-			let same_tag = self.etag.is_some() && self.etag == later.etag;
-			if same_date || same_tag {
-				return None;
-			}
-			differ("'ETag'", self.etag.as_ref(), later.etag.as_ref()).or(modified)
-		})
-	}
 }
 
 /// Maximum number of HTTP requests allowed in flight, shared across all
@@ -542,7 +490,7 @@ impl DataReaderHttp {
 	///
 	/// Marked, since each half would come from the new version too.
 	fn check_version(&self, response: &reqwest::Response, range: &ByteRange) -> Result<()> {
-		let version = FileVersion::of(response);
+		let version = FileVersion::of_response(response);
 		// Compared before the range itself is verified: a file that became
 		// shorter fails there as well, with a message that hides the cause.
 		if let Some(change) = self.version.get().and_then(|first| first.change_to(&version)) {
@@ -817,6 +765,24 @@ impl DataReaderTrait for DataReaderHttp {
 
 	fn url(&self) -> Option<&Url> {
 		Some(&self.given_url)
+	}
+
+	/// Asks for the first byte, once: a server that does not answer is not
+	/// worth the retries a read gets.
+	async fn file_version(&self) -> Result<Option<FileVersion>> {
+		let _permit = self.permit().await;
+		let request = self.client.get(self.url.clone()).header("range", "bytes=0-0");
+		let response = self.apply_auth(request).send().await?;
+		let status = response.status();
+		if !status.is_success() {
+			bail!("could not read from '{}': server returned {status}", self.url);
+		}
+		let version = FileVersion::of_response(&response);
+		// What is read from here on has to be of the version reported here.
+		if status == StatusCode::PARTIAL_CONTENT {
+			self.version.get_or_init(|| version.clone());
+		}
+		Ok(Some(version))
 	}
 }
 
@@ -1198,35 +1164,6 @@ mod body_limit_tests {
 		assert!(!retries.after_server_error(32));
 	}
 
-	fn version(size: u64, etag: &str, last_modified: &str) -> FileVersion {
-		let header = |value: &str| (!value.is_empty()).then(|| value.to_owned());
-		FileVersion {
-			size: Some(size),
-			etag: header(etag),
-			last_modified: header(last_modified),
-		}
-	}
-
-	#[rstest::rstest]
-	#[case::nothing_changed((9, "a", "Mon"), (9, "a", "Mon"), None)]
-	#[case::size((9, "a", "Mon"), (8, "a", "Mon"), Some("its size was 9 and is now 8"))]
-	#[case::etag((9, "a", ""), (9, "b", ""), Some("'ETag' was a and is now b"))]
-	#[case::date((9, "", "Mon"), (9, "", "Tue"), Some("'Last-Modified' was Mon and is now Tue"))]
-	#[case::etag_and_date((9, "a", "Mon"), (9, "b", "Tue"), Some("'ETag' was a and is now b"))]
-	#[case::two_servers_with_their_own_tags((9, "a", "Mon"), (9, "b", "Mon"), None)]
-	#[case::two_servers_with_their_own_dates((9, "a", "Mon"), (9, "a", "Tue"), None)]
-	#[case::a_header_is_missing((9, "a", "Mon"), (9, "", ""), None)]
-	#[case::no_headers((9, "", ""), (9, "", ""), None)]
-	fn a_replaced_file_is_recognised(
-		#[case] first: (u64, &str, &str),
-		#[case] later: (u64, &str, &str),
-		#[case] change: Option<&str>,
-	) {
-		let first = version(first.0, first.1, first.2);
-		let later = version(later.0, later.1, later.2);
-		assert_eq!(first.change_to(&later).as_deref(), change);
-	}
-
 	/// Serves these bodies one after the other, each as bytes 0-9 of a file
 	/// with the given size and headers. Counts the requests.
 	async fn serve_versions(versions: Vec<(u64, &'static str)>) -> (Url, Arc<std::sync::atomic::AtomicUsize>) {
@@ -1275,6 +1212,33 @@ mod body_limit_tests {
 		let reader = DataReaderHttp::try_from(&url).unwrap();
 		reader.read_range(&range).await.unwrap();
 		reader.read_range(&range).await.unwrap();
+	}
+
+	/// The version a reader reports is the one its reads have to be of, so a
+	/// file replaced between the two is noticed.
+	#[tokio::test]
+	async fn the_reported_version_is_the_one_that_is_read() {
+		let (url, _) = serve_versions(vec![(100, ""), (120, "")]).await;
+		let reader = DataReaderHttp::try_from(&url).unwrap();
+		let first = reader.file_version().await.unwrap().unwrap();
+		assert!(reader.read_range(&ByteRange::new(0, 10)).await.is_err());
+
+		let later = reader.file_version().await.unwrap().unwrap();
+		assert_eq!(
+			first.change_to(&later).as_deref(),
+			Some("its size was 100 and is now 120")
+		);
+	}
+
+	/// Servers that ignore `Range` still tell the version of a small file.
+	#[tokio::test]
+	async fn the_version_is_known_without_range_support() {
+		let url = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc".to_vec()).await;
+		let version = DataReaderHttp::try_from(&url).unwrap().file_version().await;
+		assert_eq!(version.unwrap().unwrap().size, Some(3));
+
+		let url = serve_once(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec()).await;
+		assert!(DataReaderHttp::try_from(&url).unwrap().file_version().await.is_err());
 	}
 
 	/// A cache may turn a strong tag into a weak one.

@@ -234,11 +234,8 @@ impl TileServer {
 			tile_config.src,
 		);
 
-		let reader = self.runtime.reader(tile_config.src.clone()).await?;
-
-		self
-			.add_tile_source_with_aliases(name, &tile_config.aliases, reader)
-			.await
+		let source = sources::ServerTileSource::open(tile_config.src.clone(), &name, &self.runtime).await?;
+		self.mount_tile_source(source, &tile_config.aliases)
 	}
 
 	/// Add a tile source dynamically while server is running.
@@ -268,13 +265,18 @@ impl TileServer {
 		log::debug!("add source: id='{name}', aliases={aliases:?}, source={reader:?}");
 
 		// Create ServerTileSource (validates and wraps reader)
-		let source = sources::ServerTileSource::from(reader, &name)?;
+		self.mount_tile_source(sources::ServerTileSource::from(reader, &name)?, aliases)
+	}
+
+	/// Serves `source` under its name and `aliases`, unless one is taken.
+	fn mount_tile_source(&self, source: sources::ServerTileSource, aliases: &[String]) -> Result<()> {
 		let source_arc = Arc::new(source);
-		let names = sources::ServerTileSource::served_names(&name, aliases)?;
+		let name = &source_arc.id;
+		let names = sources::ServerTileSource::served_names(name, aliases)?;
 
 		for key in &names {
 			let new_prefix = sources::ServerTileSource::prefix_for(key);
-			let new = sources::ServerTileSource::describe(key, &name);
+			let new = sources::ServerTileSource::describe(key, name);
 			for entry in self.tile_sources.iter() {
 				let (other_key, other_source) = entry.pair();
 				let other = sources::ServerTileSource::describe(other_key, &other_source.id);

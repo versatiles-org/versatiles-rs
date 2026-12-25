@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use reqwest::Url;
 
 use super::{
-	DataReaderTrait,
+	DataReaderTrait, FileVersion,
 	network_reader::{NetworkReader, RETRIES_BEFORE_SPLIT, RequestLimit},
 	sftp_pool, sftp_utils,
 };
@@ -179,6 +179,11 @@ impl DataReaderTrait for DataReaderSftp {
 	fn url(&self) -> Option<&Url> {
 		Some(&self.url)
 	}
+
+	async fn file_version(&self) -> Result<Option<FileVersion>> {
+		let path = sftp_utils::remote_path(&self.url);
+		self.connection.file_version(&path).await.map(Some)
+	}
 }
 
 #[cfg(test)]
@@ -216,6 +221,26 @@ mod tests {
 			let reader = DataReaderSftp::open(&url, None).await.unwrap();
 			let result = reader.read_all().await.unwrap();
 			assert_eq!(result.as_slice(), data.as_slice());
+		}
+
+		/// It is asked of the path, not of the open handle, which on a real
+		/// server goes on reading the old file.
+		#[tokio::test(flavor = "current_thread")]
+		#[serial_test::serial]
+		async fn the_version_changes_with_the_file() {
+			let server = TestSftpServer::start().await;
+			server.write_file("/test.bin", &[1; 100]).await;
+			let reader = DataReaderSftp::open(&server.url("/test.bin"), None).await.unwrap();
+			let first = reader.file_version().await.unwrap().unwrap();
+			let same = reader.file_version().await.unwrap().unwrap();
+			assert_eq!(first.change_to(&same), None);
+
+			server.write_file("/test.bin", &[1; 120]).await;
+			let later = reader.file_version().await.unwrap().unwrap();
+			assert_eq!(
+				first.change_to(&later).as_deref(),
+				Some("its size was 100 and is now 120")
+			);
 		}
 
 		#[tokio::test(flavor = "current_thread")]

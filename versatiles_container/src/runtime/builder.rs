@@ -179,6 +179,7 @@ impl RuntimeBuilder {
 		}
 
 		TilesRuntime {
+			inputs: None,
 			inner: Arc::new(RuntimeInner {
 				cache_type,
 				ssh_identity: self.ssh_identity,

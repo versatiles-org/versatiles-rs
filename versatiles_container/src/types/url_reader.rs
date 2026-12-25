@@ -35,7 +35,7 @@ use crate::TilesRuntime;
 	)
 )]
 pub async fn open_url_reader(url: &Url, ssh_identity: Option<&Path>, runtime: &TilesRuntime) -> Result<DataReader> {
-	Ok(match url.scheme() {
+	let reader: DataReader = match url.scheme() {
 		#[cfg(feature = "sftp")]
 		"sftp" => {
 			// The SSH handshake is async now, so concurrent opens (e.g.
@@ -54,7 +54,11 @@ pub async fn open_url_reader(url: &Url, ssh_identity: Option<&Path>, runtime: &T
 				.with_context(|| format!("Failed to create HTTP data reader for URL '{}'", url_for_display(url)))?,
 		),
 		scheme => bail!("unsupported URL scheme '{scheme}' in '{}'", url_for_display(url)),
-	})
+	};
+	if let Some(inputs) = runtime.inputs() {
+		inputs.note_url(url, ssh_identity, &reader).await;
+	}
+	Ok(reader)
 }
 
 #[cfg(test)]
