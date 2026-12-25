@@ -87,18 +87,25 @@
 //!    coordinates of the sources' own tiles are listed first, and only those
 //!    are blended.
 //! 4. **Per-tile dispatch** — each coordinate is processed in parallel via
-//!    `tile`, then passed through `change_format`.
+//!    `tile`, then passed through `change_format`. A source that prefers to be
+//!    read by block, such as an overview, is asked once for the whole cell, as
+//!    soon as the first coordinate needs it. Cells are as small as its blocks.
 //!
 //! A stream cannot carry an error. A tile that fails is left out and
 //! reported to the runtime, on which a conversion fails once the stream has
 //! drained. A single tile asked for through `tile()` is answered with the
 //! error itself.
 
-use std::{collections::HashSet, sync::Arc, vec};
+use std::{
+	collections::{HashMap, HashSet},
+	sync::{Arc, Mutex},
+	vec,
+};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
 use futures::{future::try_join_all, stream};
+use tokio::sync::OnceCell;
 use versatiles_container::{
 	SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata, TilesRuntime, Traversal,
 };
@@ -156,6 +163,8 @@ enum SourceEntry {
 	/// stack wherever it had no tile of its own at the level asked for, and
 	/// the layers beneath it showed through.
 	Filled(Arc<FillOverscale>),
+	/// One of the above, read in one go for all tiles of a cell.
+	Block(Arc<LayerBlock>),
 }
 
 impl SourceEntry {
@@ -164,6 +173,7 @@ impl SourceEntry {
 		match self {
 			SourceEntry::Plain(source) => source.as_ref(),
 			SourceEntry::Filled(fill) => fill.as_ref(),
+			SourceEntry::Block(block) => block.entry.source(),
 		}
 	}
 
@@ -172,12 +182,26 @@ impl SourceEntry {
 		match self {
 			SourceEntry::Plain(source) => source.as_ref(),
 			SourceEntry::Filled(fill) => fill.source().as_ref(),
+			SourceEntry::Block(block) => block.entry.own(),
 		}
 	}
 
 	/// Whether this layer can deliver tiles its source does not have.
 	fn creates_tiles(&self) -> bool {
-		matches!(self, SourceEntry::Filled(_))
+		match self {
+			SourceEntry::Plain(_) => false,
+			SourceEntry::Filled(_) => true,
+			SourceEntry::Block(block) => block.entry.creates_tiles(),
+		}
+	}
+
+	/// The size of the blocks this layer is better read in, if it is.
+	///
+	/// An overview builds whole blocks. Asked for single tiles, it builds them
+	/// again and again, and each request counts as one of a server, which may
+	/// only read so much (`VERSATILES_OVERVIEW_REQUEST_TILES`).
+	fn block_size(&self) -> Option<u32> {
+		self.source().metadata().preferred_traversal()?.max_size().ok()
 	}
 
 	/// The tile at `coord`, and whether it is one of the source's own.
@@ -185,7 +209,62 @@ impl SourceEntry {
 		match self {
 			SourceEntry::Plain(source) => Ok(source.tile(coord).await?.map(|tile| (tile, true))),
 			SourceEntry::Filled(fill) => fill.tile_with_origin(coord).await,
+			SourceEntry::Block(block) => block.tile(coord).await,
 		}
+	}
+}
+
+/// The tiles of one layer in one cell, read in one go when the first of them
+/// is asked for. A layer hidden in the whole cell is therefore never read.
+#[derive(Debug)]
+struct LayerBlock {
+	entry: SourceEntry,
+	bbox: TileBBox,
+	/// [`CellPlan::native_coords`]: nothing is created anywhere else.
+	native_coords: Option<Arc<HashSet<TileCoord>>>,
+	/// The tiles not yet handed out, or why there are none. The error is kept,
+	/// or every tile of the cell would try to read the block again.
+	tiles: OnceCell<Result<Mutex<HashMap<TileCoord, Tile>>, String>>,
+}
+
+impl LayerBlock {
+	/// Hands out the tile at `coord`, which works once: a cell asks for each
+	/// of its coordinates once, and a decoded tile is too big to keep.
+	async fn tile(&self, coord: &TileCoord) -> Result<Option<(Tile, bool)>> {
+		let tiles = self
+			.tiles
+			.get_or_init(|| async { self.read().await.map(Mutex::new).map_err(|error| format!("{error:#}")) })
+			.await;
+		match tiles {
+			// A layer that creates tiles comes with `native_coords`, which
+			// settle whether a tile is emitted. Its own tiles need no mark.
+			Ok(tiles) => Ok(tiles
+				.lock()
+				.expect("poisoned mutex")
+				.remove(coord)
+				.map(|tile| (tile, !self.entry.creates_tiles()))),
+			Err(error) => bail!("{error}"),
+		}
+	}
+
+	async fn read(&self) -> Result<HashMap<TileCoord, Tile>> {
+		let own = self.entry.own();
+		let mut tiles = HashMap::new();
+		if own.tile_pyramid().await?.intersects_bbox(&self.bbox) {
+			tiles.extend(own.tile_stream(self.bbox).await?.to_vec().await);
+		}
+
+		if let (SourceEntry::Filled(fill), Some(native_coords)) = (&self.entry, &self.native_coords) {
+			let settled: HashSet<TileCoord> = self
+				.bbox
+				.iter_coords()
+				.filter(|coord| tiles.contains_key(coord) || !native_coords.contains(coord))
+				.collect();
+			if u64::try_from(settled.len())? < self.bbox.count_tiles() {
+				tiles.extend(fill.created_stream(self.bbox, &settled).await?.to_vec().await);
+			}
+		}
+		Ok(tiles)
 	}
 }
 
@@ -250,6 +329,38 @@ async fn tile(coord: TileCoord, entries: Vec<SourceEntry>, has_own_tile: bool) -
 	}
 
 	Ok(tile.map(|t| (coord, t)))
+}
+
+/// The order a stack of `sources` is cheapest to read in, if any of them has a
+/// preference. `traversal` is what all of them can do; a preference that does
+/// not fit into it is dropped.
+fn preferred_traversal(sources: &[Box<dyn TileSource>], traversal: &Traversal) -> Option<Traversal> {
+	sources
+		.iter()
+		.filter_map(|source| source.metadata().preferred_traversal().cloned())
+		// Where two preferences do not go together, the upper layer's wins: it
+		// is the one that is read everywhere.
+		.reduce(|above, below| above.intersected(&below).unwrap_or(above))?
+		.intersected(traversal)
+		.ok()
+}
+
+/// The layers of the stack. With `fill_up_to`, each source is wrapped so that
+/// it has a tile everywhere up to that level.
+async fn source_entries(
+	sources: Vec<Box<dyn TileSource>>,
+	fill_up_to: Option<u8>,
+	runtime: &TilesRuntime,
+) -> Result<Vec<SourceEntry>> {
+	let mut entries = Vec::with_capacity(sources.len());
+	for source in sources {
+		entries.push(if fill_up_to.is_some() {
+			SourceEntry::Filled(Arc::new(FillOverscale::new(source, fill_up_to, runtime.clone()).await?))
+		} else {
+			SourceEntry::Plain(Arc::from(source))
+		});
+	}
+	Ok(entries)
 }
 
 impl Operation {
@@ -354,24 +465,16 @@ impl Operation {
 		let level_max = pyramid
 			.level_max()
 			.ok_or_else(|| anyhow::anyhow!("combined source pyramid is empty"))?;
-		let metadata = TileSourceMetadata::new(tile_format, tile_compression, traversal, Some(pyramid));
+		let preferred_traversal = preferred_traversal(&original_sources, &traversal);
+		let mut metadata = TileSourceMetadata::new(tile_format, tile_compression, traversal, Some(pyramid));
+		if let Some(preferred) = preferred_traversal {
+			metadata.set_preferred_traversal(preferred);
+		}
 		metadata.update_tilejson(&mut tilejson);
 		tilejson.tile_size = tile_size;
 
-		// Build source entries, optionally wrapping each source with raster_overscale
-		let auto_overscale = args.auto_overscale.unwrap_or(false);
-		let mut sources: Vec<SourceEntry> = vec![];
-
-		if auto_overscale {
-			for source in original_sources {
-				let filled = FillOverscale::new(source, Some(level_max), factory.runtime()).await?;
-				sources.push(SourceEntry::Filled(Arc::new(filled)));
-			}
-		} else {
-			for source in original_sources {
-				sources.push(SourceEntry::Plain(Arc::from(source)));
-			}
-		}
+		let fill_up_to = args.auto_overscale.unwrap_or(false).then_some(level_max);
+		let sources = source_entries(original_sources, fill_up_to, &factory.runtime()).await?;
 
 		Ok(Box::new(Self {
 			metadata,
@@ -432,7 +535,14 @@ impl TileSource for Operation {
 		let lossless = self.lossless;
 		let runtime = self.runtime.clone();
 
-		if bbox.width() <= MAX_BBOX_SIZE && bbox.height() <= MAX_BBOX_SIZE {
+		// Layers read by block hold a cell of decoded tiles in memory, so the
+		// cells are then no bigger than the blocks.
+		let cell_size = sources
+			.iter()
+			.filter_map(SourceEntry::block_size)
+			.fold(MAX_BBOX_SIZE, u32::min);
+
+		if bbox.width() <= cell_size && bbox.height() <= cell_size {
 			return cell_stream(sources, bbox, tile_format, lossless, runtime).await;
 		}
 
@@ -441,7 +551,7 @@ impl TileSource for Operation {
 		// have a tile; set up for all cells at once, that was every
 		// coordinate of the request in memory before the first tile — half a
 		// gigabyte for one level at zoom 12, and four times that per level.
-		let cells: Vec<TileBBox> = bbox.iter_grid(MAX_BBOX_SIZE).collect();
+		let cells: Vec<TileBBox> = bbox.iter_grid(cell_size).collect();
 		Ok(TileStream::from_streams_bounded(
 			stream::iter(cells.into_iter().map(move |cell| {
 				let sources = sources.clone();
@@ -462,7 +572,7 @@ impl TileSource for Operation {
 }
 
 /// A request for more tiles than this along one edge is answered in cells of
-/// this size.
+/// this size, or of the size of the blocks a layer prefers, if that is smaller.
 const MAX_BBOX_SIZE: u32 = 32;
 
 /// How many cells of a big request are set up ahead of the one being read.
@@ -475,7 +585,7 @@ struct CellPlan {
 	/// With layers that create tiles: the coordinates where some layer has a
 	/// tile of its own. Everywhere else there is nothing to emit. Without such
 	/// layers, whatever a layer delivers is its own.
-	native_coords: Option<HashSet<TileCoord>>,
+	native_coords: Option<Arc<HashSet<TileCoord>>>,
 }
 
 impl CellPlan {
@@ -515,12 +625,30 @@ impl CellPlan {
 			if native_coords.is_empty() {
 				return Ok(None);
 			}
-			Some(native_coords)
+			Some(Arc::new(native_coords))
 		} else {
 			None
 		};
 
 		Ok(Some(Self { entries, native_coords }))
+	}
+
+	/// Has the layers that prefer it read in one go for all of `bbox`, the bbox
+	/// of this plan. Every tile can then be asked for once.
+	///
+	/// Not for a single tile: that is a request someone waits for, and an
+	/// overview limits what it reads for one.
+	fn read_by_block(&mut self, bbox: TileBBox) {
+		for entry in &mut self.entries {
+			if entry.block_size().is_some() {
+				*entry = SourceEntry::Block(Arc::new(LayerBlock {
+					entry: entry.clone(),
+					bbox,
+					native_coords: self.native_coords.clone(),
+					tiles: OnceCell::new(),
+				}));
+			}
+		}
 	}
 
 	/// The blended tile at `coord`, encoded as `tile_format`.
@@ -552,9 +680,10 @@ async fn cell_stream(
 	lossless: bool,
 	runtime: TilesRuntime,
 ) -> Result<TileStream<'static, Tile>> {
-	let Some(plan) = CellPlan::new(&sources, bbox).await? else {
+	let Some(mut plan) = CellPlan::new(&sources, bbox).await? else {
 		return Ok(TileStream::empty());
 	};
+	plan.read_by_block(bbox);
 
 	// Bound per-coordinate concurrency by the tile budget: blending holds one
 	// (decoded, potentially large) raster tile per source per in-flight coordinate.
@@ -589,7 +718,7 @@ mod tests {
 	use futures::future::BoxFuture;
 	use pretty_assertions::assert_eq;
 	use rstest::rstest;
-	use versatiles_container::{DataLocation, TileSource};
+	use versatiles_container::{DataLocation, TileSource, TraversalOrder};
 	use versatiles_core::{Blob, TileCompression, TileCompression::Uncompressed, TileFormat, TilePyramid};
 	use versatiles_image::{DynamicImage, DynamicImageTraitConvert};
 
@@ -1876,6 +2005,144 @@ mod tests {
 
 		// Asked for by itself, as the server does, the tile is an error.
 		assert!(op.tile(&broken).await.is_err());
+		Ok(())
+	}
+
+	// ============================================================================
+	// Layers that are read by block
+	// ============================================================================
+
+	/// A source that, like an overview, is cheap to read in blocks of 16×16 and
+	/// refuses requests for single tiles. It notes the size of every block.
+	#[derive(Debug)]
+	struct BlockSource {
+		inner: DummyImageSource,
+		metadata: TileSourceMetadata,
+		blocks: Arc<std::sync::Mutex<Vec<u64>>>,
+	}
+
+	impl BlockSource {
+		fn new(color: &[u8], level: u8) -> Result<Self> {
+			let pyramid = TilePyramid::new_full_up_to(level);
+			let inner = DummyImageSource::from_color(color, 4, TileFormat::PNG, Some(pyramid))?;
+			let mut metadata = inner.metadata().clone();
+			metadata.set_preferred_traversal(Traversal::new(TraversalOrder::DepthFirst, 16, 16)?);
+			Ok(Self {
+				inner,
+				metadata,
+				blocks: Arc::default(),
+			})
+		}
+	}
+
+	#[async_trait]
+	impl TileSource for BlockSource {
+		fn source_type(&self) -> Arc<SourceType> {
+			self.inner.source_type()
+		}
+
+		fn metadata(&self) -> &TileSourceMetadata {
+			&self.metadata
+		}
+
+		fn tilejson(&self) -> &TileJSON {
+			self.inner.tilejson()
+		}
+
+		async fn tile(&self, _coord: &TileCoord) -> Result<Option<Tile>> {
+			anyhow::bail!("asked for a single tile")
+		}
+
+		async fn tile_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, Tile>> {
+			self.blocks.lock().unwrap().push(bbox.count_tiles());
+			self.inner.tile_stream(bbox).await
+		}
+
+		async fn tile_coord_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, ()>> {
+			self.inner.tile_coord_stream(bbox).await
+		}
+	}
+
+	/// An overview used to be asked for one tile at a time. That rebuilt its
+	/// blocks over and over, and fell under the limit for single requests, so
+	/// converting a stack with an overview above 16,384 base tiles failed.
+	///
+	/// A layer that is hidden is still not read at all.
+	#[rstest]
+	#[case::translucent_on_top(128, vec![256; 4])]
+	#[case::opaque_on_top(255, vec![])]
+	#[tokio::test]
+	async fn a_layer_that_prefers_blocks_is_read_by_block(
+		#[case] alpha_on_top: u8,
+		#[case] blocks_beneath: Vec<u64>,
+	) -> Result<()> {
+		let level = 5u8;
+		let top = BlockSource::new(&[255, 0, 0, alpha_on_top], level)?;
+		let bottom = BlockSource::new(&[0, 0, 255, 255], level)?;
+		let (read_on_top, read_beneath) = (Arc::clone(&top.blocks), Arc::clone(&bottom.blocks));
+
+		let runtime = TilesRuntime::new_silent();
+		let op = Operation {
+			metadata: top.metadata.clone(),
+			sources: vec![SourceEntry::Plain(Arc::new(top)), SourceEntry::Plain(Arc::new(bottom))],
+			source_types: vec![],
+			tilejson: TileJSON::default(),
+			lossless: false,
+			runtime: runtime.clone(),
+		};
+
+		let tiles = op.tile_stream(TileBBox::new_full(level)?).await?.to_vec().await;
+		assert_eq!(runtime.error_count(), 0);
+		assert_eq!(tiles.len(), 32 * 32);
+		assert_eq!(*read_on_top.lock().unwrap(), vec![256; 4]);
+		assert_eq!(*read_beneath.lock().unwrap(), blocks_beneath);
+		Ok(())
+	}
+
+	/// Read by block or one at a time, the tiles are the same: with gaps in the
+	/// overview, with created tiles in those gaps, and next to a layer that is
+	/// not read by block.
+	#[rstest]
+	#[case::as_they_are("")]
+	#[case::with_created_tiles("auto_overscale=true")]
+	#[tokio::test]
+	async fn tiles_read_by_block_are_the_tiles_read_alone(#[case] args: &str) -> Result<()> {
+		let op = PipelineFactory::new_dummy()
+			.operation_from_vpl(&format!(
+				r"from_stacked_raster {args} [
+					from_color color=00FF0080 format=png tile_size=256 | filter level_min=4 level_max=4 bbox=[-170,-60,-10,60] | raster_overview,
+					from_color color=FF000080 format=png tile_size=256 | filter level_max=5 bbox=[-60,-40,60,40],
+					from_color color=0000FF format=png tile_size=256 | filter level_max=2
+				]"
+			))
+			.await?;
+
+		for level in 0..=5 {
+			let mut streamed = op.tile_stream(TileBBox::new_full(level)?).await?.to_map().await;
+			for coord in TileBBox::new_full(level)?.iter_coords() {
+				let single = op.tile(&coord).await?.map(Tile::into_image).transpose()?;
+				let streamed = streamed.remove(&coord).map(Tile::into_image).transpose()?;
+				assert!(single == streamed, "{coord:?} differs");
+			}
+		}
+		Ok(())
+	}
+
+	/// The order an overview is cheapest to read in gets through the stack.
+	#[rstest]
+	#[case::with_an_overview("| raster_overview", Some(Traversal::new(TraversalOrder::DepthFirst, 16, 16).unwrap()))]
+	#[case::without_one("", None)]
+	#[tokio::test]
+	async fn a_stack_keeps_the_preferred_order(
+		#[case] overview: &str,
+		#[case] expected: Option<Traversal>,
+	) -> Result<()> {
+		let layer = "from_color color=FF0000 format=png tile_size=256 | filter level_max=3";
+		let op = PipelineFactory::new_dummy()
+			.operation_from_vpl(&format!("from_stacked_raster [ {layer}, {layer} {overview} ]"))
+			.await?;
+		assert_eq!(op.metadata().preferred_traversal(), expected.as_ref());
+		assert!(op.metadata().traversal().is_any(), "it is only a preference");
 		Ok(())
 	}
 

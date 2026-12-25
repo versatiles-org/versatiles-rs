@@ -654,8 +654,12 @@ impl FillOverscale {
 	}
 
 	/// The tiles that have to be created in `bbox`, given the ones the source
-	/// delivered.
-	async fn created_stream(&self, bbox: TileBBox, natives: &HashSet<TileCoord>) -> Result<TileStream<'static, Tile>> {
+	/// delivered, or any others that are not wanted.
+	pub async fn created_stream(
+		&self,
+		bbox: TileBBox,
+		natives: &HashSet<TileCoord>,
+	) -> Result<TileStream<'static, Tile>> {
 		let mut by_source: HashMap<TileCoord, Vec<TileCoord>> = HashMap::new();
 		for (coord, source_coord) in self.resolve(bbox, natives).await? {
 			by_source.entry(source_coord).or_default().push(coord);
