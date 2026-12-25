@@ -9,7 +9,9 @@ use imageproc::image::{DynamicImage, GenericImage};
 use versatiles_container::{
 	Tile, TileSource, TileSourceMetadata, TileStreamErrorExt, TilesRuntime, Traversal, TraversalOrder,
 };
-use versatiles_core::{Blob, CancelToken, SharedWork, TileBBox, TileBBoxMap, TileCoord, TileJSON, TileStream};
+use versatiles_core::{
+	Blob, CancelToken, RequestErrors, SharedWork, TileBBox, TileBBoxMap, TileCoord, TileJSON, TileStream,
+};
 use versatiles_derive::context;
 
 use super::{overview_cache::BlockCache, source_tile_size::source_tile_size};
@@ -313,15 +315,20 @@ impl OverviewCore {
 				if let Some(budget) = &budget {
 					budget.take(self.metadata.intersection_bbox(&bbox).count_tiles(), bbox)?;
 				}
-				return TileBBoxMap::<Option<DynamicImage>>::from_stream(
-					bbox,
-					self
-						.source
-						.tile_stream(bbox)
-						.await?
-						.map_parallel_try(|_coord, tile| tile.into_image())
-						.record_errors(&self.runtime, "overview"),
-				)
+				// What is made from these images is cached for good, so for a
+				// request, none may be missing that could not be read.
+				return RequestErrors::complete(async {
+					TileBBoxMap::<Option<DynamicImage>>::from_stream(
+						bbox,
+						self
+							.source
+							.tile_stream(bbox)
+							.await?
+							.map_parallel_try(|_coord, tile| tile.into_image())
+							.record_errors(&self.runtime, "overview"),
+					)
+					.await
+				})
 				.await;
 			}
 			self.compose_from_children(bbox, budget).await
@@ -601,8 +608,11 @@ impl OverviewCore {
 		if let Some(budget) = &budget {
 			budget.afford(self.cold_reads(bbox, budget.remaining()).await?)?;
 		}
-		let mut stream = self.tile_stream_within(bbox, budget).await?;
-		Ok(stream.next().await.map(|(_, tile)| tile))
+		RequestErrors::tile_or_error(async {
+			let mut stream = self.tile_stream_within(bbox, budget).await?;
+			Ok(stream.next().await.map(|(_, tile)| tile))
+		})
+		.await
 	}
 
 	/// Source tiles [`tile_stream_within`](Self::tile_stream_within) would read

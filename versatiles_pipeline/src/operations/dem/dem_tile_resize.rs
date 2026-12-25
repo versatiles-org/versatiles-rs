@@ -35,7 +35,7 @@ pub struct Operation {
 
 impl Operation {
 	#[context("Building dem_tile_resize operation in VPL node {:?}", vpl_node.name)]
-	async fn build(vpl_node: VPLNode, source: Box<dyn TileSource>, _factory: &PipelineFactory) -> Result<Operation>
+	async fn build(vpl_node: VPLNode, source: Box<dyn TileSource>, factory: &PipelineFactory) -> Result<Operation>
 	where
 		Self: Sized + TileSource,
 	{
@@ -44,7 +44,13 @@ impl Operation {
 
 		let encoding = resolve_encoding(args.encoding, source.tilejson().tile_schema.as_ref())?;
 
-		let mut core = TileResizeCore::new(source, tile_size, Arc::new(super::dem_overview::dem_scale_down)).await?;
+		let mut core = TileResizeCore::new(
+			source,
+			tile_size,
+			Arc::new(super::dem_overview::dem_scale_down),
+			factory.runtime(),
+		)
+		.await?;
 		core.tilejson.tile_schema = Some(to_tile_schema(encoding));
 		core.lossless = true;
 
@@ -114,6 +120,7 @@ mod tests {
 			Box::new(source),
 			256,
 			Arc::new(super::super::dem_overview::dem_scale_down),
+			versatiles_container::TilesRuntime::new_silent(),
 		)
 		.await;
 		assert!(result.is_err());
@@ -166,6 +173,7 @@ mod tests {
 			Box::new(source),
 			tartile_size,
 			Arc::new(super::super::dem_overview::dem_scale_down),
+			versatiles_container::TilesRuntime::new_silent(),
 		)
 		.await?;
 		Ok(Operation { core })

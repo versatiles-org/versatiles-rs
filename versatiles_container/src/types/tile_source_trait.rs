@@ -22,7 +22,7 @@ use anyhow::{Result, anyhow};
 use async_trait::async_trait;
 #[cfg(feature = "cli")]
 use versatiles_core::utils::PrettyPrint;
-use versatiles_core::{TileBBox, TileCoord, TileJSON, TilePyramid, TileSize, TileStream, TileType};
+use versatiles_core::{RequestErrors, TileBBox, TileCoord, TileJSON, TilePyramid, TileSize, TileStream, TileType};
 use versatiles_image::GenericImageView;
 
 #[cfg(feature = "cli")]
@@ -162,9 +162,11 @@ pub trait TileSource: Debug + Send + Sync + Unpin {
 	/// - `Ok(None)` for gaps or empty tiles
 	/// - `Err(_)` on read/processing errors
 	async fn tile(&self, coord: &TileCoord) -> Result<Option<Tile>> {
-		let bbox = coord.to_tile_bbox();
-		let mut stream = self.tile_stream(bbox).await?;
-		Ok(stream.next().await.map(|(_, t)| t))
+		RequestErrors::tile_or_error(async {
+			let mut stream = self.tile_stream(coord.to_tile_bbox()).await?;
+			Ok(stream.next().await.map(|(_, t)| t))
+		})
+		.await
 	}
 
 	/// Asynchronously streams all tiles within the given bounding box.

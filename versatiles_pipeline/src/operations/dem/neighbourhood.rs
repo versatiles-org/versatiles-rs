@@ -23,7 +23,9 @@ use imageproc::image::DynamicImage;
 use moka::{future::Cache, policy::EvictionPolicy};
 use tokio::sync::{Semaphore, watch};
 use versatiles_container::{Tile, TileSource, TilesRuntime};
-use versatiles_core::{CancelToken, ConcurrencyLimits, SharedWork, TileBBox, TileCoord, TileSize, TileStream};
+use versatiles_core::{
+	CancelToken, ConcurrencyLimits, RequestErrors, SharedWork, TileBBox, TileCoord, TileSize, TileStream,
+};
 use versatiles_derive::context;
 
 use super::encoding::{DemEncoding, decode_elevation};
@@ -531,21 +533,27 @@ impl Neighbourhood {
 
 		if chunk.iter_coords().any(|coord| !inner.heights.contains_key(&coord)) {
 			let (encoding, missing) = (inner.encoding, inner.border.missing);
-			let mut decoded = inner
-				.source
-				.tile_stream(chunk)
-				.await?
-				.map_parallel_try(move |coord, tile| Heights::decode(coord, tile, encoding, missing));
-			let mut arrived = HashSet::new();
-			while let Some((coord, heights)) = decoded.next().await {
-				arrived.insert(coord);
-				if !inner.heights.contains_key(&coord) {
-					let heights = Arc::new(heights?);
-					let edges = Arc::new(Edges::of(&heights, inner.border));
-					inner.edges.insert(coord, Some(edges)).await;
-					inner.heights.insert(coord, Some(heights)).await;
+			// What does not arrive is remembered as missing, so for a request,
+			// it must not be missing because it could not be read.
+			let arrived = RequestErrors::complete(async {
+				let mut decoded = inner
+					.source
+					.tile_stream(chunk)
+					.await?
+					.map_parallel_try(move |coord, tile| Heights::decode(coord, tile, encoding, missing));
+				let mut arrived = HashSet::new();
+				while let Some((coord, heights)) = decoded.next().await {
+					arrived.insert(coord);
+					if !inner.heights.contains_key(&coord) {
+						let heights = Arc::new(heights?);
+						let edges = Arc::new(Edges::of(&heights, inner.border));
+						inner.edges.insert(coord, Some(edges)).await;
+						inner.heights.insert(coord, Some(heights)).await;
+					}
 				}
-			}
+				Ok(arrived)
+			})
+			.await?;
 			let absent: Vec<TileCoord> = chunk.iter_coords().filter(|coord| !arrived.contains(coord)).collect();
 			for coord in absent {
 				if !inner.heights.contains_key(&coord) {
@@ -602,18 +610,22 @@ impl Neighbourhood {
 
 		let (encoding, border) = (inner.encoding, inner.border);
 		try_join_all(boxes_covering(&unread)?.into_iter().map(|strip| async move {
-			let mut decoded = inner
-				.source
-				.tile_stream(strip)
-				.await?
-				.map_parallel_try(move |coord, tile| {
-					Heights::decode(coord, tile, encoding, border.missing).map(|heights| Edges::of(&heights, border))
-				});
-			let mut arrived = HashSet::new();
-			while let Some((coord, edges)) = decoded.next().await {
-				arrived.insert(coord);
-				inner.edges.insert(coord, Some(Arc::new(edges?))).await;
-			}
+			let arrived = RequestErrors::complete(async {
+				let mut decoded = inner
+					.source
+					.tile_stream(strip)
+					.await?
+					.map_parallel_try(move |coord, tile| {
+						Heights::decode(coord, tile, encoding, border.missing).map(|heights| Edges::of(&heights, border))
+					});
+				let mut arrived = HashSet::new();
+				while let Some((coord, edges)) = decoded.next().await {
+					arrived.insert(coord);
+					inner.edges.insert(coord, Some(Arc::new(edges?))).await;
+				}
+				Ok(arrived)
+			})
+			.await?;
 			let absent: Vec<TileCoord> = strip.iter_coords().filter(|coord| !arrived.contains(coord)).collect();
 			for coord in absent {
 				inner.edges.insert(coord, None).await;

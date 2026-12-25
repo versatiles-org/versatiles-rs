@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::{Result, bail};
-use versatiles_core::{Stage, StageStats};
+use versatiles_core::{RequestErrors, Stage, StageStats};
 
 use super::{EventBus, RuntimeBuilder, RuntimeInner};
 use crate::{
@@ -133,7 +133,8 @@ impl TilesRuntime {
 	/// [`RuntimeBuilder::abort_on_error(true)`](super::RuntimeBuilder::abort_on_error),
 	/// [`had_errors`](Self::had_errors) starts returning `true` as soon as the
 	/// first error is recorded — so callers can abort after their stream drains
-	/// rather than silently producing truncated output.
+	/// rather than silently producing truncated output. A request for a single
+	/// tile learns of it through [`RequestErrors`].
 	///
 	/// # Arguments
 	/// * `source` — short label identifying the producer (e.g.
@@ -143,6 +144,7 @@ impl TilesRuntime {
 	pub fn record_error(&self, source: &str, err: &anyhow::Error) {
 		let message = format!("{source}: {err:#}");
 		log::error!("{message}");
+		RequestErrors::record(&message);
 		self.inner.event_bus.error(message);
 		self.inner.error_count.fetch_add(1, Ordering::Relaxed);
 	}

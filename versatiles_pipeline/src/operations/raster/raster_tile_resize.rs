@@ -32,13 +32,13 @@ pub struct Operation {
 
 impl Operation {
 	#[context("Building raster_tile_resize operation in VPL node {:?}", vpl_node.name)]
-	async fn build(vpl_node: VPLNode, source: Box<dyn TileSource>, _factory: &PipelineFactory) -> Result<Operation>
+	async fn build(vpl_node: VPLNode, source: Box<dyn TileSource>, factory: &PipelineFactory) -> Result<Operation>
 	where
 		Self: Sized + TileSource,
 	{
 		let args = Args::from_vpl_node(&vpl_node)?;
 		let tile_size = u32::from(args.tile_size.size());
-		let core = TileResizeCore::new(source, tile_size, Arc::new(|img| img.scaled_down(2))).await?;
+		let core = TileResizeCore::new(source, tile_size, Arc::new(|img| img.scaled_down(2)), factory.runtime()).await?;
 		Ok(Self { core })
 	}
 }
@@ -110,14 +110,26 @@ mod tests {
 	#[tokio::test]
 	async fn test_build_rejects_same_tile_size() {
 		let source = DummyImageSource::from_color(&[128, 128, 128], 256, TileFormat::PNG, None).unwrap();
-		let result = TileResizeCore::new(Box::new(source), 256, Arc::new(|img| img.scaled_down(2))).await;
+		let result = TileResizeCore::new(
+			Box::new(source),
+			256,
+			Arc::new(|img| img.scaled_down(2)),
+			versatiles_container::TilesRuntime::new_silent(),
+		)
+		.await;
 		assert!(result.is_err());
 	}
 
 	#[tokio::test]
 	async fn test_build_rejects_invalid_tile_size() {
 		let source = DummyImageSource::from_color(&[128, 128, 128], 256, TileFormat::PNG, None).unwrap();
-		let result = TileResizeCore::new(Box::new(source), 1024, Arc::new(|img| img.scaled_down(2))).await;
+		let result = TileResizeCore::new(
+			Box::new(source),
+			1024,
+			Arc::new(|img| img.scaled_down(2)),
+			versatiles_container::TilesRuntime::new_silent(),
+		)
+		.await;
 		assert!(result.is_err());
 	}
 
@@ -148,7 +160,13 @@ mod tests {
 	}
 
 	async fn make_op(source: DummyImageSource, tartile_size: u32) -> Result<Operation> {
-		let core = TileResizeCore::new(Box::new(source), tartile_size, Arc::new(|img| img.scaled_down(2))).await?;
+		let core = TileResizeCore::new(
+			Box::new(source),
+			tartile_size,
+			Arc::new(|img| img.scaled_down(2)),
+			versatiles_container::TilesRuntime::new_silent(),
+		)
+		.await?;
 		Ok(Operation { core })
 	}
 

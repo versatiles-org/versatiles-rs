@@ -40,7 +40,7 @@ use async_trait::async_trait;
 use geo::MapCoords;
 use geo_types::{Coord, Geometry, MultiPolygon, Polygon};
 use moka::{future::Cache, policy::EvictionPolicy};
-use versatiles_container::{SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata};
+use versatiles_container::{SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata, TilesRuntime};
 use versatiles_core::{MAX_ZOOM_LEVEL, TileBBox, TileCoord, TileJSON, TileStream, ZoomLevel};
 use versatiles_derive::context;
 use versatiles_geometry::{
@@ -124,6 +124,7 @@ pub struct Operation {
 	level_top: u8,
 	buffer: u32,
 	cache: Arc<Cache<TileCoord, Option<Arc<VectorTile>>>>,
+	runtime: TilesRuntime,
 }
 
 impl Debug for Operation {
@@ -141,19 +142,24 @@ impl Debug for Operation {
 
 impl Operation {
 	#[context("Building vector_overzoom operation in VPL node {:?}", vpl_node.name)]
-	async fn build(vpl_node: VPLNode, source: Box<dyn TileSource>, _factory: &PipelineFactory) -> Result<Operation>
+	async fn build(vpl_node: VPLNode, source: Box<dyn TileSource>, factory: &PipelineFactory) -> Result<Operation>
 	where
 		Self: Sized + TileSource,
 	{
 		// A parameter that is gone says so, and says what to do.
 		refuse_removed_parameters(&vpl_node)?;
 		let args = Args::from_vpl_node(&vpl_node)?;
-		Self::new(source, args.level_max.map(u8::from), args.buffer)
+		Self::new(source, args.level_max.map(u8::from), args.buffer, factory.runtime())
 	}
 
 	/// `level_max` defaults to the source's highest level, as it does for
 	/// `raster_overscale` — which here leaves nothing to do, and is refused.
-	pub fn new(source: Box<dyn TileSource>, level_max: Option<u8>, buffer: Option<u32>) -> Result<Operation> {
+	pub fn new(
+		source: Box<dyn TileSource>,
+		level_max: Option<u8>,
+		buffer: Option<u32>,
+		runtime: TilesRuntime,
+	) -> Result<Operation> {
 		ensure!(
 			source.metadata().tile_format().to_type() == versatiles_core::TileType::Vector,
 			"vector_overzoom requires a vector tile source"
@@ -197,7 +203,21 @@ impl Operation {
 			level_top,
 			buffer: buffer.unwrap_or(DEFAULT_BUFFER),
 			cache: Arc::new(cache),
+			runtime,
 		})
+	}
+
+	/// The item of a stream, or `None` after recording why there is none.
+	fn or_record<T>(&self, coord: TileCoord, result: Result<Option<T>>) -> Option<(TileCoord, T)> {
+		match result {
+			Ok(item) => item.map(|item| (coord, item)),
+			Err(error) => {
+				self
+					.runtime
+					.record_error(&format!("vector_overzoom tile {}", coord.to_json()), &error);
+				None
+			}
+		}
 	}
 
 	/// The source's tile at its highest level that covers `coord_dst`, if it
@@ -471,27 +491,15 @@ impl TileSource for Operation {
 		let stream = TileStream::from_bbox_async_parallel(bbox_dst, move |coord_dst| {
 			let self_arc = self_arc.clone();
 			async move {
-				match self_arc.find_tile(coord_dst).await {
-					Ok(Some((coord_src, tile_src))) => match extract_tile(&tile_src, coord_src, coord_dst, buffer) {
-						Ok(Some(vt)) => match Tile::from_vector(vt, tile_format) {
-							Ok(tile) => Some((coord_dst, tile)),
-							Err(e) => {
-								log::error!("Error creating tile {coord_dst:?}: {e:?}");
-								None
-							}
-						},
-						Ok(None) => None,
-						Err(e) => {
-							log::error!("Error extracting tile {coord_dst:?}: {e:?}");
-							None
-						}
-					},
-					Ok(None) => None,
-					Err(e) => {
-						log::error!("Error processing tile {coord_dst:?}: {e:?}");
-						None
-					}
-				}
+				let tile = async {
+					let Some((coord_src, tile_src)) = self_arc.find_tile(coord_dst).await? else {
+						return Ok(None);
+					};
+					extract_tile(&tile_src, coord_src, coord_dst, buffer)?
+						.map(|tile| Tile::from_vector(tile, tile_format))
+						.transpose()
+				};
+				self_arc.or_record(coord_dst, tile.await)
 			}
 		});
 
@@ -521,21 +529,13 @@ impl TileSource for Operation {
 		let stream = TileStream::from_bbox_async_parallel(bbox, move |coord_dst| {
 			let self_arc = self_arc.clone();
 			async move {
-				match self_arc.find_tile(coord_dst).await {
-					Ok(Some((coord_src, tile_src))) => match extract_features(&tile_src, coord_src, coord_dst, buffer) {
-						Ok(Some(_)) => Some((coord_dst, ())),
-						Ok(None) => None,
-						Err(e) => {
-							log::error!("Error counting tile {coord_dst:?}: {e:?}");
-							None
-						}
-					},
-					Ok(None) => None,
-					Err(e) => {
-						log::error!("Error finding tile {coord_dst:?}: {e:?}");
-						None
-					}
-				}
+				let exists = async {
+					let Some((coord_src, tile_src)) = self_arc.find_tile(coord_dst).await? else {
+						return Ok(None);
+					};
+					Ok(extract_features(&tile_src, coord_src, coord_dst, buffer)?.map(|_| ()))
+				};
+				self_arc.or_record(coord_dst, exists.await)
 			}
 		});
 		Ok(stream)

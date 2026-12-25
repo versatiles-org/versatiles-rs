@@ -14,7 +14,7 @@ use futures::future::BoxFuture;
 use versatiles_container::{
 	DataLocation, SharedTileSource, SourceType, Tile, TileSource, TileSourceMetadata, TilesReader, TilesRuntime,
 };
-use versatiles_core::{TileBBox, TileCoord, TileJSON, TilePyramid, TileStream, io::DataReader};
+use versatiles_core::{RequestErrors, TileBBox, TileCoord, TileJSON, TilePyramid, TileStream, io::DataReader};
 use versatiles_derive::context;
 
 use crate::{
@@ -186,7 +186,8 @@ impl TileSource for PipelineReader {
 
 	/// Fetches a single tile for `coord` by executing the pipeline over that tile’s bbox.
 	///
-	/// Returns `Ok(None)` if the pipeline yields no tile.
+	/// Returns `Ok(None)` if the pipeline yields no tile, and an error if it
+	/// yields none because something could not be read.
 	///
 	/// Forwarded to the operation's own `tile` rather than taking the first
 	/// item of a one-tile stream. An operation is allowed to answer a single
@@ -197,7 +198,8 @@ impl TileSource for PipelineReader {
 	/// every such implementation.
 	#[context("getting tile {:?} via pipeline '{}'", coord, self.name)]
 	async fn tile(&self, coord: &TileCoord) -> Result<Option<Tile>> {
-		self.operation.tile(coord).await
+		// Some operations have a `tile` of their own that drops errors.
+		RequestErrors::tile_or_error(self.operation.tile(coord)).await
 	}
 
 	async fn tile_coord_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, ()>> {
@@ -268,6 +270,86 @@ mod tests {
 			message.contains("Only `from_color color=0000ff` goes beyond level 12, where the rest of the pipeline ends"),
 			"{message}"
 		);
+		Ok(())
+	}
+
+	/// A tile that cannot be read used to pass for one that does not exist, so
+	/// the server answered 404 instead of 500. Asked for twice, since a cache
+	/// must not remember it as missing either.
+	#[rstest::rstest]
+	#[case::container("png", "from_container filename='t'")]
+	#[case::filter("png", "from_container filename='t' | filter level_max=3")]
+	#[case::meta("png", "from_container filename='t' | meta_update name='x'")]
+	#[case::stacked("png", "from_stacked [ from_container filename='t', from_container filename='t' ]")]
+	#[case::stacked_raster("png", "from_stacked_raster [ from_container filename='t' ]")]
+	#[case::format("png", "from_container filename='t' | raster_format format=webp")]
+	#[case::levels("png", "from_container filename='t' | raster_levels brightness=10")]
+	#[case::flatten("png", "from_container filename='t' | raster_flatten")]
+	#[case::overview("png", "from_container filename='t' | filter level_min=3 | raster_overview")]
+	#[case::overscale(
+		"png",
+		"from_container filename='t' | filter level_max=2 | raster_overscale level_max=3"
+	)]
+	#[case::slope("png", "from_container filename='t' | dem_slope encoding=mapbox")]
+	#[case::hillshade("png", "from_container filename='t' | dem_hillshade encoding=mapbox")]
+	#[case::contour("png", "from_container filename='t' | dem_contour encoding=mapbox intervals='3:10'")]
+	#[case::dem_overview(
+		"png",
+		"from_container filename='t' | filter level_min=3 | dem_overview encoding=mapbox"
+	)]
+	#[case::slope_behind_a_stream(
+		"png",
+		"from_container filename='t' | dem_slope encoding=mapbox | raster_format format=png"
+	)]
+	#[case::overview_behind_a_stream(
+		"png",
+		"from_container filename='t' | filter level_min=3 | raster_overview | raster_format format=png"
+	)]
+	#[case::merged(
+		"mvt",
+		"from_merged_vector [ from_container filename='t', from_container filename='t' ]"
+	)]
+	#[case::layers("mvt", "from_container filename='t' | vector_filter_layers filter='x'")]
+	#[case::overzoom(
+		"mvt",
+		"from_container filename='t' | filter level_max=2 | vector_overzoom level_max=3"
+	)]
+	#[case::resize("png", "from_container filename='t' | raster_tile_resize tile_size=256")]
+	#[case::dem_resize("png", "from_container filename='t' | dem_tile_resize tile_size=256 encoding=mapbox")]
+	#[tokio::test]
+	async fn a_tile_that_cannot_be_read_is_an_error(#[case] format: &str, #[case] vpl: &str) -> Result<()> {
+		let dir = tempfile::tempdir()?;
+		let tiles = dir.path().join("t");
+		std::fs::create_dir(&tiles)?;
+		let runtime = TilesRuntime::new_silent();
+		let vpl_source = format!("from_debug format={format} | filter level_max=3");
+		let source = PipelineReader::open_str(&vpl_source, dir.path(), runtime.clone()).await?;
+		runtime.write_to_path(source.into_shared(), &tiles).await?;
+
+		let reader = PipelineReader::open_str(vpl, dir.path(), runtime.clone()).await?;
+		for level in ["0", "1", "2", "3"] {
+			std::fs::rename(tiles.join(level), dir.path().join(level))?;
+		}
+		let coord = TileCoord::new(if vpl.contains("_overview") { 2 } else { 3 }, 1, 1)?;
+		for attempt in 1..=2 {
+			let result = reader.tile(&coord).await;
+			assert!(result.is_err(), "attempt {attempt}: {result:?}");
+		}
+
+		// A conversion reads the stream, and learns of the error from the runtime.
+		let before = runtime.error_count();
+		reader.tile_stream(coord.to_tile_bbox()).await?.to_vec().await;
+		assert!(runtime.error_count() > before, "the stream dropped the error");
+		Ok(())
+	}
+
+	/// A tile that is not there is still no error.
+	#[tokio::test]
+	async fn a_tile_that_does_not_exist_is_no_error() -> Result<()> {
+		let vpl = "from_debug format=png | filter level_max=2 | raster_levels brightness=10";
+		let reader = PipelineReader::open_str(vpl, Path::new("."), TilesRuntime::new_silent()).await?;
+		assert!(reader.tile(&TileCoord::new(3, 1, 1)?).await?.is_none());
+		assert!(reader.tile(&TileCoord::new(2, 1, 1)?).await?.is_some());
 		Ok(())
 	}
 

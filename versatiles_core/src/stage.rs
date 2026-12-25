@@ -16,6 +16,9 @@
 //! - [`spawn`] starts a task in which the current stage stays current, which a
 //!   bare `tokio::spawn` would lose.
 //!
+//! Both also keep the task in the scope of the request it works for, see
+//! [`RequestErrors`].
+//!
 //! Without a current stage, all of this costs nothing: no clock is read.
 
 use std::{
@@ -29,6 +32,8 @@ use std::{
 	task::{Context, Poll},
 	time::Duration,
 };
+
+use crate::RequestErrors;
 
 tokio::task_local! {
 	static CURRENT: Arc<Stage>;
@@ -163,6 +168,11 @@ where
 	F: FnOnce() -> R + Send + 'static,
 	R: Send + 'static,
 {
+	let errors = RequestErrors::current();
+	let f = move || match errors {
+		None => f(),
+		Some(errors) => errors.sync_scope(f),
+	};
 	match Stage::current() {
 		None => tokio::task::spawn_blocking(f),
 		Some(stage) => tokio::task::spawn_blocking(move || {
@@ -183,9 +193,11 @@ where
 	F: Future + Send + 'static,
 	F::Output: Send + 'static,
 {
-	match Stage::current() {
-		None => tokio::spawn(future),
-		Some(stage) => tokio::spawn(CURRENT.scope(stage, future)),
+	match (Stage::current(), RequestErrors::current()) {
+		(None, None) => tokio::spawn(future),
+		(None, Some(errors)) => tokio::spawn(errors.scope(future)),
+		(Some(stage), None) => tokio::spawn(CURRENT.scope(stage, future)),
+		(Some(stage), Some(errors)) => tokio::spawn(CURRENT.scope(stage, errors.scope(future))),
 	}
 }
 

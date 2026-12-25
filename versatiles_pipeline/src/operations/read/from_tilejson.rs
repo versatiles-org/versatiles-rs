@@ -19,7 +19,7 @@ use futures::{StreamExt, stream};
 use tokio::time::sleep;
 use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata, TilesRuntime, Traversal};
 use versatiles_core::{
-	Blob, GeoBBox, TileBBox, TileCompression, TileCoord, TileFormat, TileJSON, TilePyramid, TileStream,
+	Blob, GeoBBox, RequestErrors, TileBBox, TileCompression, TileCoord, TileFormat, TileJSON, TilePyramid, TileStream,
 };
 use versatiles_derive::context;
 
@@ -420,16 +420,15 @@ impl TileSource for Operation {
 	}
 
 	async fn tile(&self, coord: &TileCoord) -> Result<Option<Tile>> {
-		Ok(fetch_tile(
+		let tile = fetch_tile(
 			self.client.clone(),
 			self.tile_url_template.clone(),
 			*coord,
 			self.tile_format,
 			self.max_retries,
 			Some(self.runtime.clone()),
-		)
-		.await
-		.map(|(_, tile)| tile))
+		);
+		RequestErrors::tile_or_error(async { Ok(tile.await.map(|(_, tile)| tile)) }).await
 	}
 
 	async fn tile_coord_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, ()>> {

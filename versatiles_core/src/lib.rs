@@ -56,6 +56,9 @@ pub mod compression;
 /// Helpers for running work across threads.
 pub mod concurrency;
 pub use concurrency::*;
+/// Telling whoever asked for one tile why there is none.
+pub mod request_errors;
+pub use request_errors::RequestErrors;
 pub mod stage;
 pub use stage::{Stage, StageStats};
 pub mod io;
