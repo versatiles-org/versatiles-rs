@@ -152,7 +152,11 @@ impl Operation {
 			);
 		}
 
-		let metadata = TileSourceMetadata::new(tile_format, tile_compression, traversal, Some(pyramid));
+		let preferred_traversal = super::gathering::preferred_traversal(&sources, &traversal);
+		let mut metadata = TileSourceMetadata::new(tile_format, tile_compression, traversal, Some(pyramid));
+		if let Some(preferred) = preferred_traversal {
+			metadata.set_preferred_traversal(preferred);
+		}
 		tilejson.tile_schema = merged_schema(&sources);
 		metadata.update_tilejson(&mut tilejson);
 
@@ -287,7 +291,7 @@ mod tests {
 	use futures::future::BoxFuture;
 	use itertools::Itertools;
 	use pretty_assertions::assert_eq;
-	use versatiles_container::{DataLocation, TileSource};
+	use versatiles_container::{DataLocation, TileSource, TraversalOrder};
 	use versatiles_core::{Blob, TileCompression, TileFormat, TilePyramid};
 
 	use super::*;
@@ -520,6 +524,35 @@ mod tests {
 			]
 		);
 
+		Ok(())
+	}
+
+	/// The order a source is cheapest to read in gets through the merge.
+	#[tokio::test]
+	async fn a_merge_keeps_the_preferred_order() -> Result<()> {
+		let factory = PipelineFactory::new_dummy_reader(Box::new(
+			|location: DataLocation,
+			 _ssh_identity: Option<std::path::PathBuf>|
+			 -> BoxFuture<Result<Box<dyn TileSource>>> {
+				Box::pin(async move {
+					let mut source = DummyVectorSource::new(&[], Some(TilePyramid::new_full_up_to(3)));
+					if location.to_string() == "picky.pbf" {
+						source.set_preferred_traversal(Traversal::new(TraversalOrder::DepthFirst, 16, 16)?);
+					}
+					Ok(Box::new(source) as Box<dyn TileSource>)
+				})
+			},
+		));
+		let op = factory
+			.operation_from_vpl(
+				r#"from_merged_vector [ from_container filename="any.pbf", from_container filename="picky.pbf" ]"#,
+			)
+			.await?;
+		assert_eq!(
+			op.metadata().preferred_traversal(),
+			Some(&Traversal::new(TraversalOrder::DepthFirst, 16, 16)?)
+		);
+		assert!(op.metadata().traversal().is_any(), "it is only a preference");
 		Ok(())
 	}
 

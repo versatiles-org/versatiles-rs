@@ -94,7 +94,11 @@ impl Operation {
 			);
 		}
 
-		let metadata = TileSourceMetadata::new(tile_format, tile_compression, traversal, Some(pyramid));
+		let preferred_traversal = super::gathering::preferred_traversal(&sources, &traversal);
+		let mut metadata = TileSourceMetadata::new(tile_format, tile_compression, traversal, Some(pyramid));
+		if let Some(preferred) = preferred_traversal {
+			metadata.set_preferred_traversal(preferred);
+		}
 		tilejson.tile_schema = merged_schema(&sources);
 		metadata.update_tilejson(&mut tilejson);
 
@@ -396,6 +400,29 @@ mod tests {
 			*op.metadata().traversal(),
 			Traversal::new(TraversalOrder::PMTiles, 4, 16).unwrap()
 		);
+	}
+
+	/// An overview in a stack is read depth-first, so that it builds every
+	/// block once. The stack used to drop that preference, and the overview was
+	/// read lowest zoom first, building everything several times.
+	#[tokio::test]
+	async fn an_overview_in_a_stack_is_read_in_the_order_it_prefers() -> Result<()> {
+		let color = "from_color color=FF0000 format=png tile_size=256";
+		let stack = |overview: &str| {
+			format!("from_stacked [ {color} | filter level_min=5 level_max=5 {overview}, {color} | filter level_max=2 ]")
+		};
+		let factory = PipelineFactory::new_dummy();
+
+		let op = factory.operation_from_vpl(&stack("| raster_overview")).await?;
+		assert_eq!(
+			op.metadata().preferred_traversal(),
+			Some(&Traversal::new(TraversalOrder::DepthFirst, 16, 16)?)
+		);
+		assert!(op.metadata().traversal().is_any(), "it is only a preference");
+
+		let op = factory.operation_from_vpl(&stack("")).await?;
+		assert_eq!(op.metadata().preferred_traversal(), None);
+		Ok(())
 	}
 
 	/// A source whose `tile_stream` fails used to panic the stream; it is

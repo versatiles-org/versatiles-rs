@@ -14,7 +14,7 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 use futures::{StreamExt, stream::FuturesUnordered};
-use versatiles_container::TileSource;
+use versatiles_container::{TileSource, Traversal};
 use versatiles_core::{ConcurrencyLimits, TileBBox, TileCoord, TileStream};
 
 /// Number of read chunks processed concurrently while gathering source tiles:
@@ -78,6 +78,24 @@ pub fn coord_concurrency(tiles_per_coord: usize) -> usize {
 pub fn chunk_concurrency(tiles_per_chunk: usize) -> usize {
 	let by_budget = (max_tiles_in_flight() / tiles_per_chunk.max(1)).max(1);
 	by_budget.min(ConcurrencyLimits::default().io_bound)
+}
+
+/// The order several `sources` are cheapest to read in together, if any of them
+/// has a preference, such as an overview. `traversal` is what all of them can
+/// do; a preference that does not fit into it is dropped.
+///
+/// An operation that combines sources has to pass this on: without it, an
+/// overview inside is read lowest zoom first and builds its tiles several times.
+#[must_use]
+pub fn preferred_traversal(sources: &[Box<dyn TileSource>], traversal: &Traversal) -> Option<Traversal> {
+	sources
+		.iter()
+		.filter_map(|source| source.metadata().preferred_traversal().cloned())
+		// Where two preferences do not go together, the first source's wins: in
+		// a stack, that is the one that is read everywhere.
+		.reduce(|first, other| first.intersected(&other).unwrap_or(first))?
+		.intersected(traversal)
+		.ok()
 }
 
 /// Collect the union of tile coordinates from multiple sources into a single stream.

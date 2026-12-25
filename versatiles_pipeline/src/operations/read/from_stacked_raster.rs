@@ -331,20 +331,6 @@ async fn tile(coord: TileCoord, entries: Vec<SourceEntry>, has_own_tile: bool) -
 	Ok(tile.map(|t| (coord, t)))
 }
 
-/// The order a stack of `sources` is cheapest to read in, if any of them has a
-/// preference. `traversal` is what all of them can do; a preference that does
-/// not fit into it is dropped.
-fn preferred_traversal(sources: &[Box<dyn TileSource>], traversal: &Traversal) -> Option<Traversal> {
-	sources
-		.iter()
-		.filter_map(|source| source.metadata().preferred_traversal().cloned())
-		// Where two preferences do not go together, the upper layer's wins: it
-		// is the one that is read everywhere.
-		.reduce(|above, below| above.intersected(&below).unwrap_or(above))?
-		.intersected(traversal)
-		.ok()
-}
-
 /// The layers of the stack. With `fill_up_to`, each source is wrapped so that
 /// it has a tile everywhere up to that level.
 async fn source_entries(
@@ -465,7 +451,7 @@ impl Operation {
 		let level_max = pyramid
 			.level_max()
 			.ok_or_else(|| anyhow::anyhow!("combined source pyramid is empty"))?;
-		let preferred_traversal = preferred_traversal(&original_sources, &traversal);
+		let preferred_traversal = super::gathering::preferred_traversal(&original_sources, &traversal);
 		let mut metadata = TileSourceMetadata::new(tile_format, tile_compression, traversal, Some(pyramid));
 		if let Some(preferred) = preferred_traversal {
 			metadata.set_preferred_traversal(preferred);

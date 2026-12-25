@@ -90,6 +90,11 @@ impl DummyVectorSource {
 	}
 
 	#[allow(dead_code, reason = "a test-support setter; used only under cfg(test)")]
+	pub fn set_preferred_traversal(&mut self, traversal: Traversal) {
+		self.metadata.set_preferred_traversal(traversal);
+	}
+
+	#[allow(dead_code, reason = "a test-support setter; used only under cfg(test)")]
 	/// Gives every layer this extent instead of 4096.
 	pub fn set_extent(&mut self, extent: u32) {
 		self.extent = extent;
