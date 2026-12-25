@@ -60,6 +60,20 @@ impl Tile {
 		Ok(self.blob.expect("blob materialized above"))
 	}
 
+	/// The tile with nothing but its encoded blob: encoded now, with its own
+	/// format, quality and effort, if it was not yet, and without the decoded
+	/// content, which takes many times the memory.
+	///
+	/// Whoever takes the blob later gets the bytes it would have got anyway.
+	/// Not for a tile whose format or quality is still to be changed: it would
+	/// be decoded and encoded a second time.
+	#[context("encoding tile")]
+	pub(crate) fn into_encoded(mut self) -> Result<Self> {
+		self.materialize_blob()?;
+		self.content = None;
+		Ok(self)
+	}
+
 	#[context("converting tile into content")]
 	pub(super) fn into_content(mut self) -> Result<TileContent> {
 		self.materialize_content()?;

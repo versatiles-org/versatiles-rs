@@ -97,10 +97,7 @@ pub trait TileSourceTraverseExt: TileSource {
 								let c = cache.clone();
 								async move {
 									let tile_stream = self.tile_stream(bbox).await?.inspect(move |_, _| tracker.inc(1));
-
-									c.append_stream(index, tile_stream.inner).await?;
-
-									Ok::<_, anyhow::Error>(())
+									buffer_encoded(&c, index, tile_stream).await
 								}
 							})
 							.buffer_unordered(limits.io_bound) // I/O-bound: reading tiles from disk/network
@@ -161,6 +158,37 @@ pub trait TileSourceTraverseExt: TileSource {
 	}
 }
 
+/// Adds `tiles` to the entry `index` of `cache`, encoded.
+///
+/// Tiles wait there until a whole block of the destination is complete, up to
+/// 256×256 of them per zoom level. An operation such as an overview delivers
+/// them as pixels, which took gigabytes, in memory or on disk. The destination
+/// encodes every tile as it is, so doing it here changes nothing but the time.
+async fn buffer_encoded(
+	cache: &TraversalCache<(TileCoord, Tile)>,
+	index: usize,
+	tiles: TileStream<'_, Tile>,
+) -> Result<()> {
+	// The cache takes tiles, not errors: the first error ends the stream, and
+	// is returned once the cache is done with it.
+	let mut failure = None;
+	let encoded =
+		tiles
+			.map_parallel_try(|_coord, tile| tile.into_encoded())
+			.inner
+			.scan(&mut failure, |failure, (coord, tile)| {
+				futures::future::ready(match tile {
+					Ok(tile) => Some((coord, tile)),
+					Err(error) => {
+						**failure = Some(error);
+						None
+					}
+				})
+			});
+	cache.append_stream(index, encoded).await?;
+	failure.map_or(Ok(()), Err)
+}
+
 /// The order to read a source in, given what the destination requires.
 ///
 /// A preference is honoured whenever it can feed the destination at all —
@@ -204,6 +232,7 @@ mod tests {
 	use async_trait::async_trait;
 	use rstest::rstest;
 	use versatiles_core::{Blob, TileCompression, TileFormat, TileJSON, TilePyramid};
+	use versatiles_image::{DynamicImage, ImageBuffer, Rgba};
 
 	use super::*;
 	use crate::{SourceType, TileSourceMetadata, TilesRuntime, TraversalOrder};
@@ -728,6 +757,137 @@ mod tests {
 		let coords = received_coords.lock().unwrap();
 		// Levels 4-5: 256 + 1024 = 1280 tiles
 		assert_eq!(coords.len(), 1280);
+		Ok(())
+	}
+
+	/// A source of tiles that are not encoded yet, as an overview delivers them.
+	#[derive(Debug)]
+	struct ImageReader {
+		metadata: TileSourceMetadata,
+		tilejson: TileJSON,
+		alpha: u8,
+	}
+
+	impl ImageReader {
+		fn new(format: TileFormat, alpha: u8) -> Result<Self> {
+			let traversal = Traversal::new(TraversalOrder::DepthFirst, 1, 8)?;
+			// Read depth-first, the four blocks of level 4 come between those of
+			// level 5, so they have to wait for each other. Those of level 5
+			// arrive together and are passed on without the buffer.
+			let mut pyramid = TilePyramid::new_full_up_to(5);
+			pyramid.set_level_min(4);
+			Ok(Self {
+				metadata: TileSourceMetadata::new(format, TileCompression::Uncompressed, traversal, Some(pyramid)),
+				tilejson: TileJSON::default(),
+				alpha,
+			})
+		}
+
+		/// A tile with enough texture for a lossy encoder to lose some of it.
+		/// Every second one is to be encoded without loss, as heights are.
+		fn image_tile(coord: TileCoord, format: TileFormat, alpha: u8) -> Tile {
+			let image = ImageBuffer::from_fn(16, 16, |x, y| {
+				let value = |factor: u32| u8::try_from((x * factor + y * 7 + coord.x * 11 + coord.y * 13) % 256).unwrap();
+				Rgba([value(31), value(57), value(91), alpha])
+			});
+			let mut tile = Tile::from_image(DynamicImage::ImageRgba8(image), format).unwrap();
+			tile.set_format_quality(coord.x.is_multiple_of(2).then_some(100));
+			tile
+		}
+	}
+
+	#[async_trait]
+	impl TileSource for ImageReader {
+		fn source_type(&self) -> Arc<SourceType> {
+			SourceType::new_container("test", "test://")
+		}
+
+		fn metadata(&self) -> &TileSourceMetadata {
+			&self.metadata
+		}
+
+		fn tilejson(&self) -> &TileJSON {
+			&self.tilejson
+		}
+
+		async fn tile_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, Tile>> {
+			let (format, alpha) = (*self.metadata.tile_format(), self.alpha);
+			let tiles = bbox.iter_coords().map(|c| (c, Self::image_tile(c, format, alpha)));
+			Ok(TileStream::from_vec(tiles.collect()))
+		}
+
+		async fn tile_coord_stream(&self, bbox: TileBBox) -> Result<TileStream<'static, ()>> {
+			Ok(TileStream::from_vec(bbox.iter_coords().map(|c| (c, ())).collect()))
+		}
+	}
+
+	/// Tiles wait for their block encoded. As pixels, those of one 256×256
+	/// block of an overview took gigabytes, in memory or on disk.
+	///
+	/// Encoding them earlier must not change them: the bytes are the ones the
+	/// writer would have got by encoding the tile itself.
+	#[rstest]
+	#[case::in_memory(false)]
+	#[case::on_disk(true)]
+	#[tokio::test]
+	async fn tiles_are_buffered_encoded_and_unchanged(#[case] on_disk: bool) -> Result<()> {
+		let temp_dir = tempfile::TempDir::new()?;
+		let runtime = if on_disk {
+			TilesRuntime::builder().with_disk_cache(temp_dir.path()).build()
+		} else {
+			TilesRuntime::builder().with_memory_cache().build()
+		};
+
+		let count = Arc::new(AtomicU64::new(0));
+		let counter = count.clone();
+		ImageReader::new(TileFormat::WEBP, 200)?
+			.traverse_all_tiles(
+				&Traversal::new(TraversalOrder::AnyOrder, 16, 16)?,
+				|_bbox, stream| {
+					let count = counter.clone();
+					Box::pin(async move {
+						for (coord, tile) in stream.to_vec().await {
+							if coord.level == 4 {
+								assert!(
+									tile.has_blob() && !tile.has_content(),
+									"{coord:?} was buffered as pixels"
+								);
+							}
+							let expected = ImageReader::image_tile(coord, TileFormat::WEBP, 200);
+							assert_eq!(
+								tile.into_blob(&TileCompression::Uncompressed)?,
+								expected.into_blob(&TileCompression::Uncompressed)?,
+								"{coord:?} was changed"
+							);
+							count.fetch_add(1, Ordering::SeqCst);
+						}
+						Ok(())
+					})
+				},
+				runtime,
+			)
+			.await?;
+		assert_eq!(count.load(Ordering::SeqCst), 256 + 1024);
+		Ok(())
+	}
+
+	/// A tile that cannot be encoded fails the traversal, with the reason.
+	#[tokio::test]
+	async fn a_tile_that_cannot_be_encoded_for_the_buffer_is_an_error() -> Result<()> {
+		let result = ImageReader::new(TileFormat::JPG, 200)?
+			.traverse_all_tiles(
+				&Traversal::new(TraversalOrder::AnyOrder, 16, 16)?,
+				|_bbox, stream| {
+					Box::pin(async move {
+						stream.to_vec().await;
+						Ok(())
+					})
+				},
+				TilesRuntime::new_silent(),
+			)
+			.await;
+		let error = format!("{:#}", result.expect_err("a translucent tile is no JPEG"));
+		assert!(error.contains("encoding 16x16 Rgba8 as JPG"), "{error}");
 		Ok(())
 	}
 
