@@ -2,7 +2,7 @@ use std::{fmt::Debug, sync::Arc};
 
 use anyhow::Result;
 use async_trait::async_trait;
-use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata};
+use versatiles_container::{ReadPlan, SourceType, Tile, TileSource, TileSourceMetadata};
 use versatiles_core::{TileBBox, TileCoord, TileJSON, TileStream, ZoomLevel};
 use versatiles_image::traits::DynamicImageTraitOperation;
 
@@ -73,6 +73,10 @@ impl TileSource for Operation {
 
 	fn source_type(&self) -> Arc<SourceType> {
 		SourceType::new_processor("raster_overview", self.core.source.source_type())
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		self.core.prepare(plan).await
 	}
 
 	/// Overridden so a single tile is answered under a read budget, which the
@@ -870,6 +874,72 @@ mod tests {
 
 		Ok(())
 	}
+
+	/// `convert` announces its requests, so that no block is made without need or
+	/// kept after its last use.
+	#[rstest::rstest]
+	#[case::everything(0..=6, true, 0)]
+	// `--min-zoom` at the base: nothing is composed, so nothing is scaled.
+	#[case::only_the_base(6..=6, false, 0)]
+	// `--max-zoom`: 16 + 4 blocks of the levels 6 and 5 have to be built on
+	// demand. Each is used right away, so none has to wait.
+	#[case::only_low_levels(0..=4, true, 20)]
+	#[tokio::test]
+	async fn a_conversion_keeps_only_blocks_it_needs(
+		#[case] levels: std::ops::RangeInclusive<u8>,
+		#[case] keeps_blocks: bool,
+		#[case] on_demand: usize,
+	) -> Result<()> {
+		use versatiles_container::{TileSourceTraverseExt, TilesConvertReader, TilesConverterParameters};
+
+		let source = DummyImageSource::from_color(
+			&[200, 100, 50],
+			256,
+			TileFormat::PNG,
+			Some(TilePyramid::new_full_up_to(6)),
+		)?;
+		let op = Arc::new(
+			Operation::build(
+				VPLNode::try_from_str("raster_overview").unwrap(),
+				Box::new(source),
+				&PipelineFactory::new_dummy(),
+			)
+			.await?,
+		);
+		let mut exported = TilePyramid::new_full_up_to(6);
+		exported.set_level_min(*levels.start());
+		exported.set_level_max(*levels.end());
+		let tiles = exported.count_tiles();
+		let parameters = TilesConverterParameters {
+			tile_pyramid: Some(exported),
+			..Default::default()
+		};
+		let shared: versatiles_container::SharedTileSource = op.clone();
+		let reader = TilesConvertReader::new_from_reader(shared, parameters).await?;
+		let count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+		let counter = Arc::clone(&count);
+		reader
+			.traverse_all_tiles(
+				&Traversal::new_any_size(16, 16)?,
+				move |_bbox, stream| {
+					let counter = Arc::clone(&counter);
+					Box::pin(async move {
+						counter.fetch_add(stream.drain_and_count().await, std::sync::atomic::Ordering::Relaxed);
+						Ok(())
+					})
+				},
+				versatiles_container::TilesRuntime::new_silent(),
+			)
+			.await?;
+
+		assert_eq!(count.load(std::sync::atomic::Ordering::Relaxed), tiles);
+		let (computed, peak) = op.core.cache.stats();
+		assert_eq!(computed, on_demand, "blocks built on demand");
+		assert_eq!(peak > 0, keeps_blocks, "peak: {peak} bytes");
+		assert_eq!(cached_blocks(&op).await, 0, "blocks left at the end");
+		Ok(())
+	}
+
 	/// A depth-first pass must read every source tile exactly once.
 	///
 	/// This is the whole reason the cache exists. Composing a level consumes

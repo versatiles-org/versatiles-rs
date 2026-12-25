@@ -7,16 +7,18 @@ use anyhow::{Result, ensure};
 use futures::FutureExt;
 use imageproc::image::{DynamicImage, GenericImage};
 use versatiles_container::{
-	Tile, TileSource, TileSourceMetadata, TileStreamErrorExt, TilesRuntime, Traversal, TraversalOrder,
+	ReadPlan, Tile, TileSource, TileSourceMetadata, TileStreamErrorExt, TilesRuntime, Traversal, TraversalOrder,
 };
 use versatiles_core::{
 	Blob, CancelToken, RequestErrors, SharedWork, TileBBox, TileBBoxMap, TileCoord, TileJSON, TileStream,
 };
 use versatiles_derive::context;
 
-use super::{overview_cache::BlockCache, source_tile_size::source_tile_size};
-
-static BLOCK_TILE_COUNT: u32 = 16;
+use super::{
+	overview_cache::BlockCache,
+	overview_schedule::{BLOCK_TILE_COUNT, Schedule, block_bbox, blocks_covering, child_blocks},
+	source_tile_size::source_tile_size,
+};
 
 /// Tile size assumed when a source declares none and none could be measured.
 const DEFAULT_TILE_SIZE: u32 = 512;
@@ -279,17 +281,20 @@ impl OverviewCore {
 		})
 	}
 
-	/// The block a cache key stands for: `BLOCK_TILE_COUNT` tiles square, or
-	/// the whole level when the level is smaller than one block.
-	fn block_bbox(key: TileCoord) -> Result<TileBBox> {
-		let size = BLOCK_TILE_COUNT.min(1u32 << key.level);
-		TileBBox::from_min_and_size(key.level, key.x, key.y, size, size)
-	}
-
-	/// The blocks covering `bbox`, in the grid the cache is keyed on.
-	fn blocks_covering(bbox: TileBBox) -> Vec<TileBBox> {
-		let size = BLOCK_TILE_COUNT.min(bbox.max_count());
-		bbox.rounded(size).iter_grid(size).collect()
+	/// Works out from `plan` how long each block is needed, and passes on what
+	/// is going to be read from the source.
+	///
+	/// Starts with an empty cache, so that the source gets exactly the requests
+	/// it is told about.
+	#[context("Failed to prepare the overview")]
+	pub async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		let pyramid = self
+			.metadata
+			.tile_pyramid()
+			.ok_or_else(|| anyhow::anyhow!("tile_pyramid not set on overview"))?;
+		let (schedule, source_plan) = Schedule::new(plan, &pyramid, self.level_base)?;
+		self.cache.follow(schedule);
+		self.source.prepare(&source_plan).await
 	}
 
 	/// Full-size images for `bbox`: read from the source at the base level,
@@ -386,7 +391,7 @@ impl OverviewCore {
 
 	#[context("Failed to compute the scaled block at {key:?}")]
 	async fn compute_scaled_block(&self, key: TileCoord, budget: Option<Arc<ReadBudget>>) -> Result<ScaledBlock> {
-		let bbox = Self::block_bbox(key)?;
+		let bbox = block_bbox(key)?;
 		log::trace!("overview: computing scaled block {bbox:?}");
 		let container = self.full_images(bbox, budget).await?;
 		let (entries, _) = self.scale_and_emit(container, None, true).await?;
@@ -424,11 +429,7 @@ impl OverviewCore {
 		let full_size = self.tile_size;
 		let half_size = self.tile_size / 2;
 
-		// Collected rather than iterated lazily: `iter_grid` hands back a boxed
-		// iterator that is not `Send`, and this loop awaits inside.
-		let children: Vec<TileBBox> = block.leveled_up().iter_grid(BLOCK_TILE_COUNT).collect();
-
-		for child in children {
+		for child in child_blocks(block) {
 			CancelToken::current().check()?;
 			let key = child.min_tile()?;
 
@@ -636,7 +637,7 @@ impl OverviewCore {
 
 		// The same first step as `tile_stream_within`.
 		let mut todo: Vec<TileBBox> = Vec::new();
-		for block in Self::blocks_covering(bbox) {
+		for block in blocks_covering(bbox) {
 			if self.metadata.intersection_bbox(&block).is_empty() {
 				continue;
 			}
@@ -659,14 +660,13 @@ impl OverviewCore {
 			}
 
 			let block = bbox.rounded(BLOCK_TILE_COUNT.min(bbox.max_count()));
-			let children: Vec<TileBBox> = block.leveled_up().iter_grid(BLOCK_TILE_COUNT).collect();
-			for child in children {
+			for child in child_blocks(block) {
 				if self.metadata.intersection_bbox(&child).is_empty() {
 					continue;
 				}
 				let key = child.min_tile()?;
 				if self.cache.peek(key).await.is_none() {
-					todo.push(Self::block_bbox(key)?);
+					todo.push(block_bbox(key)?);
 				}
 			}
 		}
@@ -691,7 +691,7 @@ impl OverviewCore {
 
 		let mut tiles: Vec<(TileCoord, Tile)> = Vec::new();
 
-		for block in Self::blocks_covering(bbox) {
+		for block in blocks_covering(bbox) {
 			// What the source can possibly have in this block. An empty
 			// intersection is ordinary for any raster that does not cover the
 			// whole world: below the base level a request outside the data's
@@ -718,14 +718,16 @@ impl OverviewCore {
 			// block is only remembered once what was computed covers everything
 			// the source has here — which is exactly what a traversal asks for,
 			// since it clips its blocks to the pyramid too. Level 0 has nothing
-			// above it to be composed into and is never worth keeping.
-			let worth_caching = block.level() > 0 && wanted.includes_bbox(&present);
+			// above it to be composed into and is never worth keeping, and with a
+			// plan, neither is a block that no exported tile is composed from.
+			let key = block.min_tile()?;
+			let worth_caching = block.level() > 0 && wanted.includes_bbox(&present) && self.cache.has_use_for(key).await;
 
 			let container = self.full_images(wanted, budget.clone()).await?;
 			let (entries, block_tiles) = self.scale_and_emit(container, Some(bbox), worth_caching).await?;
 
 			if worth_caching {
-				self.cache.produce(block.min_tile()?, Arc::new(entries)).await;
+				self.cache.produce(key, Arc::new(entries)).await;
 			}
 			tiles.extend(block_tiles);
 		}

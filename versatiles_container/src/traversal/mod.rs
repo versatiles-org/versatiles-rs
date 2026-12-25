@@ -13,7 +13,7 @@ mod traits;
 use anyhow::Result;
 pub use order::TraversalOrder;
 pub use processing::{TraversalTranslation, TraversalTranslationStep, translate_traversals, translation_between};
-pub use read_plan::ReadPlan;
+pub use read_plan::{ReadPlan, ReadProgress};
 pub use size::TraversalSize;
 pub use traits::TileSourceTraverseExt;
 use versatiles_core::{TileBBox, TilePyramid};

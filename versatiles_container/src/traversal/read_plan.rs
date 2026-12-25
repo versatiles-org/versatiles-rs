@@ -73,10 +73,24 @@ impl ReadPlan {
 	/// dropped.
 	#[must_use]
 	pub fn map_boxes(&self, map: impl Fn(TileBBox) -> TileBBox) -> Self {
-		Self::with_progress(
-			self.steps().map(|step| step.iter().map(|bbox| map(*bbox))),
-			self.progress.clone(),
-		)
+		self.with_boxes(self.steps().map(|step| step.iter().map(|bbox| map(*bbox))))
+	}
+
+	/// The plan for the source of an operation that requests other boxes than it
+	/// is asked for, given for each step of this plan.
+	///
+	/// Shares the progress with this plan.
+	///
+	/// # Panics
+	/// Panics if `steps` has another length than this plan.
+	#[must_use]
+	pub fn with_boxes<S>(&self, steps: impl IntoIterator<Item = S>) -> Self
+	where
+		S: IntoIterator<Item = TileBBox>,
+	{
+		let plan = Self::with_progress(steps, self.progress.clone());
+		assert_eq!(plan.ends.len(), self.ends.len(), "a derived plan needs the same steps");
+		plan
 	}
 
 	/// The boxes of each step.
@@ -91,11 +105,13 @@ impl ReadPlan {
 	/// Once everything is read, it is the number of steps.
 	#[must_use]
 	pub fn current_step(&self) -> usize {
-		self.progress.0.load(Ordering::Acquire)
+		self.progress.current_step()
 	}
 
-	/// The progress of this plan and of every plan derived from it.
-	pub(crate) fn progress(&self) -> ReadProgress {
+	/// The progress of this plan and of every plan derived from it, to keep
+	/// without the boxes.
+	#[must_use]
+	pub fn progress(&self) -> ReadProgress {
 		self.progress.clone()
 	}
 }
@@ -112,11 +128,17 @@ impl std::fmt::Debug for ReadPlan {
 }
 
 /// How far a [`ReadPlan`] has been read. Separate from the plan, so that who
-/// counts the steps does not have to keep the list.
+/// only needs the steps does not have to keep the boxes.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct ReadProgress(Arc<AtomicUsize>);
+pub struct ReadProgress(Arc<AtomicUsize>);
 
 impl ReadProgress {
+	/// See [`ReadPlan::current_step`].
+	#[must_use]
+	pub fn current_step(&self) -> usize {
+		self.0.load(Ordering::Acquire)
+	}
+
 	/// Records that every box of the current step is read.
 	pub(crate) fn finish_step(&self) {
 		self.0.fetch_add(1, Ordering::Release);

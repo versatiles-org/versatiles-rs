@@ -14,6 +14,7 @@ pub mod grid_zoom;
 pub mod location;
 pub mod overview;
 pub mod overview_cache;
+pub mod overview_schedule;
 mod pipeline_reader;
 pub mod quality;
 pub mod separator;

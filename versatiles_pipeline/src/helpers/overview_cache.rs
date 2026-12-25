@@ -19,9 +19,16 @@
 //!
 //! The two allocations are separate on purpose: no amount of pressure in the
 //! reuse tier can evict something the traversal is still owed.
+//!
+//! That is how it works for requests that nobody announced. A conversion
+//! announces all of them, and with a [`Schedule`] made from that, nothing has to
+//! be guessed: a block is **pending** until its last use and dropped after it.
+//! The reuse tier is left to requests from elsewhere, so the reservation gets
+//! the whole budget. If that is not enough, the blocks that are cheapest to build
+//! again are dropped.
 
 use std::{
-	collections::{HashMap, VecDeque},
+	collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
 	sync::{
 		Arc, Mutex,
 		atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -31,7 +38,10 @@ use std::{
 use moka::{future::Cache, policy::EvictionPolicy};
 use versatiles_core::TileCoord;
 
-use super::overview::{ScaledBlock, estimate_entry_bytes};
+use super::{
+	overview::{ScaledBlock, estimate_entry_bytes},
+	overview_schedule::Schedule,
+};
 
 /// Memory the cache may use, unless [`CACHE_BUDGET_ENV`] says otherwise.
 ///
@@ -49,22 +59,101 @@ const CACHE_BUDGET_ENV: &str = "VERSATILES_OVERVIEW_CACHE_MB";
 /// any realistic pyramid.
 const PENDING_SHARE: usize = 2;
 
-/// Blocks produced but not yet consumed, with the order they arrived in.
+/// Blocks produced but not yet consumed.
 #[derive(Default)]
 struct Pending {
-	blocks: HashMap<TileCoord, ScaledBlock>,
+	/// The blocks, with the first step that no longer needs them, if there is a
+	/// schedule.
+	blocks: HashMap<TileCoord, (ScaledBlock, Option<u32>)>,
+	/// The blocks without a schedule, in the order they arrived in.
 	order: VecDeque<TileCoord>,
+	/// The scheduled blocks, by the step that no longer needs them.
+	ends: BTreeMap<u32, HashSet<TileCoord>>,
+	/// The scheduled blocks, those that are cheapest to do without last.
+	by_cost: BTreeSet<Cost>,
 	bytes: usize,
+}
+
+/// Orders scheduled blocks from the most expensive to do without to the
+/// cheapest, as level, end, x and y.
+///
+/// A block next to the base is one read to build again, and each level further
+/// away takes four times as many. Of one level, the block that is needed for
+/// longest goes first.
+type Cost = (u8, u32, u32, u32);
+
+fn cost(key: TileCoord, until: u32) -> Cost {
+	(key.level, until, key.x, key.y)
+}
+
+impl Pending {
+	fn insert(&mut self, key: TileCoord, block: ScaledBlock, until: Option<u32>) {
+		if self.blocks.contains_key(&key) {
+			return;
+		}
+		if let Some(until) = until {
+			self.ends.entry(until).or_default().insert(key);
+			self.by_cost.insert(cost(key, until));
+		} else {
+			self.order.push_back(key);
+		}
+		self.bytes += estimate_entry_bytes(&block);
+		self.blocks.insert(key, (block, until));
+	}
+
+	fn remove(&mut self, key: TileCoord) -> Option<ScaledBlock> {
+		let (block, until) = self.blocks.remove(&key)?;
+		self.bytes = self.bytes.saturating_sub(estimate_entry_bytes(&block));
+		if let Some(until) = until {
+			self.by_cost.remove(&cost(key, until));
+			if let Some(keys) = self.ends.get_mut(&until) {
+				keys.remove(&key);
+				if keys.is_empty() {
+					self.ends.remove(&until);
+				}
+			}
+		} else {
+			self.order.retain(|k| k != &key);
+		}
+		Some(block)
+	}
+
+	/// Drops the blocks that `step` and all later ones do without.
+	fn expire(&mut self, step: u32) {
+		while let Some(end) = self.ends.first_entry()
+			&& *end.key() <= step
+		{
+			for key in end.remove() {
+				self.remove(key);
+			}
+		}
+	}
+
+	/// The block to give up first: the oldest, or with a schedule the cheapest
+	/// to do without.
+	fn next_to_shed(&self) -> Option<TileCoord> {
+		if let Some(key) = self.order.front() {
+			return Some(*key);
+		}
+		let (level, _, x, y) = *self.by_cost.last()?;
+		Some(TileCoord { level, x, y })
+	}
 }
 
 /// The two-tier store of scaled blocks.
 pub struct BlockCache {
 	pending: Mutex<Pending>,
 	pending_limit: usize,
+	/// The whole budget, which the reservation may use with a schedule.
+	budget: usize,
 	peak_pending_bytes: AtomicUsize,
 	/// Set once the pending tier has had to shed a block, so the warning that
 	/// the guarantee no longer holds is printed once rather than per block.
 	demotion_warned: AtomicBool,
+
+	/// How long each block is needed, while a conversion is carried out that
+	/// has announced its requests.
+	schedule: Mutex<Option<Arc<Schedule>>>,
 
 	/// One LRU per zoom level, `0..=level_base`.
 	reuse: Vec<Cache<TileCoord, ScaledBlock>>,
@@ -118,10 +207,52 @@ impl BlockCache {
 		Self {
 			pending: Mutex::new(Pending::default()),
 			pending_limit,
+			budget,
 			peak_pending_bytes: AtomicUsize::new(0),
 			demotion_warned: AtomicBool::new(false),
+			schedule: Mutex::new(None),
 			reuse,
 			blocks_computed: AtomicUsize::new(0),
+		}
+	}
+
+	/// Keeps blocks from now on for as long as `schedule` needs them, starting
+	/// with none.
+	pub fn follow(&self, schedule: Schedule) {
+		*self.pending.lock().expect("poisoned pending lock") = Pending::default();
+		for tier in &self.reuse {
+			tier.invalidate_all();
+		}
+		*self.schedule.lock().expect("poisoned schedule lock") = Some(Arc::new(schedule));
+	}
+
+	/// The schedule and its current step, unless there is none or it is
+	/// finished. Drops the blocks that were needed until here.
+	fn schedule(&self) -> Option<(Arc<Schedule>, u32)> {
+		let mut slot = self.schedule.lock().expect("poisoned schedule lock");
+		let schedule = Arc::clone(slot.as_ref()?);
+		let step = schedule.current_step();
+		if step.is_none() {
+			*slot = None;
+		}
+		drop(slot);
+		self
+			.pending
+			.lock()
+			.expect("poisoned pending lock")
+			.expire(step.unwrap_or(u32::MAX));
+		Some((schedule, step?))
+	}
+
+	/// Whether it is worth making the scaled block at `key`, now that its tiles
+	/// are at hand.
+	///
+	/// Without a schedule, someone may always ask for it. With one, it is known
+	/// whether a tile is composed from it, and it may be there already.
+	pub async fn has_use_for(&self, key: TileCoord) -> bool {
+		match self.schedule().map(|(schedule, step)| (schedule.need(key), step)) {
+			Some((Some(need), step)) => need.until > step && self.peek(key).await.is_none(),
+			_ => true,
 		}
 	}
 
@@ -130,19 +261,34 @@ impl BlockCache {
 	/// It stays put until [`consume`](Self::consume) takes it, unless the
 	/// pending tier overflows — see [`Self::shed`].
 	pub async fn produce(&self, key: TileCoord, block: ScaledBlock) {
-		let bytes = estimate_entry_bytes(&block);
+		let until = match self.schedule() {
+			None => None,
+			Some((schedule, step)) => match schedule.need(key) {
+				Some(need) if need.until > step => Some(need.until),
+				Some(_) => return,
+				// Made for a request from elsewhere, so nobody is scheduled to
+				// consume it.
+				None => return self.store(key, block).await,
+			},
+		};
+		self.reserve(key, block, until).await;
+	}
 
+	/// Puts a block into the reservation, and makes room for it there.
+	async fn reserve(&self, key: TileCoord, block: ScaledBlock, until: Option<u32>) {
 		let shed = {
 			let mut pending = self.pending.lock().expect("poisoned pending lock");
-			if pending.blocks.insert(key, block).is_none() {
-				pending.order.push_back(key);
-				pending.bytes += bytes;
-			}
+			pending.insert(key, block, until);
 			self.peak_pending_bytes.fetch_max(pending.bytes, Ordering::Relaxed);
-			Self::over_limit(&mut pending, self.pending_limit)
+			let limit = if until.is_some() {
+				self.budget
+			} else {
+				self.pending_limit
+			};
+			Self::over_limit(&mut pending, limit)
 		};
 
-		self.shed(shed).await;
+		self.shed(shed, until.is_some()).await;
 	}
 
 	/// Hand the block at `key` to the consumer that is about to build the level
@@ -151,14 +297,22 @@ impl BlockCache {
 	/// The traversal schedules exactly one consumer per block, so a pending
 	/// block is owed to whoever calls this — after which it is only worth
 	/// keeping in case a later request happens to want it again.
+	///
+	/// With a schedule, the block stays in the reservation as long as it is
+	/// needed again, and is dropped otherwise.
 	pub async fn consume(&self, key: TileCoord) -> Option<ScaledBlock> {
-		let taken = {
-			let mut pending = self.pending.lock().expect("poisoned pending lock");
-			pending.blocks.remove(&key).inspect(|block| {
-				pending.order.retain(|k| k != &key);
-				pending.bytes = pending.bytes.saturating_sub(estimate_entry_bytes(block));
-			})
-		};
+		if let Some((schedule, step)) = self.schedule()
+			&& let Some(need) = schedule.need(key)
+		{
+			let block = self.peek(key).await?;
+			if need.is_last_use(step) {
+				self.pending.lock().expect("poisoned pending lock").remove(key);
+				self.forget(key).await;
+			}
+			return Some(block);
+		}
+
+		let taken = self.pending.lock().expect("poisoned pending lock").remove(key);
 
 		match taken {
 			Some(block) => {
@@ -177,7 +331,7 @@ impl BlockCache {
 			.expect("poisoned pending lock")
 			.blocks
 			.get(&key)
-			.cloned()
+			.map(|(block, _)| Arc::clone(block))
 		{
 			return Some(block);
 		}
@@ -203,12 +357,31 @@ impl BlockCache {
 			return init.await.map_err(Arc::new);
 		};
 
-		tier
+		let block = tier
 			.try_get_with(key, async {
 				self.blocks_computed.fetch_add(1, Ordering::Relaxed);
 				init.await
 			})
-			.await
+			.await?;
+
+		// The tier merged concurrent callers. Whether to keep the block is up to
+		// the schedule, if it has one.
+		if let Some((schedule, step)) = self.schedule()
+			&& let Some(need) = schedule.need(key)
+		{
+			self.forget(key).await;
+			if need.until > step && !need.is_last_use(step) {
+				self.reserve(key, Arc::clone(&block), Some(need.until)).await;
+			}
+		}
+		Ok(block)
+	}
+
+	/// Drops the block at `key` from the reuse tier.
+	async fn forget(&self, key: TileCoord) {
+		if let Some(tier) = self.reuse_tier(key.level) {
+			tier.invalidate(&key).await;
+		}
 	}
 
 	/// Put a block in the reuse tier for its level.
@@ -222,15 +395,12 @@ impl BlockCache {
 		self.reuse.get(usize::from(level))
 	}
 
-	/// Oldest-first, the pending entries that no longer fit the reservation.
+	/// The pending entries that no longer fit the reservation.
 	fn over_limit(pending: &mut Pending, limit: usize) -> Vec<(TileCoord, ScaledBlock)> {
 		let mut shed = Vec::new();
 		while pending.bytes > limit {
-			let Some(key) = pending.order.pop_front() else { break };
-			let Some(block) = pending.blocks.remove(&key) else {
-				continue;
-			};
-			pending.bytes = pending.bytes.saturating_sub(estimate_entry_bytes(&block));
+			let Some(key) = pending.next_to_shed() else { break };
+			let Some(block) = pending.remove(key) else { break };
 			shed.push((key, block));
 		}
 		shed
@@ -238,11 +408,11 @@ impl BlockCache {
 
 	/// Move blocks out of the reservation because it is full.
 	///
-	/// They are not dropped — the reuse tier may still have them when their
-	/// consumer arrives — but they are no longer guaranteed to be there, so
-	/// this is the point where "computed exactly once" stops being a promise.
-	/// Worth saying out loud, once, with the way to fix it.
-	async fn shed(&self, blocks: Vec<(TileCoord, ScaledBlock)>) {
+	/// Without a schedule they are not dropped — the reuse tier may still have
+	/// them when their consumer arrives — but they are no longer guaranteed to be
+	/// there, so this is the point where "computed exactly once" stops being a
+	/// promise. Worth saying out loud, once, with the way to fix it.
+	async fn shed(&self, blocks: Vec<(TileCoord, ScaledBlock)>, scheduled: bool) {
 		if blocks.is_empty() {
 			return;
 		}
@@ -251,13 +421,17 @@ impl BlockCache {
 			log::warn!(
 				"overview: the {} MiB reserved for blocks awaiting their consumer is full, so some may have to be \
 				 rebuilt. Raise {CACHE_BUDGET_ENV} (megabytes, currently {}) to avoid the extra work.",
-				self.pending_limit >> 20,
-				budget_bytes() >> 20
+				if scheduled { self.budget } else { self.pending_limit } >> 20,
+				self.budget >> 20
 			);
 		}
 
-		for (key, block) in blocks {
-			self.store(key, block).await;
+		// The reuse tier has its own share of the budget, which a schedule has
+		// given to the reservation.
+		if !scheduled {
+			for (key, block) in blocks {
+				self.store(key, block).await;
+			}
 		}
 	}
 
@@ -331,7 +505,8 @@ fn parse_budget(raw: Option<&str>) -> usize {
 
 #[cfg(test)]
 mod tests {
-	use versatiles_core::Blob;
+	use versatiles_container::{ReadPlan, Traversal, TraversalOrder};
+	use versatiles_core::{Blob, TilePyramid};
 
 	use super::*;
 
@@ -496,6 +671,54 @@ mod tests {
 			cache.peek(first).await.is_some(),
 			"the shed block was turned away by the reuse tier"
 		);
+	}
+
+	/// Follows a schedule for reading a full pyramid of base level 6 lowest zoom
+	/// first, so that every block is needed twice: at once, and much later.
+	fn follow_lowest_zoom_first(cache: &BlockCache) -> Result<(), anyhow::Error> {
+		let pyramid = TilePyramid::new_full_up_to(6);
+		let boxes = Traversal::new(TraversalOrder::PMTiles, 16, 16)?.traverse_pyramid(&pyramid)?;
+		let plan = ReadPlan::new(boxes.into_iter().map(|bbox| [bbox]));
+		cache.follow(Schedule::new(&plan, &pyramid, 6)?.0);
+		Ok(())
+	}
+
+	/// With a schedule, the reservation has the whole budget, and gives up the
+	/// blocks that are cheapest to build again, however long they are needed.
+	#[tokio::test]
+	async fn a_full_reservation_sheds_what_is_cheapest_to_rebuild() -> Result<(), anyhow::Error> {
+		let cache = cache(6);
+		follow_lowest_zoom_first(&cache)?;
+		// Three of these fit.
+		let each = cache.budget * 3 / 10;
+		// Level 5 is composed to 4, and so on: 3 is the most work to build again.
+		let keys = [
+			TileCoord::new(5, 0, 0)?,
+			TileCoord::new(3, 0, 0)?,
+			TileCoord::new(6, 0, 0)?,
+			TileCoord::new(4, 0, 0)?,
+		];
+		for key in keys {
+			let made = cache.get_or_compute(key, async { Ok::<_, anyhow::Error>(block(key, each)) });
+			made.await.map_err(|error| anyhow::anyhow!("{error}"))?;
+		}
+		for key in keys {
+			assert_eq!(cache.peek(key).await.is_some(), key.level < 6, "level {}", key.level);
+		}
+		assert!(cache.total_bytes().await <= cache.budget as u64);
+		Ok(())
+	}
+
+	/// A new conversion starts with nothing, so that it reads what it announces.
+	#[tokio::test]
+	async fn following_a_schedule_starts_with_an_empty_cache() -> Result<(), anyhow::Error> {
+		let cache = cache(6);
+		let (owed, reused) = (TileCoord::new(6, 0, 0)?, TileCoord::new(6, 16, 0)?);
+		cache.produce(owed, block(owed, 100)).await;
+		cache.store(reused, block(reused, 100)).await;
+		follow_lowest_zoom_first(&cache)?;
+		assert!(cache.peek(owed).await.is_none() && cache.peek(reused).await.is_none());
+		Ok(())
 	}
 
 	#[test]

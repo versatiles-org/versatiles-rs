@@ -3,7 +3,7 @@ use std::{fmt::Debug, sync::Arc};
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use imageproc::image::{DynamicImage, Rgb, RgbImage, Rgba, RgbaImage};
-use versatiles_container::{SourceType, Tile, TileSource, TileSourceMetadata};
+use versatiles_container::{ReadPlan, SourceType, Tile, TileSource, TileSourceMetadata};
 use versatiles_core::{TileBBox, TileCoord, TileJSON, TileStream, ZoomLevel};
 
 use super::encoding::{DemEncoding, resolve_encoding, to_tile_schema};
@@ -145,6 +145,10 @@ impl TileSource for Operation {
 
 	fn source_type(&self) -> Arc<SourceType> {
 		SourceType::new_processor("dem_overview", self.core.source.source_type())
+	}
+
+	async fn prepare(&self, plan: &ReadPlan) -> Result<()> {
+		self.core.prepare(plan).await
 	}
 
 	/// Overridden so a single tile is answered under a read budget, which the

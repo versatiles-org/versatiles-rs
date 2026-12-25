@@ -7,7 +7,7 @@ use anyhow::Result;
 use futures::future::BoxFuture;
 use rstest::rstest;
 use versatiles_container::{
-	DataLocation, ReadPlan, TileSource, TileSourceTraverseExt, TilesRuntime, Traversal,
+	DataLocation, ReadPlan, TileSource, TileSourceTraverseExt, TilesRuntime, Traversal, TraversalOrder,
 	testing::{PlanLog, PlanRecorder},
 };
 use versatiles_core::{TileBBox, TileFormat, TilePyramid};
@@ -57,13 +57,18 @@ async fn open(vpl: &str, runtime: TilesRuntime) -> Result<(PipelineReader, PlanL
 
 /// Builds `vpl`, reads all of it, and returns the log of its recorded source.
 async fn read_all(vpl: &str) -> Result<PlanLog> {
+	read_all_as(vpl, &Traversal::new_any_size(16, 16)?).await
+}
+
+/// [`read_all`] for a writer that requires the order `write`.
+async fn read_all_as(vpl: &str, write: &Traversal) -> Result<PlanLog> {
 	// Measured, as with `--stats`, so that every operation has a wrapper.
 	let runtime = TilesRuntime::new_silent();
 	runtime.measure_stages();
 	let (reader, log) = open(vpl, runtime.clone()).await?;
 	reader
 		.traverse_all_tiles(
-			&Traversal::new_any_size(16, 16)?,
+			write,
 			|_bbox, stream| {
 				Box::pin(async move {
 					stream.drain_and_count().await;
@@ -93,6 +98,35 @@ async fn an_operation_requests_what_the_plan_announces(#[case] vpl: &str) -> Res
 	Ok(())
 }
 
+/// An overview requests only the base level from its source, once depth-first and
+/// more often in any other order. It has to know exactly when.
+#[rstest]
+#[case::depth_first("raster_overview", Traversal::new_any_size(16, 16), 4)]
+#[case::buffered("raster_overview", Traversal::new_any_size(256, 256), 4)]
+#[case::lowest_zoom_first("raster_overview", Traversal::new(TraversalOrder::PMTiles, 1, 64), 8)]
+#[case::only_the_base("raster_overview | filter level_min=5", Traversal::new_any_size(16, 16), 4)]
+#[case::only_low_levels("raster_overview | filter level_max=3", Traversal::new_any_size(16, 16), 4)]
+#[case::low_level("raster_overview level=4", Traversal::new_any_size(16, 16), 5)]
+#[case::remapped("raster_overview | remap_coords flip_y=true", Traversal::new_any_size(16, 16), 4)]
+// Clipped blocks: a part of one is scaled, but the whole is needed below.
+#[case::bbox("raster_overview | filter bbox=[10,-40,60,20]", Traversal::new_any_size(16, 16), 6)]
+#[case::dem("dem_overview", Traversal::new_any_size(16, 16), 4)]
+#[tokio::test]
+async fn an_overview_announces_its_reads_of_the_base_level(
+	#[case] operation: &str,
+	#[case] write: Result<Traversal>,
+	#[case] boxes: usize,
+) -> Result<()> {
+	let schema = if operation.starts_with("dem") {
+		" | meta_update schema='dem/terrarium'"
+	} else {
+		""
+	};
+	let vpl = format!("from_container filename='recorded.png'{schema} | {operation}");
+	assert_eq!(read_all_as(&vpl, &write?).await?.assert_kept(), boxes);
+	Ok(())
+}
+
 /// `filter` and `meta_update` request less than they are asked for, if that
 /// goes beyond their tiles. `convert` never does, but an operation on top may,
 /// such as one that reads neighbours.
@@ -116,7 +150,6 @@ async fn a_plan_is_clipped_like_the_requests(#[case] operation: &str) -> Result<
 /// they translate the plan, they must not pass it on: a wrong plan would be
 /// worse than none.
 #[rstest]
-#[case::overview("from_container filename='recorded.png' | raster_overview")]
 #[case::stacked("from_stacked [ from_container filename='recorded.png', from_container filename='other.png' ]")]
 #[case::stacked_raster(
 	"from_stacked_raster [ from_container filename='recorded.png', from_container filename='other.png' ]"
