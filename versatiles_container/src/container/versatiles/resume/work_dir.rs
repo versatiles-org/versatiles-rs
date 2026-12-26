@@ -6,6 +6,7 @@ use std::{
 	fs::{File, TryLockError},
 	io::Write,
 	path::{Path, PathBuf},
+	time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -19,6 +20,10 @@ const OUTPUT: &str = "output";
 pub const BUFFER: &str = "buffer";
 /// Blocks that overviews keep, in one directory per overview.
 pub const OVERVIEW: &str = "overview";
+
+/// How long to wait for the lock. While this process starts another one, that
+/// one holds a copy of every lock for a moment, even of one just released.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// `.<name>.resume` beside the destination, so that publishing the output stays
 /// an atomic rename.
@@ -61,10 +66,16 @@ impl WorkDir {
 		let path = work_dir_path(destination)?;
 		std::fs::create_dir_all(&path).with_context(|| format!("creating {path:?}"))?;
 		let lock = File::create(path.join(LOCK)).with_context(|| format!("creating the lock in {path:?}"))?;
-		match lock.try_lock() {
-			Ok(()) => Ok(Self { path, lock }),
-			Err(TryLockError::WouldBlock) => bail!("another process is already writing {destination:?}"),
-			Err(TryLockError::Error(error)) => Err(error).with_context(|| format!("locking {path:?}")),
+		let start = Instant::now();
+		loop {
+			match lock.try_lock() {
+				Ok(()) => return Ok(Self { path, lock }),
+				Err(TryLockError::WouldBlock) if start.elapsed() < LOCK_TIMEOUT => {
+					std::thread::sleep(Duration::from_millis(10));
+				}
+				Err(TryLockError::WouldBlock) => bail!("another process is already writing {destination:?}"),
+				Err(TryLockError::Error(error)) => return Err(error).with_context(|| format!("locking {path:?}")),
+			}
 		}
 	}
 
