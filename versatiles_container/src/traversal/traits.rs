@@ -4,6 +4,7 @@
 //! traversal capabilities to any [`TileSource`] implementation.
 
 use std::{
+	collections::HashMap,
 	sync::{Arc, Mutex},
 	time::Instant,
 };
@@ -16,7 +17,11 @@ use super::{
 	ReadPlan, Traversal, TraversalTranslation, TraversalTranslationStep, progress_tracker::ProgressTracker,
 	translate_traversals, translation_between,
 };
-use crate::{Tile, TileSource, TileSourceMetadata, TilesRuntime, TraversalCache};
+use crate::{CacheType, Tile, TileSource, TileSourceMetadata, TilesRuntime, TraversalCache};
+
+/// More tiles waiting in memory than this are worth a warning. At the 80 to
+/// 125 kB measured for satellite and elevation tiles, they take about 10 GB.
+const MAX_WAITING_TILES: u64 = 100_000;
 
 /// Extension trait providing traversal with higher-rank trait bounds (HRTBs).
 ///
@@ -47,15 +52,16 @@ pub trait TileSourceTraverseExt: TileSource {
 	{
 		async move {
 			let phase = Instant::now();
-			let metadata = self.metadata();
 			let tile_pyramid = self.tile_pyramid().await?;
-			let traversal_read = choose_read_traversal(metadata, traversal_write);
+			let traversal_read = choose_read_traversal(self.metadata(), traversal_write);
 			let traversal_steps = translate_traversals(&tile_pyramid, traversal_read, traversal_write)?;
 			log::trace!(
 				"traverse: tile_pyramid + translate_traversals in {:.2}s ({} step(s))",
 				phase.elapsed().as_secs_f32(),
 				traversal_steps.len()
 			);
+
+			warn_if_many_tiles_wait(&traversal_steps, &runtime);
 
 			use TraversalTranslationStep::{Pop, Push, Stream};
 
@@ -169,6 +175,49 @@ pub trait TileSourceTraverseExt: TileSource {
 			Ok(())
 		}
 	}
+}
+
+fn warn_if_many_tiles_wait(steps: &[TraversalTranslationStep], runtime: &TilesRuntime) {
+	if let Some(warning) = waiting_warning(steps, runtime.cache_type()) {
+		log::warn!("{warning}");
+		runtime.events().warn(warning);
+	}
+}
+
+/// The warning that too many tiles will wait in memory, if they will.
+///
+/// Nothing limits that memory, and a conversion can take days to run out of it.
+fn waiting_warning(steps: &[TraversalTranslationStep], cache_type: &CacheType) -> Option<String> {
+	let count = most_waiting_tiles(steps);
+	(*cache_type == CacheType::InMemory && count > MAX_WAITING_TILES).then(|| {
+		format!(
+			"up to {count} tiles will wait in memory during this conversion, which can take many gigabytes. Use \
+			 `--resume` or `--cache-dir` (in Node.js `resume` or `cacheDir`) to keep them on disk"
+		)
+	})
+}
+
+/// How many tiles wait at most for the rest of their block, if the source has
+/// all of them.
+fn most_waiting_tiles(steps: &[TraversalTranslationStep]) -> u64 {
+	let mut waiting = HashMap::<usize, u64>::new();
+	let (mut now, mut most) = (0u64, 0u64);
+	for step in steps {
+		match step {
+			TraversalTranslationStep::Push(bboxes, index) => {
+				let count = bboxes.iter().map(TileBBox::count_tiles).sum::<u64>();
+				let entry = waiting.entry(*index).or_default();
+				*entry = entry.saturating_add(count);
+				now = now.saturating_add(count);
+				most = most.max(now);
+			}
+			TraversalTranslationStep::Pop(index, _) => {
+				now = now.saturating_sub(waiting.remove(index).unwrap_or(0));
+			}
+			TraversalTranslationStep::Stream(_, _) => {}
+		}
+	}
+	most
 }
 
 /// Adds `tiles` to the entry `index` of `cache`, encoded.
@@ -326,6 +375,47 @@ mod tests {
 			&Traversal::ANY,
 			"the declared traversal should be used when the preference cannot be met"
 		);
+		Ok(())
+	}
+
+	/// Read depth-first, the blocks of all zoom levels wait at the same time.
+	/// Only then, and only if they are kept in memory, there is a warning.
+	#[rstest]
+	#[case::few_tiles(TraversalOrder::DepthFirst, 8, CacheType::InMemory, false)]
+	#[case::many_tiles(TraversalOrder::DepthFirst, 10, CacheType::InMemory, true)]
+	#[case::on_disk(TraversalOrder::DepthFirst, 10, CacheType::Disk("cache".into()), false)]
+	#[case::no_waiting(TraversalOrder::AnyOrder, 10, CacheType::InMemory, false)]
+	fn many_waiting_tiles_give_a_warning(
+		#[case] order: TraversalOrder,
+		#[case] max_level: u8,
+		#[case] cache_type: CacheType,
+		#[case] expected: bool,
+	) -> Result<()> {
+		let read = match order {
+			TraversalOrder::DepthFirst => Traversal::new(order, 16, 16)?,
+			_ => Traversal::ANY,
+		};
+		let steps = translate_traversals(
+			&TilePyramid::new_full_up_to(max_level),
+			&read,
+			&Traversal::new_any_size(256, 256)?,
+		)?;
+		assert_eq!(waiting_warning(&steps, &cache_type).is_some(), expected);
+		Ok(())
+	}
+
+	#[test]
+	fn finished_blocks_do_not_count_as_waiting() -> Result<()> {
+		use TraversalTranslationStep::{Pop, Push, Stream};
+		let bbox = |size: u32| TileBBox::from_min_and_max(8, 0, 0, size - 1, size - 1);
+		let steps = [
+			Push(vec![bbox(2)?, bbox(4)?], 0),
+			Push(vec![bbox(3)?], 1),
+			Pop(0, bbox(4)?),
+			Stream(vec![bbox(16)?], bbox(16)?),
+			Push(vec![bbox(4)?], 2),
+		];
+		assert_eq!(most_waiting_tiles(&steps), 29);
 		Ok(())
 	}
 
