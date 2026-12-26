@@ -319,10 +319,11 @@ async fn child_process() -> Result<()> {
 }
 
 #[rstest::rstest]
-#[case::whole_blocks(false)]
-#[case::depth_first(true)]
+#[case::whole_blocks(false, STOPS)]
+// It saves only between its 17 steps.
+#[case::depth_first(true, 5)]
 #[tokio::test]
-async fn a_killed_process_is_continued(#[case] is_depth_first: bool) -> Result<()> {
+async fn a_killed_process_is_continued(#[case] is_depth_first: bool, #[case] max_kills: u64) -> Result<()> {
 	let setup = Setup::new()?;
 	let mut kills = 0;
 	loop {
@@ -341,12 +342,12 @@ async fn a_killed_process_is_continued(#[case] is_depth_first: bool) -> Result<(
 				assert!(status?.success());
 				break;
 			}
-			() = setup.after_a_save(kills * 53 % 50), if kills < STOPS => {}
+			() = setup.after_a_save(kills * 53 % 50), if kills < max_kills => {}
 		}
 		child.kill().await?;
 		kills += 1;
 	}
-	assert_eq!(kills, STOPS, "finished too early");
+	assert_eq!(kills, max_kills, "finished too early");
 	setup.assert_complete().await
 }
 
