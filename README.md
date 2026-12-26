@@ -347,6 +347,9 @@ versatiles convert --resume planet.vpl planet.versatiles
 - If a pipeline builds the higher zoom levels of an overview but leaves them out (`raster_overview | filter level_max=8`), much is read between two saves, and lost when the run stops. A warning at the start tells how much. Write all levels and leave some out in a second conversion.
 - A plain `convert` to the same output is refused while saved progress exists.
 
+> [!WARNING]
+> Once a conversion is finished, running the same command again starts a new one and replaces the output. So if something restarts it automatically, that has to stop after a success: with Docker, use `--restart on-failure`, not `always` or `unless-stopped`.
+
 **Real-world examples:**
 
 ```sh
