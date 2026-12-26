@@ -540,6 +540,16 @@ jobs:
         if: matrix.run-tests
         run: cargo test --workspace ${{ matrix.features }}
 
+      # The release binaries must not carry a JavaScript engine (#366). They are
+      # built with the default features, like the binary the tests just built.
+      - name: Check that the default binary has no JavaScript engine
+        if: matrix.name == 'default'
+        run: |
+          if grep -aqiE 'quickjs|VersaTilesStyle' target/debug/versatiles; then
+            echo "::error::A default build contains QuickJS or the style library. The feature 'styles' must stay optional."
+            exit 1
+          fi
+
       # versatiles_pipeline/README.md and versatiles/CONFIG.md are generated from
       # the binary, with `--features gdal`, which is what this entry has just
       # built. Regenerating them here and comparing turns a reference left stale
@@ -601,10 +611,10 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Build tests
-        run: cargo test --workspace --no-run --config 'profile.dev.package."*".opt-level=0' --config 'profile.test.package."*".opt-level=0'
+        run: cargo test --workspace --features styles --no-run --config 'profile.dev.package."*".opt-level=0' --config 'profile.test.package."*".opt-level=0'
 
       - name: Run tests
-        run: cargo test --workspace --config 'profile.dev.package."*".opt-level=0' --config 'profile.test.package."*".opt-level=0'
+        run: cargo test --workspace --features styles --config 'profile.dev.package."*".opt-level=0' --config 'profile.test.package."*".opt-level=0'
 
   # ============================================================================
   # Linux ARM: Test
@@ -890,10 +900,10 @@ jobs:
       # Split so the step timings separate compile cost from test execution;
       # "Test with GDAL" reuses the artifacts built here.
       - name: Build tests
-        run: cargo test --workspace --features gdal --no-run
+        run: cargo test --workspace --features gdal,styles --no-run
 
       - name: Run tests
-        run: cargo test --workspace --features gdal
+        run: cargo test --workspace --features gdal,styles
 
   # ============================================================================
   # Linux: Fuzz

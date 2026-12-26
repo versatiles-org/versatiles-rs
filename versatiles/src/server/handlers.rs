@@ -191,6 +191,28 @@ pub fn error_500() -> Response<Body> {
 	error_with(500, "Internal Server Error")
 }
 
+/// The answer when a style has to wait too long for its turn.
+#[cfg(feature = "styles")]
+pub fn error_503() -> Response<Body> {
+	let mut response = error_with(503, "Service overloaded, try later");
+	response
+		.headers_mut()
+		.insert(header::RETRY_AFTER, HeaderValue::from_static("2"));
+	response
+}
+
+/// The answer to a client that holds these bytes already, with the headers a
+/// 200 would have used to describe how long the copy stays fresh.
+pub fn not_modified(etag: &str, cache_control: &str) -> Response<Body> {
+	Response::builder()
+		.status(304)
+		.header(header::ETAG, etag)
+		.header(header::CACHE_CONTROL, cache_control)
+		.header(header::VARY, "accept-encoding")
+		.body(Body::empty())
+		.expect("failed to build 304 response")
+}
+
 /// A weak validator for a response, from the bytes as its source stores them.
 ///
 /// Weak, because one tag stands for every encoding the server may send them
@@ -198,7 +220,7 @@ pub fn error_500() -> Response<Body> {
 /// validator forbids. Caches keep the variants apart through
 /// `Vary: accept-encoding` anyway. Taking the stored bytes rather than the
 /// sent ones is what lets a match be answered before recompressing.
-fn etag(blob: &Blob) -> String {
+pub fn etag(blob: &Blob) -> String {
 	format!("W/\"{:032x}\"", xxhash_rust::xxh3::xxh3_128(blob.as_slice()))
 }
 
@@ -207,7 +229,7 @@ fn etag(blob: &Blob) -> String {
 /// `If-None-Match` uses the weak comparison, so a `W/` prefix on either side
 /// is ignored. `*` matches any current representation, which a response being
 /// built always is.
-fn if_none_match(header: Option<&HeaderValue>, etag: &str) -> bool {
+pub fn if_none_match(header: Option<&HeaderValue>, etag: &str) -> bool {
 	let Some(value) = header.and_then(|value| value.to_str().ok()) else {
 		return false;
 	};
@@ -218,25 +240,26 @@ fn if_none_match(header: Option<&HeaderValue>, etag: &str) -> bool {
 
 async fn ok_data(
 	result: SourceResponse,
-	mut target: TargetCompression,
+	target: TargetCompression,
 	cache_control: &str,
 	if_none_match_header: Option<&HeaderValue>,
 ) -> Response<Body> {
 	let etag = etag(&result.blob);
 
-	// The client holds these bytes already. Say so before spending any time on
-	// recompression, and send the headers a 200 would have used to describe
-	// how long the copy stays fresh.
+	// Say so before spending any time on recompression.
 	if if_none_match(if_none_match_header, &etag) {
-		return Response::builder()
-			.status(304)
-			.header(header::ETAG, etag)
-			.header(header::CACHE_CONTROL, cache_control)
-			.header(header::VARY, "accept-encoding")
-			.body(Body::empty())
-			.expect("failed to build 304 response");
+		return not_modified(&etag, cache_control);
 	}
+	ok_tagged(result, target, cache_control, &etag).await
+}
 
+/// A 200 with `result` in an encoding the client accepts, and with `etag`.
+pub async fn ok_tagged(
+	result: SourceResponse,
+	mut target: TargetCompression,
+	cache_control: &str,
+	etag: &str,
+) -> Response<Body> {
 	// Binary images are effectively incompressible; avoid recompression.
 	if matches!(
 		result.mime.as_str(),

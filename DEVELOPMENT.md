@@ -41,6 +41,9 @@ cargo build --release
 
 # Build with GDAL support (requires GDAL installation)
 cargo build --release --features gdal
+
+# Build a server that can build styles (needs only a C compiler)
+cargo build --release --features styles
 ```
 
 ### Testing
@@ -369,12 +372,12 @@ and is the status branch protection requires.
 | Linux: Coverage          | `cargo llvm-cov`, uploaded to Codecov                                                          |
 | Linux: Features (checks) | clippy `-D warnings` on each crate with no features and with each feature alone (`cargo hack`) |
 | Linux: Features (matrix) | tests for default, gdal, all-features; clippy on all-features                                  |
-| Linux musl: Test         | test suite natively on musl (four release targets use it)                                      |
+| Linux musl: Test         | test suite natively on musl (four release targets use it), with the feature `styles`           |
 | Linux ARM: Test          | test suite on aarch64                                                                          |
 | Windows: Test            | test suite on x86_64 Windows                                                                   |
 | Windows ARM: Test        | test suite on aarch64 Windows                                                                  |
 | Windows: Node.js         | Node bindings on Windows                                                                       |
-| macOS: GDAL              | test suite on macOS with GDAL                                                                  |
+| macOS: GDAL              | test suite on macOS with GDAL and the feature `styles`                                         |
 | Linux: Fuzz              | the four fuzz targets, weekly or on manual dispatch; skipped otherwise                         |
 
 Two things are worth knowing about the dependency job: it is the only check that

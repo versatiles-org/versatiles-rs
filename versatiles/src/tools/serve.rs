@@ -102,6 +102,18 @@ pub struct Subcommand {
 	/// fall back to "no-cache" instead of staying in browsers for a year.
 	#[arg(long, value_name = "pattern", display_order = 2, verbatim_doc_comment)]
 	pub immutable: Vec<String>,
+
+	/// Public URL of this server, e.g. "https://maps.example.org"
+	///
+	/// Offers MapLibre styles with absolute URLs at /styles/, built on request:
+	/// "/styles/{theme}.{language}.json" and "/styles/satellite.{language}.json",
+	/// listed in /styles/index.json. "local" is the language for local names.
+	/// The tile sources have to be named like ours: "osm-vector",
+	/// "satellite-raster". To choose the styles, use `styles` in the config
+	/// file; this option then replaces its `base_url`.
+	// Builds without the feature hide it, and say what they lack when it is used.
+	#[arg(long, value_name = "URL", display_order = 3, verbatim_doc_comment, hide = cfg!(not(feature = "styles")))]
+	pub styles_base_url: Option<String>,
 }
 
 /// The config the server runs with: the config file, if one is given, with the
@@ -127,6 +139,14 @@ fn effective_config(arguments: &Subcommand) -> Result<Config> {
 		.server
 		.override_optional_follow_symlinks(&arguments.follow_symlinks);
 	config.server.override_optional_cache_control(&arguments.cache_control);
+
+	if arguments.styles_base_url.is_some() {
+		config
+			.styles
+			.get_or_insert_default()
+			.base_url
+			.clone_from(&arguments.styles_base_url);
+	}
 
 	for src in &arguments.tile_sources {
 		let src = DataSource::parse(src)?;
@@ -382,6 +402,30 @@ mod tests {
 
 	fn immutable_of(config: &versatiles::config::Config) -> Vec<Vec<String>> {
 		config.static_sources.iter().map(|s| s.immutable.clone()).collect()
+	}
+
+	/// The option is enough for styles, and wins over the config file, which
+	/// can then be the same for several servers.
+	#[test]
+	fn the_styles_base_url_works_without_and_with_a_config_file() -> Result<()> {
+		assert_eq!(config_of(&["a.versatiles"])?.styles, None);
+
+		let url = ["--styles-base-url", "https://a.org"];
+		let styles = config_of(&url)?.styles.expect("styles are on");
+		assert_eq!(styles.base_url.as_deref(), Some("https://a.org"));
+		assert_eq!(styles.list, None);
+
+		let dir = tempfile::tempdir()?;
+		let path = dir.path().join("config.yml");
+		std::fs::write(
+			&path,
+			"styles: { base_url: 'https://b.org', list: [{ name: a, builder: osm }] }",
+		)?;
+		let path = path.to_str().expect("a temporary path is text");
+		let styles = config_of(&["-c", path, url[0], url[1]])?.styles.expect("styles are on");
+		assert_eq!(styles.base_url.as_deref(), Some("https://a.org"));
+		assert_eq!(styles.list.map(|list| list.len()), Some(1));
+		Ok(())
 	}
 
 	const LIBS: &str = "assets/lib/*@*/**";

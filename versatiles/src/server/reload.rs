@@ -9,7 +9,10 @@ use dashmap::DashMap;
 use futures::future::join_all;
 use versatiles_container::TilesRuntime;
 
-use super::sources::{ServerTileSource, StaticSource};
+use super::{
+	sources::{ServerTileSource, StaticSource},
+	styles::StylesHandle,
+};
 use crate::config::{Config, StaticSourceConfig, TileSourceConfig};
 
 /// A static source the config named, and what it was built from.
@@ -33,6 +36,7 @@ pub struct ReloadHandle {
 	pub(super) static_sources: Arc<ArcSwap<Vec<StaticSource>>>,
 	pub(super) current_tile_configs: Arc<Mutex<Vec<TileSourceConfig>>>,
 	pub(super) mounted_static: Arc<Mutex<Vec<MountedStatic>>>,
+	pub(super) styles: StylesHandle,
 	pub(super) runtime: TilesRuntime,
 }
 
@@ -100,11 +104,17 @@ fn check_tile_source_names(configs: &[TileSourceConfig]) -> Result<()> {
 impl ReloadHandle {
 	/// Loads the config and adds, drops or replaces sources to match it.
 	///
-	/// A config that cannot be loaded, or that names two tile sources for the
-	/// same URLs, is refused as a whole: the server keeps running as it is.
+	/// A config that cannot be loaded, that names two tile sources for the same
+	/// URLs, or that has a mistake in its styles, is refused as a whole: the
+	/// server keeps running as it is.
 	pub async fn reload(&self) -> Result<()> {
 		let new_config = (self.load_config)()?;
 		check_tile_source_names(&new_config.tile_sources).context("the config is refused, nothing was changed")?;
+		let styles = self
+			.styles
+			.prepare(new_config.styles.as_ref())
+			.await
+			.context("the config is refused, nothing was changed")?;
 
 		self.apply_tile_source_diff(&new_config.tile_sources).await;
 		// The new config's value, not one captured at startup: a reload that
@@ -115,6 +125,9 @@ impl ReloadHandle {
 				new_config.server.follow_symlinks.unwrap_or(false),
 			)
 			.await;
+		// Last, since what they offer depends on the sources.
+		let static_sources = self.static_sources.load_full();
+		self.styles.install(styles, &self.tile_sources, &static_sources).await;
 		Ok(())
 	}
 
@@ -401,6 +414,7 @@ mod tests {
 			static_sources: Arc::new(ArcSwap::from_pointee(Vec::new())),
 			current_tile_configs: Arc::new(Mutex::new(Vec::new())),
 			mounted_static: Arc::new(Mutex::new(Vec::new())),
+			styles: StylesHandle::default(),
 			runtime: crate::runtime::create_test_runtime(),
 		}
 	}
@@ -1147,6 +1161,24 @@ mod tests {
 		handle.reload().await?;
 		assert_eq!(loaded_names(&handle), Vec::<String>::new());
 
+		Ok(())
+	}
+
+	/// A mistake in the styles, or any styles in a build without them, must not
+	/// leave a server with half of the new config.
+	#[tokio::test]
+	async fn a_config_with_wrong_styles_is_refused_as_a_whole() -> Result<()> {
+		let dir = tempfile::tempdir()?;
+		let config_path = dir.path().join("config.yml");
+		let testdata = std::fs::canonicalize("../testdata")?;
+		write_tiles_config(&config_path, "berlin", &testdata.join("berlin.mbtiles"))?;
+		let handle = handle(config_path.clone());
+		handle.reload().await?;
+
+		std::fs::write(&config_path, "tiles: []\nstyles: { base_url: not-a-url }\n")?;
+		let error = format!("{:#}", handle.reload().await.unwrap_err());
+		assert!(error.contains("nothing was changed"), "{error}");
+		assert_eq!(loaded_names(&handle), ["berlin"]);
 		Ok(())
 	}
 

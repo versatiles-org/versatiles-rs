@@ -14,6 +14,8 @@ Run any of them as `./scripts/<name>` from anywhere in the repository.
 | `build-docker-images.sh`                                   | Build and smoke-test Docker images for all supported Linux base images (debian, alpine, scratch) on `linux/amd64` |
 | `build-docs.sh`                                            | Generate Rust API documentation with `cargo doc`                                                                  |
 | `build-docs-readme.sh`                                     | Regenerate the pipeline and config reference READMEs from the built binary                                        |
+| `update-style-library.sh`                                  | Update the copy of `@versatiles/style` that the feature `styles` runs, and its reference data                     |
+| `build-style-references.mjs`                               | Write the hashes of the styles that Node.js builds, for the tests; run by `update-style-library.sh`               |
 
 ## Check / Quality
 

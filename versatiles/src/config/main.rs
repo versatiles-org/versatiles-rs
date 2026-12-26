@@ -35,6 +35,10 @@
 //! tiles:
 //!   - ["osm", "osm.versatiles"]
 //!   - ["berlin", "berlin.mbtiles"]
+//!
+//! # Optional MapLibre styles, in builds with the feature `styles`
+//! styles:
+//!   base_url: https://maps.example.org
 //! ```
 //!
 //! ## Basic usage
@@ -61,7 +65,7 @@ use serde::Deserialize;
 use versatiles_container::DataLocation;
 use versatiles_derive::{ConfigDoc, context};
 
-use super::{CorsConfig, ServerConfig, StaticSourceConfig, TileSourceConfig};
+use super::{CorsConfig, ServerConfig, StaticSourceConfig, StylesConfig, TileSourceConfig};
 
 /// Top-level server configuration.
 ///
@@ -102,6 +106,41 @@ pub struct Config {
 	/// Optional list of tile sources
 	#[serde(default, rename = "tiles")]
 	pub tile_sources: Vec<TileSourceConfig>,
+
+	/// Optional MapLibre styles for the tile sources, built on request
+	/// Only for builds with the Cargo feature `styles`, which the release
+	/// binaries don't have. Any other build refuses to start with this section.
+	#[serde(default)]
+	#[config_demo(
+		r#"
+  # Public URL of this server, for the absolute URLs in the styles
+  # Required, unless `--styles-base-url` is given. It may contain a path.
+  base_url: https://maps.example.org
+
+  # Optional list of styles
+  # Defaults to `{theme}.{language}` with the builder `osm`, and
+  # `satellite.{language}` with the builder `satellite`
+  list:
+    - # URL of the style: `/styles/{name}.json`
+      # The client chooses what is a placeholder: `{theme}` is any theme of the
+      # builder, `{language}` any language in the tiles, or `local` for local
+      # names, as in `/styles/colorful.de.json`.
+      # The first entry that matches a request is used.
+      name: "{theme}.{language}"
+
+      # Builder: `osm`, or `satellite` for imagery with labels
+      builder: osm
+
+      # Optional options of the builder, as in https://github.com/versatiles-org/versatiles-style
+      options: { layers: { pois: { minZoom: 14 } } }
+
+      # Optional list of themes that `{theme}` is limited to
+      themes: [colorful, gray-dark]
+
+      # Optional list of languages that `{language}` is limited to
+      languages: [local, en, de]"#
+	)]
+	pub styles: Option<StylesConfig>,
 }
 
 impl Config {
@@ -178,6 +217,7 @@ mod tests {
 	use pretty_assertions::assert_eq;
 
 	use super::*;
+	use crate::config::{StyleBuilder, StyleConfig};
 
 	/// The pair form shown in the documentation, which used to be refused for
 	/// both lists.
@@ -261,7 +301,8 @@ mod tests {
 					)),
 					TileSourceConfig::from(("berlin", "../testdata/berlin.mbtiles")),
 					TileSourceConfig::from(("pipeline", "../testdata/berlin.vpl"))
-				]
+				],
+				styles: None,
 			}
 		);
 	}
@@ -318,6 +359,16 @@ mod tests {
 					aliases: vec!["openstreetmap".to_string()],
 					..TileSourceConfig::from(("osm", "osm.versatiles"))
 				}],
+				styles: Some(StylesConfig {
+					base_url: Some("https://maps.example.org".to_string()),
+					list: Some(vec![StyleConfig {
+						name: "{theme}.{language}".to_string(),
+						builder: StyleBuilder::Osm,
+						options: serde_yaml_ng::from_str("layers: { pois: { minZoom: 14 } }").unwrap(),
+						themes: Some(vec!["colorful".to_string(), "gray-dark".to_string()]),
+						languages: Some(vec!["local".to_string(), "en".to_string(), "de".to_string()]),
+					}]),
+				}),
 			}
 		);
 	}

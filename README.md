@@ -569,6 +569,7 @@ versatiles serve tiles.versatiles
 | `--cache-control`         | `Cache-Control` header for tiles and `tiles.json`      | 4 weeks |
 | `--immutable`             | Versioned paths in `--static` sources (repeatable)     | -       |
 | `--auto-shutdown`         | Shut down automatically after N milliseconds           | -       |
+| `--styles-base-url`       | Public URL; offers styles (only with feature `styles`) | -       |
 
 `--cache-control` defaults to `public, max-age=2419200, no-transform`: four
 weeks, right for a public tile server. Set something shorter when the tiles
@@ -689,6 +690,21 @@ versatiles serve \
   -s "[/fonts]fonts.tar.gz" \
   tiles.versatiles
 ```
+
+**Styles:**
+
+A build with the Cargo feature `styles` can also build MapLibre styles for its
+tiles, in every theme and language of
+[@versatiles/style](https://github.com/versatiles-org/versatiles-style). The
+release binaries don't have this feature, because it adds a JavaScript engine.
+
+```sh
+versatiles serve --styles-base-url https://maps.example.org \
+  -s frontend.br.tar "[osm-vector]osm.versatiles"
+# e.g. /styles/colorful.de.json, and the list at /styles/index.json
+```
+
+[CONFIG.md](versatiles/CONFIG.md#styles) describes how to choose the styles.
 
 **Supported static formats:** `.tar`, `.tar.gz`, `.tar.br`, `.tar.zst`, directories
 

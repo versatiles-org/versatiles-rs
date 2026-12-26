@@ -103,6 +103,7 @@ UPDATE_METADATA_SNAPSHOT=1 cargo test -p versatiles_pipeline --features codegen,
 - Keep the `cargo doc` flags in `ci.yml` and `check-rust.sh` identical. A bare backtick mention of a removed type is invisible to rustdoc, so use intra-doc links.
 - `versatiles/Cargo.toml` copies the workspace release profile for `cargo install`. Change both or `check-release-profile.py` fails.
 - `overflow-checks` stays on in release for `versatiles_core`, `versatiles_container` and `versatiles_geometry` on purpose, since they parse untrusted bytes. `Cargo.toml` has the reasoning.
+- The feature `styles` (a JavaScript engine that runs our style library) must stay out of the default features and the release binaries. CI checks the default binary. Update the library only with `scripts/update-style-library.sh`; its next major version has to wait for ours.
 - A new published crate needs `LICENSE` as a symlink to the root file.
 - Checking the MSRV needs `RUSTUP_TOOLCHAIN`, because `rust-toolchain.toml` outranks `rustup default`.
 - Prettier and markdownlint cover this file too, like almost every `*.md` in the repo. `**.md` is in `paths-ignore`, so a Markdown-only push doesn't trigger CI.

@@ -10,6 +10,11 @@ mod listener;
 mod reload;
 mod routes;
 mod sources;
+#[cfg(feature = "styles")]
+mod styles;
+#[cfg(not(feature = "styles"))]
+#[path = "styles_disabled.rs"]
+mod styles;
 mod tile_server;
 mod utils;
 

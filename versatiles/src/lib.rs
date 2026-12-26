@@ -17,6 +17,8 @@
 //! - **gdal**: Enables GDAL raster data source support for reading geospatial formats like GeoTIFF.
 //!   Requires GDAL to be installed on the system.
 //! - **bindgen**: Compiles GDAL bindings from source instead of using pre-built bindings.
+//! - **styles**: Lets `versatiles serve` build MapLibre styles for its tiles on request.
+//!   Adds the JavaScript engine QuickJS, which compiles with a C compiler.
 //! - **codegen**: Exposes the VPL operation metadata — names, summaries, parameter
 //!   types — that `versatiles_node` reads to generate its TypeScript bindings.
 //!   Nothing in the CLI or the library needs it.

@@ -41,9 +41,11 @@ use versatiles_derive::context;
 
 use super::{
 	cors,
+	handlers::StaticHandlerState,
 	listener::{self, ConnectionLimits},
 	reload::{MountedStatic, ReloadHandle},
 	routes, sources,
+	styles::StylesHandle,
 };
 use crate::config::{Config, StaticSourceConfig, TileSourceConfig};
 
@@ -118,6 +120,8 @@ pub struct TileServer {
 	pub(super) current_tile_configs: Arc<Mutex<Vec<TileSourceConfig>>>,
 	/// The static sources the config named, as mounted at the last load/reload — used for diffing.
 	pub(super) mounted_static: Arc<Mutex<Vec<MountedStatic>>>,
+	/// The styles the server builds on request, if the config has any.
+	styles: StylesHandle,
 }
 
 impl TileServer {
@@ -147,6 +151,7 @@ impl TileServer {
 			extra_response_headers: Vec::new(),
 			current_tile_configs: Arc::new(Mutex::new(Vec::new())),
 			mounted_static: Arc::new(Mutex::new(Vec::new())),
+			styles: StylesHandle::default(),
 		}
 	}
 
@@ -196,7 +201,11 @@ impl TileServer {
 			extra_response_headers: parsed_headers,
 			current_tile_configs: Arc::new(Mutex::new(Vec::new())),
 			mounted_static: Arc::new(Mutex::new(Vec::new())),
+			styles: StylesHandle::default(),
 		};
+
+		// Before the sources, which can take a while to open.
+		let styles = server.styles.prepare(config.styles.as_ref()).await?;
 
 		for tile_config in &config.tile_sources {
 			server.add_tile_source_config(tile_config).await?;
@@ -205,6 +214,12 @@ impl TileServer {
 		for static_config in &config.static_sources {
 			server.add_static_source_config(static_config).await?;
 		}
+
+		let static_sources = server.static_sources.load_full();
+		server
+			.styles
+			.install(styles, &server.tile_sources, &static_sources)
+			.await;
 
 		// Nothing else has been mounted yet, so configs and sources line up.
 		let mounted_static = config
@@ -435,6 +450,15 @@ impl TileServer {
 		if !self.disable_api {
 			router = self.add_api_to_app(router).await?;
 		}
+		router = self.styles.add_to_app(
+			router,
+			Arc::clone(&self.tile_sources),
+			StaticHandlerState {
+				sources: Arc::clone(&self.static_sources),
+				minimal_recompression: self.minimal_recompression,
+			},
+			!self.disable_api,
+		);
 		router = self.add_static_sources_to_app(router);
 
 		// --- Global backpressure & protection layers ---
@@ -615,6 +639,7 @@ impl TileServer {
 			static_sources: Arc::clone(&self.static_sources),
 			current_tile_configs: Arc::clone(&self.current_tile_configs),
 			mounted_static: Arc::clone(&self.mounted_static),
+			styles: self.styles.clone(),
 			runtime: self.runtime.clone(),
 		}
 	}

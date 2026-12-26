@@ -49,10 +49,16 @@ hyper-util = { version = "0.1.22", default-features = false, optional = true, fe
 	"tokio",
 ] }
 log.workspace = true
+moka = { workspace = true, optional = true }
 mime_guess = { version = "2.0.5", default-features = false, optional = true }
 percent-encoding = { workspace = true, optional = true }
 regex = { workspace = true, optional = true, features = ["unicode"] }
+# The JavaScript engine QuickJS, which runs our style library for `styles`.
+# No default features: `std` is all it takes, and nothing that would let a script
+# load a module, a library or a file.
+rquickjs = { version = "0.15.0", default-features = false, features = ["std"], optional = true }
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 serde_yaml_ng = "0.10.0"
 astral-tokio-tar = { workspace = true, optional = true }
 termimad = { version = "0.35.5", optional = true }
@@ -137,6 +143,11 @@ gdal = ["versatiles_pipeline/gdal"]
 mlt = ["versatiles_pipeline/mlt"]
 bindgen = ["versatiles_pipeline/bindgen"]
 sftp = ["versatiles_container/sftp"]
+# Lets `versatiles serve` build MapLibre styles on request, with our JavaScript
+# library in an embedded engine. Not a default feature, and not in the release
+# binaries, on purpose: they should not carry a JavaScript engine for this one
+# use (#366). The Docker image for servers is compiled with it.
+styles = ["server", "dep:moka", "dep:rquickjs", "dep:serde_json"]
 
 [package.metadata.cargo-udeps.ignore]
 normal = ["env_logger", "glob", "termimad"]

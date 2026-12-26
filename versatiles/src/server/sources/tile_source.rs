@@ -179,7 +179,7 @@ impl ServerTileSource {
 			});
 		} else if matches!(segments[..], ["meta.json" | "tiles.json"]) {
 			// Get metadata
-			let tile_json = self.build_tile_json().await?;
+			let tile_json = self.tile_json()?;
 
 			return Ok(TileResponse::Data(SourceResponse {
 				blob: tile_json,
@@ -212,7 +212,7 @@ impl ServerTileSource {
 
 	/// Whether `level` is inside the zoom range this source announces.
 	///
-	/// The same range `build_tile_json` puts into the TileJSON: the tile
+	/// The same range `tile_json` puts into the TileJSON: the tile
 	/// pyramid's if one is known, the source's own `minzoom`/`maxzoom`
 	/// otherwise. An end that nobody declared does not limit anything.
 	fn covers_level(&self, level: u8) -> bool {
@@ -229,8 +229,9 @@ impl ServerTileSource {
 		level_min.is_none_or(|min| level >= min) && level_max.is_none_or(|max| level <= max)
 	}
 
+	/// The TileJSON as served at `tiles.json`, with a URL relative to the host.
 	#[context("building tilejson for tile source id='{}'", self.id)]
-	async fn build_tile_json(&self) -> Result<Blob> {
+	pub fn tile_json(&self) -> Result<Blob> {
 		// Direct access - no lock!
 		let mut tilejson = self.reader.tilejson().clone();
 		self.reader.metadata().update_tilejson(&mut tilejson);
@@ -322,7 +323,7 @@ mod tests {
 
 		assert_eq!(container.prefix.str, "/tiles/prefix/");
 		assert_eq!(
-			container.build_tile_json().await?.as_str(),
+			container.tile_json()?.as_str(),
 			"{\"bounds\":[-180,-85.051129,180,85.051129],\"maxzoom\":6,\"minzoom\":2,\"tile_format\":\"image/png\",\"tile_schema\":\"rgba\",\"tile_type\":\"raster\",\"tilejson\":\"3.0.0\",\"tiles\":[\"/tiles/prefix/{z}/{x}/{y}\"],\"type\":\"dummy\"}"
 		);
 

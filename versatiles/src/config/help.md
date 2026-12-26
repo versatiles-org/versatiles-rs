@@ -29,3 +29,41 @@ tiles:
 ```
 
 VPL (VersaTiles Pipeline Language) allows you to define complex tile processing pipelines that can merge, filter, transform, and recompress tiles from multiple sources. For detailed VPL documentation, run `versatiles help pipeline`.
+
+## Styles
+
+A server can build [MapLibre styles](https://maplibre.org/maplibre-style-spec/) for its own tiles, in every theme and language of [@versatiles/style](https://github.com/versatiles-org/versatiles-style). This needs a build with the Cargo feature `styles`, which contains a JavaScript engine to run that library. The release binaries, the packages and a plain `cargo install` don't have it, and refuse to start with a `styles` section. To compile one: `cargo install versatiles --features styles`.
+
+```yaml
+styles:
+  base_url: https://maps.example.org
+```
+
+This is enough for:
+
+- `/styles/{theme}.{language}.json`, such as `/styles/colorful.de.json`, from the tile source `osm-vector`
+- `/styles/satellite.{language}.json`, from the tile sources `satellite-raster` and `osm-vector`
+- `/styles/index.json`, the list of styles with their themes and languages (not with `disable_api`)
+
+`local` is the language for local names. The languages are those in the tiles, and only their exact codes work: an app picks one from the list. The query of a URL is ignored.
+
+`list` replaces these styles with your own:
+
+```yaml
+styles:
+  base_url: https://maps.example.org
+  list:
+    - name: print
+      builder: osm
+      options: { theme: gray, text: { language: de } }
+    - name: "{theme}.{language}"
+      builder: osm
+      languages: [local, en, de]
+```
+
+- `name` is the URL, `/styles/{name}.json`. Without placeholders it is exactly one style. An entry can't set in `options` what a placeholder sets.
+- `options` are passed to the builder `osm` or `satellite` unchanged. A mistake there is found when the style is first requested: the answer is 500, and the reason is in the log.
+- Tile sources are found by the names `osm-vector`, `satellite-raster`, `landcover-vector`, `contour-vector`, `bathymetry-vector` and `elevation-raster`. An alias is enough. For another name, set `options: { urls: { osm: /tiles/NAME/tiles.json } }`. A style whose main tiles are missing isn't offered, and the log says why.
+- Fonts and icons come from `/assets/glyphs/` and `/assets/sprites/`, which a bundle of [versatiles-frontend](https://github.com/versatiles-org/versatiles-frontend) has. Add one as a static source.
+
+Styles are built when they are requested, not at the start, and kept in a cache of at most 16 MB. Other files below `/styles/` still come from the static sources, but a style wins over a file with the same name.
