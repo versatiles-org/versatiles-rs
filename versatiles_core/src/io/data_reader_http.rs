@@ -50,7 +50,7 @@ use tokio::{
 
 use super::{
 	DataReaderTrait, FileVersion, MissingHttpPassword, http_credentials,
-	network_reader::{NetworkReader, RETRIES_BEFORE_SPLIT, RequestLimit, SmallerRangeWontHelp},
+	network_reader::{MIN_SPLIT, NetworkReader, RETRIES_BEFORE_SPLIT, RequestLimit, SmallerRangeWontHelp},
 	retry::env_u64,
 };
 use crate::{Blob, ByteRange};
@@ -351,10 +351,6 @@ impl DataReaderHttp {
 	}
 }
 
-/// Ranges smaller than this are not split because their connection is dropped:
-/// their size is not what a server or proxy objects to.
-const MIN_SPLIT_AFTER_DROPS: u64 = 64 * 1024;
-
 /// Whether the same request may succeed when it is sent again.
 ///
 /// That is any failure of the connection, whenever it happens. reqwest reports
@@ -381,21 +377,25 @@ struct RangeRetries {
 	drops: u32,
 	/// Whether the range is larger than the last size known to work.
 	is_probe: bool,
+	/// Whether a smaller range may avoid dropped connections.
+	split_after_drops: bool,
 }
 
 impl RangeRetries {
 	/// For a range of `length` bytes, read at most `max_retries` times more.
 	fn new(length: u64, limit: &RequestLimit, max_retries: u32) -> Self {
 		let is_probe = limit.is_probe(length);
+		let split_after_drops = is_probe || length >= MIN_SPLIT;
 		Self {
 			max_retries,
-			before_split: if is_probe || length >= MIN_SPLIT_AFTER_DROPS {
+			before_split: if split_after_drops {
 				max_retries.min(RETRIES_BEFORE_SPLIT)
 			} else {
 				max_retries
 			},
 			drops: 0,
 			is_probe,
+			split_after_drops,
 		}
 	}
 
@@ -406,6 +406,14 @@ impl RangeRetries {
 			return false;
 		}
 		!is_dropped_connection(err) || self.after_drop()
+	}
+
+	/// Whether smaller ranges may succeed after `err` was the last failure.
+	///
+	/// A server that can't be reached doesn't know the size of the range. If it
+	/// was split all the same, each half would get all retries again.
+	fn may_split_after(&self, err: &reqwest::Error) -> bool {
+		self.split_after_drops && is_retryable_error(err) && is_dropped_connection(err)
 	}
 
 	/// Counts a dropped connection, and tells whether to try again.
@@ -425,11 +433,21 @@ impl RangeRetries {
 	}
 }
 
+/// Marks `error` as one that smaller ranges can't avoid, unless they `may_help`.
+fn final_unless(may_help: bool, error: anyhow::Error) -> anyhow::Error {
+	if may_help {
+		error
+	} else {
+		error.context(SmallerRangeWontHelp)
+	}
+}
+
 /// Describe a response whose status is not `206`, marking it when splitting the
 /// range would meet the same answer.
 ///
-/// Server errors stay splittable: a server can genuinely fail on a large
-/// response and manage a small one, and so can a proxy answering `413`.
+/// Server errors stay splittable here: a server can genuinely fail on a large
+/// response and manage a small one, and so can a proxy answering `413`. Whether
+/// the size may be the cause is for the caller to tell.
 /// Everything else here — a `200` from a server that ignores `Range`, a `404`,
 /// a `416` for a range past the end of the file — is an answer about the
 /// request rather than its size, and halving it just asks twice.
@@ -559,17 +577,18 @@ impl DataReaderHttp {
 					);
 					continue;
 				}
-				// Marked: the certificate is refused again for each half.
+				// The certificate is refused again for each half.
 				Err(e) if super::is_certificate_error(&e) => {
 					return Err(
 						anyhow!("could not read {range} from '{url}': {}", describe_error(&e)).context(SmallerRangeWontHelp),
 					);
 				}
 				Err(e) => {
-					bail!(
+					let error = anyhow!(
 						"could not read {range} ({len} bytes) from '{url}': {} — gave up after {attempts} attempts",
 						describe_error(&e)
-					)
+					);
+					return Err(final_unless(retries.may_split_after(&e), error));
 				}
 			};
 
@@ -580,14 +599,9 @@ impl DataReaderHttp {
 			}
 
 			if status != StatusCode::PARTIAL_CONTENT {
-				return Err(unexpected_status(
-					range,
-					len,
-					url,
-					status,
-					attempts,
-					self.missing_password(status),
-				));
+				let error = unexpected_status(range, len, url, status, attempts, self.missing_password(status));
+				let may_split = !status.is_server_error() || self.request_limit.may_be_too_large(len);
+				return Err(final_unless(may_split, error));
 			}
 
 			self.check_version(&response, range)?;
@@ -604,10 +618,13 @@ impl DataReaderHttp {
 					);
 					continue;
 				}
-				Err(BodyError::Transport(e)) => bail!(
-					"could not read {range} ({len} bytes) from '{url}': error reading body: {} — gave up after {attempts} attempts",
-					describe_error(&e)
-				),
+				Err(BodyError::Transport(e)) => {
+					let error = anyhow!(
+						"could not read {range} ({len} bytes) from '{url}': error reading body: {} — gave up after {attempts} attempts",
+						describe_error(&e)
+					);
+					return Err(final_unless(retries.may_split_after(&e), error));
+				}
 				// Marked: a peer that sends more than it was asked for does so
 				// again for each half, so splitting turns one oversized body into
 				// several.
@@ -1140,6 +1157,58 @@ mod body_limit_tests {
 		assert_eq!(reader.request_limit.max(), u64::MAX);
 	}
 
+	/// If the server can't be reached, the read fails after its retries. It was
+	/// split into halves that each got all retries again, so that an outage took
+	/// hours to be reported instead of half an hour.
+	#[tokio::test]
+	async fn an_unreachable_server_is_not_asked_for_smaller_ranges() {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = Url::parse(&format!("http://{}/x", listener.local_addr().unwrap())).unwrap();
+		drop(listener);
+		let reader = DataReaderHttp::try_from(&url).unwrap();
+
+		let error = reader.read_range(&ByteRange::new(0, 10_000_000)).await.unwrap_err();
+		let message = format!("{error:#}");
+		assert!(message.contains("(10000000 bytes)"), "{message}");
+		assert!(message.contains("gave up after 3 attempts"), "{message}");
+		assert_eq!(reader.request_limit.max(), u64::MAX);
+	}
+
+	/// A server that drops every connection is asked for smaller ranges, but
+	/// not without end.
+	#[tokio::test]
+	async fn a_small_range_is_not_split_when_every_connection_is_dropped() {
+		let (url, lengths) = serve_with_drops(vec![7u8; 10_000], usize::MAX, 0).await;
+		let reader = DataReaderHttp::try_from(&url).unwrap();
+		reader.read_range(&ByteRange::new(0, 10_000)).await.unwrap_err();
+		assert_eq!(*lengths.lock().unwrap(), vec![10_000; 3]);
+	}
+
+	/// A server error for a size that was read before is an outage, so smaller
+	/// ranges are only tried for one that was not.
+	#[rstest::rstest]
+	#[case::read_before(true)]
+	#[case::never_read(false)]
+	#[tokio::test]
+	async fn a_server_error_splits_only_sizes_never_read(#[case] read_before: bool) {
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let url = Url::parse(&format!("http://{}/x", listener.local_addr().unwrap())).unwrap();
+		tokio::spawn(async move {
+			while let Ok((mut socket, _)) = listener.accept().await {
+				let mut discard = [0u8; 2048];
+				let _ = socket.read(&mut discard).await;
+				let response = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+				let _ = socket.write_all(response.as_bytes()).await;
+			}
+		});
+		let reader = DataReaderHttp::try_from(&url).unwrap();
+		if read_before {
+			reader.request_limit.succeeded(1_000_000);
+		}
+		reader.read_range(&ByteRange::new(0, 1_000_000)).await.unwrap_err();
+		assert_eq!(reader.request_limit.max() == u64::MAX, read_before);
+	}
+
 	#[tokio::test]
 	async fn read_all_is_retried_after_a_dropped_connection() {
 		let data = vec![7u8; 10_000];
@@ -1154,8 +1223,8 @@ mod body_limit_tests {
 			let mut retries = RangeRetries::new(length, &RequestLimit::default(), max_retries);
 			(0..100).take_while(|_| retries.after_drop()).count()
 		};
-		assert_eq!(retries_after_drops(MIN_SPLIT_AFTER_DROPS, 32), 3);
-		assert_eq!(retries_after_drops(MIN_SPLIT_AFTER_DROPS - 1, 32), 32);
+		assert_eq!(retries_after_drops(MIN_SPLIT, 32), 3);
+		assert_eq!(retries_after_drops(MIN_SPLIT - 1, 32), 32);
 		assert_eq!(retries_after_drops(u64::MAX, 1), 1);
 
 		// A server error at a size not in doubt gets all retries.

@@ -44,6 +44,10 @@ fn splitting_could_help(error: &anyhow::Error) -> bool {
 /// keeps being dropped, or one larger than the last size known to work.
 pub(crate) const RETRIES_BEFORE_SPLIT: u32 = 3;
 
+/// Ranges smaller than this are not split because of a dropped connection or a
+/// server error: their size is not what a server or proxy objects to.
+pub(crate) const MIN_SPLIT: u64 = 64 * 1024;
+
 /// Successful reads near the limit it takes to double it, at first.
 const SUCCESSES_TO_GROW: u32 = 16;
 
@@ -67,6 +71,8 @@ struct LimitState {
 	/// Up to this size, nothing speaks against the size of a range. Between
 	/// this and `max`, a range tests whether the limit can grow.
 	trusted: u64,
+	/// The largest range that was ever read.
+	proven: u64,
 	/// The smallest size that failed and has not worked since.
 	failed: u64,
 	/// Successful reads near `max` since it last changed.
@@ -87,6 +93,7 @@ impl RequestLimit {
 		Self(Mutex::new(LimitState {
 			max,
 			trusted: max,
+			proven: 0,
 			failed: u64::MAX,
 			successes: 0,
 			successes_to_grow: SUCCESSES_TO_GROW,
@@ -108,8 +115,19 @@ impl RequestLimit {
 		length > self.state().trusted
 	}
 
+	/// Whether a server error may be caused by the size of a range of `length`
+	/// bytes. If a range that large was read before, it is an outage instead.
+	pub(crate) fn may_be_too_large(&self, length: u64) -> bool {
+		let state = self.state();
+		length > state.trusted || length > state.proven.max(MIN_SPLIT)
+	}
+
 	/// Notes that a range of `length` bytes could not be read. Returns the new
 	/// limit if that lowers it.
+	///
+	/// Half of the range is only trusted if that size is small or was read
+	/// before. Otherwise, each half would get all retries again, and an outage
+	/// of the server would take hours to be reported.
 	fn failed(&self, length: u64) -> Option<u64> {
 		let mut state = self.state();
 		let max = (length / 2).max(1);
@@ -120,7 +138,7 @@ impl RequestLimit {
 			state.successes_to_grow = state.successes_to_grow.saturating_mul(2).min(MAX_SUCCESSES_TO_GROW);
 		}
 		state.max = max;
-		state.trusted = state.trusted.min(max);
+		state.trusted = state.trusted.min(max).min(state.proven.max(MIN_SPLIT));
 		state.failed = state.failed.min(length);
 		state.successes = 0;
 		Some(max)
@@ -128,8 +146,9 @@ impl RequestLimit {
 
 	/// Notes that a range of `length` bytes was read. Returns the new limit if
 	/// that raises it.
-	fn succeeded(&self, length: u64) -> Option<u64> {
+	pub(crate) fn succeeded(&self, length: u64) -> Option<u64> {
 		let mut state = self.state();
+		state.proven = state.proven.max(length);
 		// A range far below the limit says nothing about a larger one. One
 		// above it was asked for before the limit was lowered.
 		if state.max == u64::MAX || length > state.max || length <= state.max / 2 {
@@ -491,6 +510,23 @@ mod tests {
 			assert_eq!(limit.succeeded(1000), None);
 		}
 		assert_eq!(limit.succeeded(1000), Some(2000));
+	}
+
+	/// Only a size that is large and was never read may be the cause of a
+	/// server error, and after a failure its half is as much in doubt.
+	#[test]
+	fn a_size_that_was_read_before_is_not_too_large() {
+		let limit = RequestLimit::default();
+		assert!(!limit.may_be_too_large(MIN_SPLIT));
+		assert!(limit.may_be_too_large(MIN_SPLIT + 1));
+
+		limit.succeeded(1_000_000);
+		assert!(!limit.may_be_too_large(1_000_000));
+		assert!(limit.may_be_too_large(1_000_001));
+
+		limit.failed(8_000_000);
+		assert!(limit.is_probe(4_000_000));
+		assert!(!limit.is_probe(1_000_000));
 	}
 
 	#[tokio::test]

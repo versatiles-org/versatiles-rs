@@ -6,7 +6,7 @@ use reqwest::Url;
 
 use super::{
 	DataReaderTrait, FileVersion,
-	network_reader::{NetworkReader, RETRIES_BEFORE_SPLIT, RequestLimit},
+	network_reader::{NetworkReader, RETRIES_BEFORE_SPLIT, RequestLimit, SmallerRangeWontHelp},
 	sftp_pool, sftp_utils,
 };
 use crate::{Blob, ByteRange};
@@ -81,11 +81,15 @@ impl DataReaderSftp {
 	/// Single-range read with retry/backoff/reconnect.
 	async fn try_read_range_impl(&self, range: &ByteRange) -> Result<Blob> {
 		let policy = super::retry::policy();
-		let max_retries = if self.request_limit.is_probe(range.length) {
-			policy.max_retries.min(RETRIES_BEFORE_SPLIT)
+		let max_retries = policy.max_retries;
+		// Only failed reads count towards splitting the range. A server that
+		// can't be reached doesn't know its size.
+		let max_failed_reads = if self.request_limit.is_probe(range.length) {
+			max_retries.min(RETRIES_BEFORE_SPLIT)
 		} else {
-			policy.max_retries
+			max_retries
 		};
+		let mut failed_reads: u32 = 0;
 		let total_attempts = max_retries.saturating_add(1);
 		let name = &self.name;
 		let len = range.length;
@@ -109,7 +113,8 @@ impl DataReaderSftp {
 							format!(
 								"could not read {range} ({len} bytes) from '{name}': reconnect failed — gave up after {total_attempts} attempts"
 							)
-						});
+						})
+						.context(SmallerRangeWontHelp);
 					}
 					continue;
 				}
@@ -118,14 +123,19 @@ impl DataReaderSftp {
 			generation = self.connection.generation().await;
 			match self.connection.read_range(self.file_id, range).await {
 				Ok(blob) => return Ok(blob),
-				Err(e) if attempt < max_retries => {
+				Err(e) if attempt < max_retries && failed_reads < max_failed_reads => {
+					failed_reads = failed_reads.saturating_add(1);
 					log::warn!("SFTP read {range} from '{name}': {e} ({attempt_label}), will retry");
 				}
 				Err(e) => {
-					return Err(e).with_context(|| {
-						format!(
-							"could not read {range} ({len} bytes) from '{name}' — gave up after {total_attempts} attempts"
-						)
+					let attempts = attempt.saturating_add(1);
+					let error = e.context(format!(
+						"could not read {range} ({len} bytes) from '{name}' — gave up after {attempts} attempts"
+					));
+					return Err(if self.request_limit.may_be_too_large(len) {
+						error
+					} else {
+						error.context(SmallerRangeWontHelp)
 					});
 				}
 			}
@@ -295,6 +305,23 @@ mod tests {
 			server.schedule_disconnect();
 			let result = reader.read_range(&ByteRange::new(0, 50)).await.unwrap();
 			assert_eq!(result.as_slice(), data.as_slice());
+		}
+
+		/// If the server can't be reached again, the read fails after its
+		/// retries, instead of trying each half of the range as often.
+		#[tokio::test(flavor = "current_thread")]
+		#[serial_test::serial]
+		async fn an_unreachable_server_is_not_asked_for_smaller_ranges() {
+			let server = TestSftpServer::start().await;
+			server.write_file("/test.bin", &vec![7; 200_000]).await;
+			let reader = DataReaderSftp::open(&server.url("/test.bin"), None).await.unwrap();
+			server.schedule_disconnect();
+			drop(server);
+
+			let error = reader.read_range(&ByteRange::new(0, 200_000)).await.unwrap_err();
+			let message = format!("{error:#}");
+			assert!(message.contains("(200000 bytes)"), "{message}");
+			assert_eq!(reader.request_limit.max(), u64::MAX);
 		}
 
 		#[tokio::test(flavor = "current_thread")]
