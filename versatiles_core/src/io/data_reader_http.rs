@@ -869,13 +869,6 @@ mod tests {
 		}
 	}
 
-	#[tokio::test]
-	async fn read_range_google() {
-		read_range_helper("https://google.com/", 100, 110, "plingplong")
-			.await
-			.unwrap_err();
-	}
-
 	// Test the 'get_name' method
 	#[test]
 	fn get_name() -> Result<()> {
@@ -1333,6 +1326,19 @@ mod body_limit_tests {
 		let blob = reader.read_range(&ByteRange::new(7, 8)).await.unwrap();
 		assert_eq!(blob.as_str(), "format 3");
 		assert_eq!(*lengths.lock().unwrap(), [8]);
+	}
+
+	/// A server that ignores `Range` sends the start of the file, which must not
+	/// be taken for the range. Only one request is answered, so asking again for
+	/// smaller ranges would give another error.
+	#[tokio::test]
+	async fn a_server_that_ignores_ranges_is_refused_at_once() {
+		let url = serve_once(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789".to_vec()).await;
+		let reader = DataReaderHttp::try_from(&url).unwrap();
+
+		let error = reader.read_range(&ByteRange::new(2, 5)).await.unwrap_err();
+		let message = format!("{error:#}");
+		assert!(message.contains("expected HTTP 206, got 200"), "{message}");
 	}
 
 	/// A response that matches what was asked for still reads normally.
