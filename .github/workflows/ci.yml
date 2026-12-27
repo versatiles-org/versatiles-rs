@@ -75,13 +75,14 @@ env:
   # `CARGO_INCREMENTAL=0` on every job.)
   CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
   CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
-  # The workspace crates unoptimised, the dependencies at opt-level 1 through
-  # `[profile.dev.package."*"]` in Cargo.toml: the fastest of the three ways
-  # measured, with a cache hit or without. Most of a test build is our own
-  # crates, which are never cached, while the slow tests spend their time in
-  # dependencies. All at 0 made those tests seven times slower, so the Windows
-  # and musl jobs, which once used it, took 6–9 minutes to run their tests. The
-  # cached dependencies are the same as before, so the cache did not grow.
+  # The workspace crates unoptimised, except the two that Cargo.toml names, and
+  # the dependencies at opt-level 1 through `[profile.dev.package."*"]` there:
+  # the fastest way measured, with a cache hit or without. Most of a test build
+  # is our own crates, which are never cached, while the slow tests spend their
+  # time in dependencies and in those two crates. All at 0 made those tests seven
+  # times slower, so the Windows and musl jobs, which once used it, took 6–9
+  # minutes to run their tests. The cached dependencies are the same as before,
+  # so the cache did not grow.
   # The musl job builds its dependencies unoptimised as well: it has no cache,
   # and on Alpine they cost the most to optimise. The ARM jobs have no cache
   # either, but all at opt-level 1 they were slower than with this split.

@@ -158,6 +158,24 @@ opt-level = 1
 [profile.test.package."*"]
 opt-level = 1
 
+# Two of our own crates are optimised in CI too. The tests of `from_planet` and
+# the overviews compute whole images in them, and took 11 of CI's 13 minutes of
+# tests without. Measured on a Mac with CI's settings and 4 test threads: building
+# our crates takes 60 s instead of 49 s, and all tests run in 88-107 s. Optimising
+# core, geometry and container as well saves another 50 s, but costs twice the
+# CPU time to build, which is more than that on CI's 4 cores.
+[profile.dev.package.versatiles_pipeline]
+opt-level = 1
+
+[profile.test.package.versatiles_pipeline]
+opt-level = 1
+
+[profile.dev.package.versatiles_image]
+opt-level = 1
+
+[profile.test.package.versatiles_image]
+opt-level = 1
+
 [profile.release]
 opt-level = 3
 debug = false
