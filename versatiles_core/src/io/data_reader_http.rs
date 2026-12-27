@@ -851,16 +851,22 @@ mod tests {
 		Ok(())
 	}
 
+	/// The only test that needs a real server, to check HTTPS. An answer that
+	/// GitHub is down or busy still proves that the connection works.
 	#[tokio::test]
 	async fn read_range_git() {
-		read_range_helper(
+		let result = read_range_helper(
 			"https://raw.githubusercontent.com/versatiles-org/versatiles-rs/refs/heads/main/testdata/berlin.mbtiles",
 			7,
 			8,
 			"format 3",
 		)
-		.await
-		.unwrap();
+		.await;
+		if let Err(error) = result {
+			let message = format!("{error:#}");
+			let unavailable = message.contains("server returned 5") || message.contains("got 429");
+			assert!(unavailable, "{message}");
+		}
 	}
 
 	#[tokio::test]
@@ -1317,6 +1323,16 @@ mod body_limit_tests {
 		let reader = DataReaderHttp::try_from(&url).unwrap();
 		reader.read_range(&ByteRange::new(0, 10)).await.unwrap();
 		reader.read_range(&ByteRange::new(0, 10)).await.unwrap();
+	}
+
+	/// The bytes of a range that does not start at 0 are the ones asked for.
+	#[tokio::test]
+	async fn a_range_in_the_middle_of_a_file_is_read() {
+		let (url, lengths) = serve_with_drops(b"SQLite format 3 and more".to_vec(), 0, 0).await;
+		let reader = DataReaderHttp::try_from(&url).unwrap();
+		let blob = reader.read_range(&ByteRange::new(7, 8)).await.unwrap();
+		assert_eq!(blob.as_str(), "format 3");
+		assert_eq!(*lengths.lock().unwrap(), [8]);
 	}
 
 	/// A response that matches what was asked for still reads normally.
