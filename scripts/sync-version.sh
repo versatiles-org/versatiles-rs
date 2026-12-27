@@ -19,10 +19,10 @@ if [ "$CARGO_VERSION" != "$NPM_VERSION" ]; then
         # Update main version
         # The platform packages aren't in package.json: the release workflow
         # adds them, see versatiles_node/scripts/platform-packages.ts.
+        # This also sets the version in package-lock.json. No `npm install` after
+        # it: npm 11.6 then drops optional packages from the lock file, which
+        # makes `npm ci` fail in the release workflow.
         npm version "$CARGO_VERSION" --no-git-tag-version --allow-same-version
-
-        # Update package-lock.json
-        npm install --package-lock-only >/dev/null 2>&1
 
         echo "✓ Versions synchronized"
         exit 0
