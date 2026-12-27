@@ -107,6 +107,24 @@ impl Drainage {
 	}
 }
 
+#[cfg(test)]
+impl Drainage {
+	/// A coarse version of a planet. Tests that only look at it share one, since
+	/// computing it takes most of their time.
+	pub fn coarse(seed: u32) -> std::sync::Arc<Self> {
+		use std::sync::{Arc, Mutex};
+		static PLANETS: Mutex<Vec<(u32, Arc<Drainage>)>> = Mutex::new(Vec::new());
+		// Held while computing, so other tests wait for it.
+		let mut planets = PLANETS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+		if let Some((_, drainage)) = planets.iter().find(|planet| planet.0 == seed) {
+			return Arc::clone(drainage);
+		}
+		let drainage = Arc::new(Self::new(&Terrain::new(seed), 128));
+		planets.push((seed, Arc::clone(&drainage)));
+		drainage
+	}
+}
+
 impl Drainage {
 	/// Lets every river end at the first place where it meets the sea.
 	///
@@ -568,13 +586,9 @@ fn height_of(key: i32) -> f32 {
 mod tests {
 	use super::*;
 
-	fn drainage() -> Drainage {
-		Drainage::new(&Terrain::new(42), 128)
-	}
-
 	#[test]
 	fn rivers_grow_and_never_rise_on_their_way_to_the_sea() {
-		let drainage = drainage();
+		let drainage = Drainage::coarse(42);
 		assert!(drainage.rivers.len() > 500, "{} rivers", drainage.rivers.len());
 		for (id, node) in &drainage.rivers {
 			assert_eq!(node.down.is_none(), node.mouth.is_some());
@@ -588,7 +602,7 @@ mod tests {
 
 	#[test]
 	fn rivers_join_a_larger_one_beside_them() {
-		let drainage = drainage();
+		let drainage = Drainage::coarse(42);
 		let (mut all, mut apart) = (0, 0);
 		for (id, node) in &drainage.rivers {
 			let Some(down) = node.down else { continue };
@@ -611,7 +625,7 @@ mod tests {
 	#[test]
 	fn rivers_end_where_they_meet_the_sea() {
 		let terrain = Terrain::new(42);
-		let drainage = Drainage::new(&terrain, 128);
+		let drainage = Drainage::coarse(42);
 		let height = |place: [f32; 3]| {
 			let position = unbend(terrain.seed, place.map(f64::from), COARSE_PIXEL);
 			terrain.landform(position, COARSE_PIXEL).height
@@ -639,7 +653,7 @@ mod tests {
 
 	#[test]
 	fn every_river_reaches_the_sea() {
-		let drainage = drainage();
+		let drainage = Drainage::coarse(42);
 		for start in drainage.rivers.keys() {
 			let mut id = *start;
 			let mut steps = 0;
@@ -653,7 +667,7 @@ mod tests {
 
 	#[test]
 	fn lakes_are_flat_and_drain_downhill() {
-		let drainage = drainage();
+		let drainage = Drainage::coarse(42);
 		assert!(!drainage.lakes.is_empty());
 		for (id, level) in &drainage.lakes {
 			if let Some(node) = drainage.rivers.get(id) {
@@ -667,7 +681,7 @@ mod tests {
 	fn lakes_cover_a_small_part_of_the_land() {
 		for seed in [7, 42] {
 			let terrain = Terrain::new(seed);
-			let drainage = Drainage::new(&terrain, 128);
+			let drainage = Drainage::coarse(seed);
 			let globe = drainage.globe;
 			let land = (0..globe.len())
 				.filter(|id| terrain.landform(globe.position(*id, (0.5, 0.5)), 1e-3).height > 0.0)
@@ -682,7 +696,7 @@ mod tests {
 
 	#[test]
 	fn the_same_planet_has_the_same_rivers() {
-		let (a, b) = (drainage(), drainage());
+		let [a, b] = [(); 2].map(|()| Drainage::new(&Terrain::new(42), 128));
 		assert_eq!(a.rivers.len(), b.rivers.len());
 		for (id, node) in &a.rivers {
 			assert_eq!(node.down, b.rivers[id].down);

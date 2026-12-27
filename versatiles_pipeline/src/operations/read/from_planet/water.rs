@@ -686,7 +686,7 @@ mod tests {
 	/// side by side for kilometers.
 	#[test]
 	fn rivers_meet_at_an_angle() {
-		let drainage = Drainage::new(&Terrain::new(42), 128);
+		let drainage = Drainage::coarse(42);
 		let is_lake = |id: &u32| drainage.lakes.contains_key(id);
 		let (mut all, mut parallel) = (0, 0);
 		for (id, node) in &drainage.rivers {

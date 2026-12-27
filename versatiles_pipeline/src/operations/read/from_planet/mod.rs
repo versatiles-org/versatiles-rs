@@ -590,7 +590,7 @@ mod tests {
 
 	#[test]
 	fn rivers_are_drawn_without_seams() {
-		let drainage = Arc::new(Drainage::new(&Terrain::new(42), 128));
+		let drainage = Drainage::coarse(42);
 		let renderer = Renderer {
 			drainage: Some(drainage.clone()),
 			..renderer(42)
@@ -618,7 +618,7 @@ mod tests {
 	/// it would be a pond below sea level.
 	#[test]
 	fn rivers_do_not_leave_ponds_beside_them() {
-		let drainage = Arc::new(Drainage::new(&Terrain::new(42), 128));
+		let drainage = Drainage::coarse(42);
 		let dry = renderer(42);
 		let wet = Renderer {
 			drainage: Some(drainage.clone()),
@@ -649,7 +649,7 @@ mod tests {
 
 	/// Renderers of the same planet without and with coarse rivers and lakes.
 	fn dry_and_wet(seed: u32) -> (Renderer, Renderer, Arc<Drainage>) {
-		let drainage = Arc::new(Drainage::new(&Terrain::new(seed), 128));
+		let drainage = Drainage::coarse(seed);
 		let wet = Renderer {
 			drainage: Some(drainage.clone()),
 			..renderer(seed)
@@ -724,7 +724,7 @@ mod tests {
 	fn ice_sheets_bury_rivers_and_their_valleys() {
 		let (mut frozen, mut checked) = (0, 0);
 		for seed in [7, 42] {
-			let drainage = Arc::new(Drainage::new(&Terrain::new(seed), 128));
+			let drainage = Drainage::coarse(seed);
 			let dry = renderer(seed);
 			let wet = Renderer {
 				drainage: Some(drainage.clone()),
