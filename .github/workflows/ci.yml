@@ -405,10 +405,11 @@ jobs:
         #
         # The runner splits the tests into one process per core. Threads of one
         # process slow each other down so much by counting that this step took
-        # over an hour.
+        # over an hour. On a single core nothing runs in parallel, so the tests
+        # that check for it (`*_parallelism`) are left to the other jobs as well.
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/scripts/run-tests-per-core.sh"
-          cargo llvm-cov test --workspace --all-features --tests --lcov --output-path ./lcov.info -- --skip e2e_ --skip rivers_are_optional
+          cargo llvm-cov test --workspace --all-features --tests --lcov --output-path ./lcov.info -- --skip e2e_ --skip rivers_are_optional --skip parallelism
 
       - name: Upload coverage
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7

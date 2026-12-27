@@ -37,11 +37,12 @@ done
 # and the test binary) suppresses compilation progress and per-test lines.
 #
 # The runner splits the tests into one process per core, since threads slow each
-# other down by counting. Also skipped is a planet in full size, as in CI.
+# other down by counting. Also skipped are a planet in full size and
+# the tests that need several cores, as in CI.
 HOST="$(rustc -vV | sed -n 's/^host: //p' | tr 'a-z-' 'A-Z_')"
 export "CARGO_TARGET_${HOST}_RUNNER=$(cd "$PROJECT_DIR" && pwd)/scripts/run-tests-per-core.sh"
 RUST_LOG=off cargo llvm-cov test --quiet --workspace --all-features --tests --lcov \
-	--output-path "$PROJECT_DIR/lcov.info" "${CARGO_ARGS[@]}" -- --skip e2e_ --skip rivers_are_optional || exit
+	--output-path "$PROJECT_DIR/lcov.info" "${CARGO_ARGS[@]}" -- --skip e2e_ --skip rivers_are_optional --skip parallelism || exit
 
 cargo llvm-cov report --color always | awk '
 {

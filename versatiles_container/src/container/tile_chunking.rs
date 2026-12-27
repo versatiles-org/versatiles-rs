@@ -502,15 +502,12 @@ mod tests {
 
 	#[test]
 	fn chunk_concurrency_defaults_to_memory_budget() {
-		// With defaults (env unset): 256 MiB budget / 64 MiB chunk = 4, far below io_bound.
+		// With defaults (env unset): 256 MiB budget / 64 MiB chunk = 4. Only with a
+		// single core, the I/O limit of 3 is lower.
 		if std::env::var("VERSATILES_CHUNK_MAX_BYTES").is_err() && std::env::var("VERSATILES_CHUNK_READ_MEMORY").is_err()
 		{
 			assert_eq!(max_chunk_size(), DEFAULT_MAX_CHUNK_SIZE);
-			assert_eq!(chunk_read_concurrency(), 4);
-			assert!(
-				chunk_read_concurrency() < ConcurrencyLimits::default().io_bound,
-				"budget must cap concurrency well below the I/O limit"
-			);
+			assert_eq!(chunk_read_concurrency(), ConcurrencyLimits::default().io_bound.min(4));
 		}
 	}
 
