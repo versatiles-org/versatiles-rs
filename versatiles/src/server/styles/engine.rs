@@ -288,7 +288,7 @@ mod tests {
 	}
 
 	#[tokio::test]
-	async fn runaway_scripts_are_stopped_and_the_engine_survives() {
+	async fn an_endless_script_is_stopped_and_the_engine_survives() {
 		let engine = fake(Limits {
 			time: Duration::from_millis(300),
 			..Limits::default()
@@ -298,6 +298,18 @@ mod tests {
 		assert!(
 			matches!(act(&engine, "loop").await, Err(EngineError::Failed(message)) if message.contains("took longer than 300ms"))
 		);
+		assert!(act(&engine, "work").await.unwrap().contains(r#""act":"work""#));
+	}
+
+	#[tokio::test]
+	async fn failing_scripts_are_refused_and_the_engine_survives() {
+		// Plenty of time, so that a slow machine reaches the other limits first.
+		let engine = fake(Limits {
+			time: Duration::from_secs(30),
+			..Limits::default()
+		})
+		.await;
+
 		for (name, expected) in [
 			("eat", "out of memory"),
 			("deep", "call stack"),
