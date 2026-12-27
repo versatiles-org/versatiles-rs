@@ -17,13 +17,13 @@ use versatiles_derive::context;
 
 use crate::traits::{DynamicImageTraitInfo, DynamicImageTraitOperation};
 
-/// The strongest compression takes three times as long and saves only 2 to 4 %.
-const DEFAULT_EFFORT: u8 = 60;
+/// The strongest compression, since tiles are encoded once and sent many times.
+const DEFAULT_EFFORT: u8 = 90;
 
 #[context("encoding {}x{} {:?} as PNG (e={:?})", image.width(), image.height(), image.color(), effort)]
 /// Encode a `DynamicImage` into a PNG [`Blob`].
 ///
-/// * `effort` — optional 0..=100 hint (default **60**). Higher → stronger compression; lower → faster.
+/// * `effort` — optional 0..=100 hint (default **90**). Higher → stronger compression; lower → faster.
 ///   Internally mapped to five `CompressionType`s.
 /// * If the image has an alpha channel but is **fully opaque**, alpha is **removed** before encoding.
 /// * Errors if the image is not 8‑bit or the channel count is not in `1..=4`.
@@ -99,9 +99,9 @@ mod tests {
 
 	/* ---------- Success cases ---------- */
 	#[rstest]
-	#[case::grey(DynamicImage::new_test_grey(), 0.64)]
-	#[case::greya(DynamicImage::new_test_greya(), 0.53)]
-	#[case::rgb(DynamicImage::new_test_rgb(), 0.39)]
+	#[case::grey(DynamicImage::new_test_grey(), 0.57)]
+	#[case::greya(DynamicImage::new_test_greya(), 0.39)]
+	#[case::rgb(DynamicImage::new_test_rgb(), 0.29)]
 	#[case::rgba(DynamicImage::new_test_rgba(), 0.33)]
 	fn png_ok(#[case] img: DynamicImage, #[case] expected_compression_percent: f64) -> Result<()> {
 		let blob = image2blob(&img)?;

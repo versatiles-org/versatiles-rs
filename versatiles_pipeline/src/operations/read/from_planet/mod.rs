@@ -50,6 +50,10 @@ use crate::{
 	vpl::VPLNode,
 };
 
+/// The encoder's default takes three times as long and makes these tiles only
+/// 2 to 4 % smaller, which isn't worth it for tiles that are made up on request.
+const PNG_EFFORT: u8 = 60;
+
 #[derive(versatiles_derive::VPLDecode, Clone, Debug)]
 /// Generates elevation or satellite-like tiles of an invented, Earth-sized planet.
 ///
@@ -399,9 +403,7 @@ impl Renderer {
 			// operation keeps the heights intact.
 			tile.set_format_quality(Some(100));
 		}
-		if self.fast {
-			tile.set_format_effort(Some(0));
-		}
+		tile.set_format_effort(Some(if self.fast { 0 } else { PNG_EFFORT }));
 		Ok(tile)
 	}
 }
@@ -848,6 +850,17 @@ mod tests {
 			tiles.push(tile.into_blob(&Uncompressed)?);
 		}
 		assert!(tiles[0] == tiles[1] && tiles[0] != tiles[2]);
+		Ok(())
+	}
+
+	#[test]
+	fn tiles_are_encoded_with_little_effort() -> Result<()> {
+		use versatiles_image::traits::DynamicImageTraitConvert;
+		for (fast, effort) in [(false, PNG_EFFORT), (true, 0)] {
+			let mut tile = Renderer { fast, ..renderer(42) }.tile(&TileCoord::new(3, 1, 2)?)?;
+			let expected = tile.as_image()?.to_blob(TileFormat::PNG, None, Some(effort))?;
+			assert_eq!(tile.into_blob(&Uncompressed)?, expected);
+		}
 		Ok(())
 	}
 
