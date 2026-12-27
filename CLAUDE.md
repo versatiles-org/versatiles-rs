@@ -56,7 +56,7 @@ cargo hack clippy --workspace --each-feature --exclude-features gdal,bindgen --a
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace                     # also with --features gdal and with --all-features
 cargo check --workspace --no-default-features   # Windows job
-cargo llvm-cov test --workspace --all-features --tests --lcov --output-path ./lcov.info -- --skip e2e_
+./scripts/test-coverage.sh                 # CI runs its `cargo llvm-cov` command, with one test process per core
 node scripts/check-reduce-cases.mjs
 versatiles_node/node_modules/.bin/prettier --check "**/*.md"
 npx --yes markdownlint-cli2 "**/*.md" "#.**" "#*_PLAN.md" "#versatiles_node/node_modules" "#target"   # CI uses the action
@@ -110,7 +110,7 @@ UPDATE_METADATA_SNAPSHOT=1 cargo test -p versatiles_pipeline --features codegen,
 - `versatiles_node/index.*` and `vpl.*` are generated and gitignored. Run `npm run build:debug` after Rust changes before running Node tests. "Cannot find module '../index.js'" means no build yet.
 - `.gitignore` covers `*.txt` and `*.versatiles`. `testdata/berlin.versatiles` and `testdata/places.txt` may exist locally but aren't tracked, so committed tests can't rely on them.
 - The `drawn` values in `versatiles_pipeline/tests/reduce_cases/` are handwritten. The Rust tests trust them and only `check-reduce-cases.mjs` compares them with MapLibre, so run it when editing cases.
-- Tests named `e2e_*` are skipped in coverage.
+- Tests named `e2e_*` and `rivers_are_optional` are skipped in coverage.
 - `cargo deny` can fail with no repo change when a new advisory appears. Exceptions and their reasons go in `deny.toml`.
 - CI's cache store sits at GitHub's 10 GB ceiling and only `main` writes to it. A new cache entry evicts another one, so read "Cache policy" in `ci.yml` before adding one.
 - Versions are shared across manifests, `Cargo.lock` and `package.json`. The release script sets them, and `./scripts/sync-version.sh` validates them. Releases are cut from `dev`.

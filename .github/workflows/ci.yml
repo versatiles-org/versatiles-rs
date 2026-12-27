@@ -398,8 +398,17 @@ jobs:
         uses: taiki-e/install-action@166cdddc0349c6f3c1da17f66a8fc88ec3bc4dd5 # cargo-llvm-cov
 
       - name: Generate coverage
-        # Skip e2e tests (test functions prefixed with e2e_) during coverage
-        run: cargo llvm-cov test --workspace --all-features --tests --lcov --output-path ./lcov.info -- --skip e2e_
+        # Skip e2e tests (test functions prefixed with e2e_) during coverage, and
+        # the one that computes a planet in full size: that takes minutes with
+        # the counters, and the coarse planets of the other tests run the same
+        # code. Every other test job runs them.
+        #
+        # The runner splits the tests into one process per core. Threads of one
+        # process slow each other down so much by counting that this step took
+        # over an hour.
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$PWD/scripts/run-tests-per-core.sh"
+          cargo llvm-cov test --workspace --all-features --tests --lcov --output-path ./lcov.info -- --skip e2e_ --skip rivers_are_optional
 
       - name: Upload coverage
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
