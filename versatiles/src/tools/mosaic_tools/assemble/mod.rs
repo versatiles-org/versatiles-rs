@@ -21,14 +21,16 @@
 //! as its peak in-memory footprint (`max_tiles_in_memory`) allows within
 //! `--max-buffer-size`.
 //!
-//! **Second pass** — for each batch, only the needed sources are opened. Tiles are
-//! composited onto a `TranslucentBuffer` and flushed to the sink as soon as their
-//! last contributing source has been processed, keeping peak memory bounded.
+//! **Second pass** — for each batch, only the needed sources are opened, several
+//! ahead. The tiles at a coordinate are composited in the order of the sources,
+//! encoded and written as soon as the last one was read, while other coordinates
+//! are worked on in parallel. At most as many coordinates are in the works as
+//! decoded tiles fit within `--max-buffer-size`.
 
 mod cli;
 mod pipeline;
+mod second_pass;
 mod tiles;
-mod translucent_buffer;
 
 use std::sync::Arc;
 
@@ -75,9 +77,10 @@ pub async fn run(args: &Assemble, runtime: &TilesRuntime) -> Result<()> {
 	)
 	.await?;
 
-	let batches = pipeline::prepare_batches(first.translucent_map, first.done, first.tile_dim, max_buffer_size);
+	let max_tiles = pipeline::tiles_in_buffer(max_buffer_size, first.tile_dim);
+	let batches = pipeline::prepare_batches(first.translucent_map, first.done, max_tiles);
 
-	pipeline::composite_batches(&batches, &paths, &first.config, &first.sink, runtime).await?;
+	second_pass::composite_batches(&batches, max_tiles, &paths, &first.config, &first.sink, runtime).await?;
 
 	let sink = Arc::try_unwrap(first.sink).map_err(|_| anyhow!("sink still has references"))?;
 	sink.finish(&first.tilejson, runtime).await?;

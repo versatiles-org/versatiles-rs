@@ -1,4 +1,4 @@
-//! Tile processing helpers: validation, compositing, encoding, and fetching.
+//! Tile processing helpers: validation, compositing and encoding.
 //!
 //! Encoding requirements:
 //!
@@ -11,19 +11,16 @@
 //!
 //! - **Composited translucent tiles** are encoded exactly once, in the format
 //!   of the inputs, so that the container holds the format it declares. The single
-//!   encoding happens during the flush step in `encode_tile`, which
+//!   encoding happens at the end in `encode_tile`, which
 //!   calls `change_format` to set format + quality, followed by `into_blob` →
 //!   `materialize_blob` to produce the blob. Compositing in
 //!   `composite_two_tiles` deliberately does NOT encode — it keeps the merged
-//!   image as raw content so that the flush step is the only place where
+//!   image as raw content so that the last step is the only place where
 //!   lossy compression is applied.
 
-use anyhow::{Context, Result, ensure};
-use futures::StreamExt;
-use versatiles_container::{Tile, TilesRuntime};
-use versatiles_core::{
-	Blob, ConcurrencyLimits, TileCompression, TileCoord, TileFormat, TileJSON, TileSchema, compression::compress,
-};
+use anyhow::{Result, ensure};
+use versatiles_container::Tile;
+use versatiles_core::{Blob, TileCompression, TileCoord, TileFormat, TileJSON, TileSchema, compression::compress};
 use versatiles_image::traits::DynamicImageTraitOperation;
 
 use super::AssembleConfig;
@@ -100,7 +97,7 @@ pub(super) fn validate_source_elevation(path: &str, elevation: bool, config: &As
 ///
 /// Returns the merged tile with raw image content (no blob, no encoding),
 /// marked as `format`, the format of the inputs. Encoding is deferred to
-/// `encode_tiles_parallel` so that lossy compression is applied exactly once.
+/// `encode_tile` so that lossy compression is applied exactly once.
 pub(super) fn composite_two_tiles(base: Tile, top: Tile, format: TileFormat, elevation: bool) -> Result<Tile> {
 	let base_image = base.into_image()?;
 	let top_image = top.into_image()?;
@@ -202,37 +199,6 @@ fn is_lossless_webp(blob: &Blob) -> bool {
 		}
 	}
 	false
-}
-
-/// Read the tiles at `coords` from the container at `path`.
-///
-/// Returns the `(coord, tile)` pairs the container has, as read, undecoded.
-/// They need no check for emptiness: the first pass asks for no other tiles
-/// than translucent ones, and decoding them here, one after another, would
-/// hold up the second pass, and would decode the tiles only one input has,
-/// which are mostly written as they are read.
-/// Used both for direct fetching and for pre-fetching the next source.
-pub(super) async fn fetch_source_tiles(
-	path: &str,
-	coords: Vec<TileCoord>,
-	runtime: &TilesRuntime,
-) -> Result<Vec<(TileCoord, Tile)>> {
-	let reader = runtime
-		.reader_from_str(path)
-		.await
-		.with_context(|| format!("Failed to open container: {path}"))?;
-
-	let concurrency = ConcurrencyLimits::default().io_bound;
-	let tiles: Vec<Result<Option<(TileCoord, Tile)>>> = futures::stream::iter(coords)
-		.map(|coord| {
-			let reader = reader.clone();
-			async move { Ok(reader.tile(&coord).await?.map(|tile| (coord, tile))) }
-		})
-		.buffer_unordered(concurrency)
-		.collect()
-		.await;
-
-	tiles.into_iter().filter_map(Result::transpose).collect()
 }
 
 #[cfg(test)]

@@ -1,24 +1,20 @@
-//! Two-pass pipeline: scan sources → write opaque → batch-composite translucent.
+//! First pass and batches: scan sources → write opaque → pack translucent.
 
 use std::{
 	cmp::Reverse,
-	collections::{BTreeSet, BinaryHeap, HashMap, HashSet},
+	collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
 	sync::{Arc, Mutex},
 };
 
 use anyhow::{Context, Result, anyhow};
-use futures::{StreamExt, future::ready};
+use futures::StreamExt;
 use versatiles_container::{Tile, TileSink, TilesRuntime, open_tile_sink};
-use versatiles_core::{Blob, ConcurrencyLimits, TileCoord, TileJSON, TileStream, utils::HilbertIndex};
+use versatiles_core::{Blob, ConcurrencyLimits, TileCoord, TileJSON, TileStream};
 use versatiles_pipeline::TileQuality;
 
 use super::{
 	AssembleConfig,
-	tiles::{
-		composite_two_tiles, encode_tile, fetch_source_tiles, holds_elevation, validate_encoding,
-		validate_source_elevation, validate_source_format, write_opaque_blob,
-	},
-	translucent_buffer::TranslucentBuffer,
+	tiles::{holds_elevation, validate_encoding, validate_source_elevation, validate_source_format, write_opaque_blob},
 };
 
 /// The sources contributing to one tile, sorted ascending and deduped.
@@ -93,6 +89,7 @@ impl TileBatch {
 		self.tiles.len()
 	}
 
+	#[cfg(test)]
 	pub(super) fn tiles(&self) -> &[(TileCoord, SourceIndices)] {
 		&self.tiles
 	}
@@ -105,6 +102,18 @@ impl TileBatch {
 	pub(super) fn sources(&self) -> Vec<usize> {
 		let set: BTreeSet<usize> = self.tiles.iter().flat_map(|(_, s)| s.iter()).collect();
 		set.into_iter().collect()
+	}
+
+	/// What to read from each source, in ascending order: the coordinates, each
+	/// with the number of sources it is read from.
+	pub(super) fn reads_by_source(&self) -> BTreeMap<usize, Vec<(TileCoord, usize)>> {
+		let mut reads: BTreeMap<usize, Vec<(TileCoord, usize)>> = BTreeMap::new();
+		for (coord, sources) in &self.tiles {
+			for source in sources.iter() {
+				reads.entry(source).or_default().push((*coord, sources.0.len()));
+			}
+		}
+		reads
 	}
 
 	#[cfg(test)]
@@ -387,13 +396,21 @@ async fn classify_and_stream_tiles(
 
 // ─── Between passes: prepare batches ───
 
+/// How many decoded tiles fit into `max_buffer_size` bytes, where 0 is no limit.
+pub(super) fn tiles_in_buffer(max_buffer_size: u64, tile_dim: u64) -> usize {
+	if max_buffer_size == 0 {
+		return usize::MAX;
+	}
+	usize::try_from((max_buffer_size / (tile_dim * tile_dim * 4)).max(1)).unwrap_or(usize::MAX)
+}
+
 /// Prune already-done coords and pack the remaining translucent tiles into batches.
 ///
 /// Sources are composited in ascending order, so a tile sits in the buffer from
 /// the step of its first source to the step of its last: a closed interval.
 /// The tiles are sorted by that interval and swept once. A batch takes the next
 /// tile as long as the tiles in the buffer at that tile's first step, itself
-/// included, stay within `max_buffer_size / tile_bytes`.
+/// included, stay within `max_tiles`, see [`tiles_in_buffer`].
 ///
 /// That bound is the batch's peak, `max_tiles_in_memory`: the most intervals
 /// that cover one point are those covering some interval's start, and taking
@@ -404,8 +421,7 @@ async fn classify_and_stream_tiles(
 pub(super) fn prepare_batches(
 	mut translucent_map: HashMap<TileCoord, Vec<usize>>,
 	done: HashSet<TileCoord>,
-	tile_dim: u64,
-	max_buffer_size: u64,
+	max_tiles: usize,
 ) -> Vec<TileBatch> {
 	translucent_map.retain(|coord, _| !done.contains(coord));
 	drop(done);
@@ -432,12 +448,6 @@ pub(super) fn prepare_batches(
 		)
 	});
 
-	let batch_size: usize = if max_buffer_size > 0 {
-		usize::try_from((max_buffer_size / (tile_dim * tile_dim * 4)).max(1)).unwrap_or(usize::MAX)
-	} else {
-		total_tiles
-	};
-
 	let mut batches: Vec<TileBatch> = Vec::new();
 	let mut batch = TileBatch::new();
 	// The last sources of the tiles in the buffer, the earliest on top.
@@ -449,7 +459,7 @@ pub(super) fn prepare_batches(
 		while leaving.peek().is_some_and(|Reverse(last)| *last < first) {
 			leaving.pop();
 		}
-		if leaving.len() >= batch_size {
+		if leaving.len() >= max_tiles {
 			batches.push(std::mem::replace(&mut batch, TileBatch::new()));
 			leaving.clear();
 		}
@@ -467,163 +477,6 @@ pub(super) fn prepare_batches(
 	);
 
 	batches
-}
-
-// ─── Second pass: composite translucent batches ───
-
-/// For each batch, open only the needed sources, composite tiles, encode and flush.
-pub(super) async fn composite_batches(
-	batches: &[TileBatch],
-	paths: &[String],
-	config: &AssembleConfig,
-	sink: &Arc<Box<dyn TileSink>>,
-	runtime: &TilesRuntime,
-) -> Result<()> {
-	let total_source_reads: u64 = batches.iter().map(|batch| batch.sources().len() as u64).sum();
-
-	let progress = runtime.create_progress("pass 2/2: compositing tiles", total_source_reads);
-	let concurrency = ConcurrencyLimits::default().cpu_bound;
-
-	for batch in batches {
-		composite_one_batch(batch, paths, config, sink, runtime, concurrency, &progress).await?;
-	}
-
-	progress.finish();
-	Ok(())
-}
-
-/// Composite a single batch: fetch tiles from each needed source, composite, and
-/// flush each tile as soon as its last contributing source has been processed.
-///
-/// Flushing mid-batch keeps peak memory bounded by `TileBatch::max_tiles_in_memory`
-/// — otherwise every tile would sit in the buffer until the very last source.
-async fn composite_one_batch(
-	batch: &TileBatch,
-	paths: &[String],
-	config: &AssembleConfig,
-	sink: &Arc<Box<dyn TileSink>>,
-	runtime: &TilesRuntime,
-	concurrency: usize,
-	progress: &versatiles_container::ProgressHandle,
-) -> Result<()> {
-	let tiles = batch.tiles();
-	let sources_needed = batch.sources();
-
-	// For each source, the Hilbert keys of tiles whose *last* contributing source is
-	// that source — those tiles are safe to flush right after the source step ends.
-	let mut flush_keys: HashMap<usize, Vec<u64>> = HashMap::new();
-	// For each source, the coords it is read at. Gathered once: filtering the
-	// whole batch for each of its sources is quadratic in a large batch.
-	let mut coords_of: HashMap<usize, Vec<TileCoord>> = HashMap::new();
-	for (coord, srcs) in tiles {
-		let last = srcs.last_source();
-		flush_keys.entry(last).or_default().push(coord.get_hilbert_index()?);
-		for source in srcs.iter() {
-			coords_of.entry(source).or_default().push(*coord);
-		}
-	}
-
-	let buffer = Arc::new(TranslucentBuffer::new());
-	let mut prefetched: Option<Vec<(TileCoord, Tile)>> = None;
-
-	for (pos, &source_idx) in sources_needed.iter().enumerate() {
-		// Use pre-fetched tiles if available, otherwise fetch now
-		let fetched_tiles = if let Some(tiles) = prefetched.take() {
-			tiles
-		} else {
-			let coords = coords_of.remove(&source_idx).unwrap_or_default();
-			fetch_source_tiles(&paths[source_idx], coords, runtime).await?
-		};
-
-		// Kick off pre-fetch for the NEXT source in the background
-		let prefetch_handle = if let Some(&next_idx) = sources_needed.get(pos + 1) {
-			let path = paths[next_idx].clone();
-			let coords = coords_of.remove(&next_idx).unwrap_or_default();
-			let runtime = runtime.clone();
-			Some(tokio::spawn(async move {
-				fetch_source_tiles(&path, coords, &runtime).await
-			}))
-		} else {
-			None
-		};
-
-		// Composite fetched tiles into the buffer in parallel
-		let buffer_ref = Arc::clone(&buffer);
-		let (format, elevation) = (config.tile_format, config.elevation);
-		let callback = Arc::new(move |coord: TileCoord, tile: Tile| -> Result<()> {
-			let key = coord.get_hilbert_index()?;
-			let existing = buffer_ref.remove(key);
-			if let Some((_, existing_tile)) = existing {
-				let merged = composite_two_tiles(tile, existing_tile, format, elevation)?;
-				buffer_ref.insert(coord, merged)?;
-			} else {
-				buffer_ref.insert(coord, tile)?;
-			}
-			Ok(())
-		});
-
-		let mut result = Ok(());
-		futures::stream::iter(fetched_tiles)
-			.map(|(coord, tile)| {
-				let cb = Arc::clone(&callback);
-				tokio::task::spawn_blocking(move || {
-					cb(coord, tile)?;
-					Ok::<_, anyhow::Error>(())
-				})
-			})
-			.buffer_unordered(concurrency)
-			.for_each(|task_result| {
-				match task_result {
-					Ok(Err(e)) if result.is_ok() => {
-						result = Err(e);
-					}
-					Err(e) => panic!("Spawned task panicked: {e}"),
-					_ => {}
-				}
-				ready(())
-			})
-			.await;
-		result?;
-
-		// Flush tiles whose last contributing source is this one, while the next
-		// source is still being read.
-		if let Some(keys) = flush_keys.remove(&source_idx) {
-			encode_and_write(buffer.remove_many(&keys), config, sink, concurrency).await?;
-		}
-
-		// Await the pre-fetched tiles for the next source
-		if let Some(handle) = prefetch_handle {
-			prefetched = Some(handle.await.map_err(|e| anyhow!("prefetch task panicked: {e}"))??);
-		}
-
-		progress.inc(1);
-	}
-
-	Ok(())
-}
-
-/// Encode `tiles` on the blocking pool and write each one as soon as it is done.
-///
-/// Writing overlaps encoding, and a slow tile holds up only itself, not the
-/// others encoded alongside it.
-async fn encode_and_write(
-	tiles: Vec<(TileCoord, Tile)>,
-	config: &AssembleConfig,
-	sink: &Arc<Box<dyn TileSink>>,
-	concurrency: usize,
-) -> Result<()> {
-	let config = Arc::new(config.clone());
-	let mut encoded = futures::stream::iter(tiles)
-		.map(|(coord, tile)| {
-			let config = Arc::clone(&config);
-			tokio::task::spawn_blocking(move || encode_tile(coord, tile, &config))
-		})
-		.buffer_unordered(concurrency);
-	while let Some(task) = encoded.next().await {
-		let (coord, blob) = task.map_err(|e| anyhow!("encoding task panicked: {e}"))??;
-		sink.write_tile(&coord, &blob).await?;
-	}
-	Ok(())
 }
 
 #[cfg(test)]
@@ -802,20 +655,7 @@ mod tests {
 		assert_eq!(translucent, Vec::<TileCoord>::new());
 	}
 
-	#[tokio::test]
-	async fn encode_and_write_writes_every_tile_once() {
-		// More tiles than run at once, so that tiles finish while others wait.
-		let tiles: Vec<_> = (0..50u32).map(|x| (tc(8, x, 0), translucent_rgba_tile(128))).collect();
-		let (sink, _, coords) = make_observable_sink();
-
-		encode_and_write(tiles, &assemble_config(), &sink, 4).await.unwrap();
-
-		let mut written = coords.lock().unwrap().clone();
-		written.sort_by_key(|coord| coord.x);
-		assert_eq!(written, (0..50u32).map(|x| tc(8, x, 0)).collect::<Vec<_>>());
-	}
-
-	// ─── scan_sources / composite_batches / composite_one_batch ───
+	// ─── scan_sources ───
 
 	/// Write a small MockReader::Png versatiles file to a temp path and return (TempDir, path).
 	async fn create_png_versatiles(runtime: &TilesRuntime) -> (TempDir, String) {
@@ -920,90 +760,6 @@ mod tests {
 		assert!(result.translucent_map.is_empty());
 	}
 
-	#[tokio::test]
-	async fn composite_batches_empty_batches_is_ok() {
-		let runtime = TilesRuntime::default();
-		let (_src_dir, src_path) = create_png_versatiles(&runtime).await;
-		let (sink, _, _) = make_observable_sink();
-		let config = AssembleConfig {
-			quality: png_quality(),
-			lossless: false,
-			tile_format: TileFormat::PNG,
-			tile_compression: TileCompression::Uncompressed,
-			elevation: false,
-		};
-
-		composite_batches(&[], &[src_path], &config, &sink, &runtime)
-			.await
-			.unwrap();
-	}
-
-	#[tokio::test]
-	async fn composite_one_batch_composites_and_writes() {
-		let runtime = TilesRuntime::default();
-		// Create two identical PNG sources
-		let (_dir0, src0) = create_png_versatiles(&runtime).await;
-		let (_dir1, src1) = create_png_versatiles(&runtime).await;
-		let paths = vec![src0, src1];
-
-		let (sink, count, _) = make_observable_sink();
-		let config = AssembleConfig {
-			quality: png_quality(),
-			lossless: false,
-			tile_format: TileFormat::PNG,
-			tile_compression: TileCompression::Uncompressed,
-			elevation: false,
-		};
-
-		// Use a tile coord that exists in both sources (level 4 is "full" in MockReader)
-		let coord = TileCoord::new(4, 0, 0).unwrap();
-		let mut batch = TileBatch::new();
-		batch.push(coord, SourceIndices::new(vec![0, 1]));
-
-		let progress = runtime.create_progress("test", 2);
-		composite_one_batch(&batch, &paths, &config, &sink, &runtime, 4, &progress)
-			.await
-			.unwrap();
-
-		assert_eq!(
-			count.load(Ordering::SeqCst),
-			1,
-			"composited tile should be written to sink"
-		);
-	}
-
-	#[tokio::test]
-	async fn composite_one_batch_flushes_incrementally() {
-		// With a batch whose tiles' last-source is spread across multiple sources,
-		// the sink must receive writes *during* the source loop — not only at the end.
-		let runtime = TilesRuntime::default();
-		let (_d0, src0) = create_png_versatiles(&runtime).await;
-		let (_d1, src1) = create_png_versatiles(&runtime).await;
-		let (_d2, src2) = create_png_versatiles(&runtime).await;
-		let paths = vec![src0, src1, src2];
-
-		let (sink, count, _coords) = make_observable_sink();
-		let config = AssembleConfig {
-			quality: png_quality(),
-			lossless: false,
-			tile_format: TileFormat::PNG,
-			tile_compression: TileCompression::Uncompressed,
-			elevation: false,
-		};
-
-		// Two tiles with different last-sources: tile_a ends at source 1, tile_b at source 2.
-		let mut batch = TileBatch::new();
-		batch.push(TileCoord::new(4, 0, 0).unwrap(), SourceIndices::new(vec![0, 1]));
-		batch.push(TileCoord::new(4, 1, 0).unwrap(), SourceIndices::new(vec![0, 2]));
-
-		let progress = runtime.create_progress("test", 3);
-		composite_one_batch(&batch, &paths, &config, &sink, &runtime, 4, &progress)
-			.await
-			.unwrap();
-
-		assert_eq!(count.load(Ordering::SeqCst), 2, "both tiles should be flushed");
-	}
-
 	fn make_translucent_map(entries: &[(TileCoord, &[usize])]) -> HashMap<TileCoord, Vec<usize>> {
 		entries.iter().map(|(c, s)| (*c, s.to_vec())).collect()
 	}
@@ -1075,7 +831,7 @@ mod tests {
 
 		// batch_size=2, but per-tile peak is 1 → all 10 fit in one batch.
 		let max_buffer = 256 * 256 * 4 * 2;
-		let batches = prepare_batches(map, HashSet::new(), 256, max_buffer);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(max_buffer, 256));
 		assert_eq!(batches.len(), 1, "disjoint tiles should pack into a single batch");
 		assert_eq!(batches[0].len(), 10);
 		assert_eq!(batches[0].max_tiles_in_memory(), 1);
@@ -1093,7 +849,7 @@ mod tests {
 		]);
 		// batch_size=2 → expect peak ≤ 2 in every batch.
 		let max_buffer = 256 * 256 * 4 * 2;
-		let batches = prepare_batches(map, HashSet::new(), 256, max_buffer);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(max_buffer, 256));
 		let total: usize = batches.iter().map(TileBatch::len).sum();
 		assert_eq!(total, 5);
 		for batch in &batches {
@@ -1105,21 +861,21 @@ mod tests {
 	fn prepare_batches_returns_none_when_empty() {
 		let map = HashMap::new();
 		let done = HashSet::new();
-		assert!(prepare_batches(map, done, 256, 1_000_000).is_empty());
+		assert!(prepare_batches(map, done, tiles_in_buffer(1_000_000, 256)).is_empty());
 	}
 
 	#[test]
 	fn prepare_batches_returns_none_when_all_done() {
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[0, 1]), (tc(1, 0, 0), &[1, 2])]);
 		let done: HashSet<TileCoord> = [tc(0, 0, 0), tc(1, 0, 0)].into_iter().collect();
-		assert!(prepare_batches(map, done, 256, 1_000_000).is_empty());
+		assert!(prepare_batches(map, done, tiles_in_buffer(1_000_000, 256)).is_empty());
 	}
 
 	#[test]
 	fn prepare_batches_prunes_done_coords() {
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[0]), (tc(1, 0, 0), &[1]), (tc(2, 0, 0), &[2])]);
 		let done: HashSet<TileCoord> = [tc(0, 0, 0)].into_iter().collect();
-		let batches = prepare_batches(map, done, 256, 0);
+		let batches = prepare_batches(map, done, tiles_in_buffer(0, 256));
 		let total_tiles: usize = batches.iter().map(TileBatch::len).sum();
 		assert_eq!(total_tiles, 2);
 	}
@@ -1127,7 +883,7 @@ mod tests {
 	#[test]
 	fn prepare_batches_unlimited_buffer_single_batch() {
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[0]), (tc(1, 0, 0), &[1]), (tc(2, 0, 0), &[2])]);
-		let batches = prepare_batches(map, HashSet::new(), 256, 0);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(0, 256));
 		// max_buffer_size=0 means unlimited → single batch
 		assert_eq!(batches.len(), 1);
 		// Each tile has disjoint sources so the peak is 1: tiles flush as their sole source
@@ -1141,7 +897,7 @@ mod tests {
 		// max_buffer_size=300000 → batch_size=1. Three tiles of one source are in
 		// the buffer together, so each needs a batch of its own.
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[0]), (tc(1, 0, 0), &[0]), (tc(1, 1, 0), &[0])]);
-		let batches = prepare_batches(map, HashSet::new(), 256, 300_000);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(300_000, 256));
 		assert_eq!(batches.len(), 3);
 		for batch in &batches {
 			assert_eq!(batch.len(), 1);
@@ -1153,7 +909,7 @@ mod tests {
 	#[test]
 	fn prepare_batches_fits_tiles_that_follow_each_other_into_one_tile() {
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[0]), (tc(1, 0, 0), &[1]), (tc(1, 1, 0), &[2])]);
-		let batches = prepare_batches(map, HashSet::new(), 256, 300_000);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(300_000, 256));
 		assert_eq!(batches.len(), 1);
 		assert_eq!(batches[0].max_tiles_in_memory(), 1);
 	}
@@ -1169,7 +925,7 @@ mod tests {
 		]);
 		// Room for two tiles: the third starts at source 2, where the first two
 		// are still in the buffer. The fourth starts after the third has left.
-		let batches = prepare_batches(map, HashSet::new(), 256, 256 * 256 * 4 * 2);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(256 * 256 * 4 * 2, 256));
 		let coords: Vec<Vec<TileCoord>> = batches
 			.iter()
 			.map(|batch| batch.tiles().iter().map(|(coord, _)| *coord).collect())
@@ -1183,7 +939,7 @@ mod tests {
 	#[test]
 	fn prepare_batches_preserves_source_indices() {
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[0, 2]), (tc(1, 0, 0), &[1, 3])]);
-		let batches = prepare_batches(map, HashSet::new(), 256, 0);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(0, 256));
 		let all_tiles: Vec<_> = batches.into_iter().flat_map(TileBatch::into_tiles).collect();
 		assert_eq!(all_tiles.len(), 2);
 
@@ -1207,7 +963,7 @@ mod tests {
 		}
 		// tile_dim=256, max_buffer_size=256*256*4*5 means peak memory ≤ 5 tiles.
 		let max_buffer = 256 * 256 * 4 * 5;
-		let batches = prepare_batches(map, HashSet::new(), 256, max_buffer);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(max_buffer, 256));
 
 		let total_tiles: usize = batches.iter().map(TileBatch::len).sum();
 		assert_eq!(total_tiles, 20);
@@ -1221,7 +977,7 @@ mod tests {
 	#[test]
 	fn prepare_batches_single_tile() {
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[0])]);
-		let batches = prepare_batches(map, HashSet::new(), 256, 0);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(0, 256));
 		assert_eq!(batches.len(), 1);
 		assert_eq!(batches[0].len(), 1);
 		assert_eq!(batches[0].tiles()[0].0, tc(0, 0, 0));
@@ -1233,7 +989,7 @@ mod tests {
 		// tile_dim=512, each tile = 512*512*4 = 1048576 bytes
 		// max_buffer_size=2000000 → batch_size=1
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[0]), (tc(1, 0, 0), &[0])]);
-		let batches = prepare_batches(map, HashSet::new(), 512, 2_000_000);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(2_000_000, 512));
 		assert_eq!(batches.len(), 2);
 	}
 
@@ -1250,7 +1006,7 @@ mod tests {
 			(tc(3, 2, 0), &[3]),
 			(tc(3, 3, 0), &[3]),
 		]);
-		let batches = prepare_batches(map, HashSet::new(), 64, 50_000);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(50_000, 64));
 		let total: usize = batches.iter().map(TileBatch::len).sum();
 		assert_eq!(total, 7);
 		for batch in &batches {
@@ -1268,7 +1024,7 @@ mod tests {
 			(tc(1, 1, 0), &[1]),
 		]);
 		let done: HashSet<TileCoord> = [tc(0, 0, 0), tc(1, 1, 0)].into_iter().collect();
-		let batches = prepare_batches(map, done, 256, 0);
+		let batches = prepare_batches(map, done, tiles_in_buffer(0, 256));
 		let total: usize = batches.iter().map(TileBatch::len).sum();
 		assert_eq!(total, 2);
 	}
@@ -1278,7 +1034,7 @@ mod tests {
 		// Done set has coords not in map — should not cause issues
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[0])]);
 		let done: HashSet<TileCoord> = [tc(5, 5, 5), tc(10, 10, 10)].into_iter().collect();
-		let batches = prepare_batches(map, done, 256, 0);
+		let batches = prepare_batches(map, done, tiles_in_buffer(0, 256));
 		assert_eq!(batches.len(), 1);
 		assert_eq!(batches[0].len(), 1);
 	}
@@ -1293,7 +1049,7 @@ mod tests {
 		}
 		// batch_size fits ~25 tiles
 		let max_buffer = 256 * 256 * 4 * 25;
-		let batches = prepare_batches(map, HashSet::new(), 256, max_buffer);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(max_buffer, 256));
 
 		let total: usize = batches.iter().map(TileBatch::len).sum();
 		assert_eq!(total, 100);
@@ -1309,7 +1065,7 @@ mod tests {
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[0]), (tc(0, 1, 0), &[1]), (tc(0, 2, 0), &[2])]);
 		// tile_dim=256, max_buffer_size = exactly 3 tiles
 		let max_buffer = 256 * 256 * 4 * 3;
-		let batches = prepare_batches(map, HashSet::new(), 256, max_buffer);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(max_buffer, 256));
 		assert_eq!(batches.len(), 1);
 		assert_eq!(batches[0].len(), 3);
 	}
@@ -1318,7 +1074,7 @@ mod tests {
 	fn prepare_batches_sources_sorted_in_output() {
 		// Source indices must be ascending for max_tiles_in_memory to work; `prepare_batches` sorts them.
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[3, 1, 2])]);
-		let batches = prepare_batches(map, HashSet::new(), 256, 0);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(0, 256));
 		assert_eq!(batches[0].tiles()[0].1.as_slice(), [1, 2, 3]);
 	}
 
@@ -1326,7 +1082,7 @@ mod tests {
 	fn prepare_batches_max_buffer_one_byte() {
 		// Absurdly small buffer → batch_size=1 (clamped to at least 1)
 		let map = make_translucent_map(&[(tc(0, 0, 0), &[0]), (tc(1, 0, 0), &[0])]);
-		let batches = prepare_batches(map, HashSet::new(), 256, 1);
+		let batches = prepare_batches(map, HashSet::new(), tiles_in_buffer(1, 256));
 		// Both tiles are in the buffer together, so each gets its own batch
 		assert_eq!(batches.len(), 2);
 	}
