@@ -15,7 +15,7 @@
 //! reader has nothing to retry, and either way a read that ends up failing is
 //! reported to the runtime by [`Chunks::stream`] and its tiles dropped.
 
-use std::sync::Arc;
+use std::{num::NonZeroU32, sync::Arc};
 
 use anyhow::{Context, Result, ensure};
 use futures::stream::StreamExt;
@@ -45,9 +45,16 @@ fn env_bytes(name: &str, default: u64) -> u64 {
 		.unwrap_or(default)
 }
 
-/// Maximum coalesced chunk size (bytes).
+/// Maximum coalesced chunk size (bytes), if one container is read at a time.
 fn max_chunk_size() -> u64 {
 	env_bytes("VERSATILES_CHUNK_MAX_BYTES", DEFAULT_MAX_CHUNK_SIZE)
+}
+
+/// Maximum coalesced chunk size (bytes) of each of `readers` containers read at
+/// the same time. They read as many chunks at once as one alone would, so
+/// smaller chunks are what keeps them within the same budget together.
+fn shared_chunk_size(readers: NonZeroU32) -> u64 {
+	(max_chunk_size() / u64::from(readers.get())).max(1)
 }
 
 /// How many chunks to read concurrently, derived from a memory budget so that
@@ -225,9 +232,9 @@ impl Chunks {
 	/// Sort tile ranges by byte offset and coalesce into chunks.
 	///
 	/// Nearby ranges (within `MAX_CHUNK_GAP`) are grouped together as long as the
-	/// total chunk size stays below [`max_chunk_size`].
-	pub fn from_tile_ranges(mut tile_ranges: Vec<(TileCoord, ByteRange)>) -> Chunks {
-		Chunks::coalesce(&mut tile_ranges, max_chunk_size(), MAX_CHUNK_GAP)
+	/// total chunk size stays below [`shared_chunk_size`].
+	pub fn from_tile_ranges(mut tile_ranges: Vec<(TileCoord, ByteRange)>, runtime: &TilesRuntime) -> Chunks {
+		Chunks::coalesce(&mut tile_ranges, shared_chunk_size(runtime.readers), MAX_CHUNK_GAP)
 	}
 
 	/// Convert chunks into a `TileStream` by reading each chunk as a single blob
@@ -269,7 +276,7 @@ impl Chunks {
 							Ok(entries) => entries,
 							Err(e) => {
 								runtime.record_error(
-									"chunk read",
+									&format!("chunk read from '{}'", reader.name()),
 									&e.context(format!("reading {tile_count} tiles from range {range:?}")),
 								);
 								Vec::new()
@@ -362,7 +369,7 @@ mod tests {
 				)
 			})
 			.collect();
-		let chunks = Chunks::from_tile_ranges(tile_ranges);
+		let chunks = Chunks::from_tile_ranges(tile_ranges, &TilesRuntime::new_silent());
 		assert_eq!(chunks.chunks.len(), 8, "test setup expects 8 separate chunks");
 
 		let state = Arc::new(PeakState::default());
@@ -407,7 +414,10 @@ mod tests {
 	}
 
 	fn one_failing_chunk() -> Chunks {
-		Chunks::from_tile_ranges(vec![(TileCoord::new(3, 0, 0).unwrap(), ByteRange::new(0, 1))])
+		Chunks::from_tile_ranges(
+			vec![(TileCoord::new(3, 0, 0).unwrap(), ByteRange::new(0, 1))],
+			&TilesRuntime::new_silent(),
+		)
 	}
 
 	/// This used to be `panic!("aborting to prevent corrupt output")` on a
@@ -511,6 +521,35 @@ mod tests {
 		}
 	}
 
+	/// Containers read at the same time split the budget, however many they are.
+	#[test]
+	fn containers_that_share_the_read_memory_use_smaller_chunks() {
+		let tile = max_chunk_size() / 64;
+		let ranges: Vec<_> = (0..128)
+			.map(|i| {
+				(
+					TileCoord::new(8, i, 0).unwrap(),
+					ByteRange::new(u64::from(i) * tile, tile),
+				)
+			})
+			.collect();
+		let largest_chunk = |runtime: &TilesRuntime| {
+			let chunks = Chunks::from_tile_ranges(ranges.clone(), runtime);
+			assert_eq!(chunks.chunks.iter().map(|c| c.tiles.len()).sum::<usize>(), ranges.len());
+			chunks.chunks.iter().map(|c| c.range.length).max().unwrap()
+		};
+		let runtime = TilesRuntime::new_silent();
+		let alone = largest_chunk(&runtime);
+		assert!(alone > max_chunk_size() / 2 && alone <= max_chunk_size());
+		for readers in [2, 8] {
+			let shared = largest_chunk(&runtime.with_shared_read_memory(NonZeroU32::new(readers).unwrap()));
+			assert!(
+				shared * u64::from(readers) <= max_chunk_size(),
+				"{shared} bytes for {readers}"
+			);
+		}
+	}
+
 	#[tokio::test]
 	async fn chunks_stream_concurrency_is_bounded() {
 		// Many separate chunks, but in-flight reads must stay within the budget cap.
@@ -519,7 +558,7 @@ mod tests {
 		let tile_ranges: Vec<(TileCoord, ByteRange)> = (0..n)
 			.map(|i| (TileCoord::new(5, i, 0).unwrap(), ByteRange::new(u64::from(i) * gap, 1)))
 			.collect();
-		let chunks = Chunks::from_tile_ranges(tile_ranges);
+		let chunks = Chunks::from_tile_ranges(tile_ranges, &TilesRuntime::new_silent());
 		assert_eq!(chunks.chunks.len(), n as usize, "expected one chunk per range");
 
 		let state = Arc::new(PeakState::default());

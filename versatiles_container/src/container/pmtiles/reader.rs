@@ -813,8 +813,12 @@ impl TileSource for PMTilesReader {
 			unread.push((coord, range));
 		}
 
-		let read =
-			Chunks::from_tile_ranges(unread).stream(Arc::clone(&self.data_reader), compression, format, &self.runtime);
+		let read = Chunks::from_tile_ranges(unread, &self.runtime).stream(
+			Arc::clone(&self.data_reader),
+			compression,
+			format,
+			&self.runtime,
+		);
 		let small = Arc::new(small);
 		let cache = self.small_tiles.clone();
 		let read = read.inner.then(move |(coord, mut tile)| {

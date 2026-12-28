@@ -296,7 +296,7 @@ impl VersaTilesReader {
 						})
 						.collect();
 
-					Ok(Chunks::from_tile_ranges(tile_ranges))
+					Ok(Chunks::from_tile_ranges(tile_ranges, &self.runtime))
 				}
 			})
 			.buffer_unordered(io_bound);

@@ -23,7 +23,7 @@ use versatiles_core::{Blob, ConcurrencyLimits, TileCoord};
 
 use super::{
 	AssembleConfig,
-	pipeline::TileBatch,
+	batches::TileBatch,
 	tiles::{composite_two_tiles, encode_tile},
 };
 
@@ -296,7 +296,7 @@ mod tests {
 	use versatiles_image::{DynamicImage, ImageBuffer};
 	use versatiles_pipeline::{QualityByZoom, TileQuality};
 
-	use super::{super::pipeline::prepare_batches, *};
+	use super::{super::batches::prepare_batches, *};
 
 	const SIZE: u32 = 8;
 

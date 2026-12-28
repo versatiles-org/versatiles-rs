@@ -1,5 +1,6 @@
 use std::{
 	collections::BTreeMap,
+	num::NonZeroU32,
 	path::Path,
 	sync::{Arc, atomic::Ordering},
 };
@@ -28,6 +29,9 @@ pub struct TilesRuntime {
 	pub(crate) inner: Arc<RuntimeInner>,
 	/// Where the files opened with this handle are noted, if anyone asked.
 	pub(crate) inputs: Option<Arc<SourceInputs>>,
+	/// How many containers share the memory for reading, see
+	/// [`with_shared_read_memory`](TilesRuntime::with_shared_read_memory).
+	pub(crate) readers: NonZeroU32,
 }
 
 /// Reports the settings a reader's behaviour actually depends on, and nothing
@@ -90,8 +94,25 @@ impl TilesRuntime {
 		let runtime = Self {
 			inner: Arc::clone(&self.inner),
 			inputs: Some(Arc::clone(&inputs)),
+			readers: self.readers,
 		};
 		(runtime, inputs)
+	}
+
+	/// This runtime, for containers of which up to `readers` are streamed at
+	/// the same time.
+	///
+	/// A container that is streamed reads ahead, by default up to 256 MiB
+	/// (`VERSATILES_CHUNK_READ_MEMORY`). Of those opened with the returned
+	/// runtime, each reads ahead only its part of that, in smaller requests, so
+	/// that all of them together stay within it. Everything else is shared with
+	/// this runtime.
+	#[must_use]
+	pub fn with_shared_read_memory(&self, readers: NonZeroU32) -> Self {
+		Self {
+			readers,
+			..self.clone()
+		}
 	}
 
 	pub(crate) fn registry(&self) -> &ContainerRegistry {

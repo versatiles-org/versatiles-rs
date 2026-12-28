@@ -8,7 +8,8 @@
 //!
 //! # How it works
 //!
-//! **First pass** — streams every source once:
+//! **First pass** — streams every source once, several at a time, with the result
+//! of scanning them one after another:
 //! - **Opaque** tiles are written directly to the sink and recorded in `done`.
 //!   Of several, the first source's is written; later tiles at a coordinate in
 //!   `done` are skipped.
@@ -27,8 +28,9 @@
 //! are worked on in parallel. At most as many coordinates are in the works as
 //! decoded tiles fit within `--max-buffer-size`.
 
+mod batches;
 mod cli;
-mod pipeline;
+mod first_pass;
 mod second_pass;
 mod tiles;
 
@@ -69,7 +71,7 @@ pub async fn run(args: &Assemble, runtime: &TilesRuntime) -> Result<()> {
 
 	log::info!("assembling {} containers (two-pass)", paths.len());
 
-	let first = pipeline::scan_sources(
+	let first = first_pass::scan_sources(
 		output,
 		&paths,
 		&quality,
@@ -80,8 +82,8 @@ pub async fn run(args: &Assemble, runtime: &TilesRuntime) -> Result<()> {
 	)
 	.await?;
 
-	let max_tiles = pipeline::tiles_in_buffer(max_buffer_size, first.tile_dim);
-	let batches = pipeline::prepare_batches(first.translucent_map, first.done, max_tiles);
+	let max_tiles = batches::tiles_in_buffer(max_buffer_size, first.tile_dim);
+	let batches = batches::prepare_batches(first.translucent_map, first.done, max_tiles);
 
 	second_pass::composite_batches(&batches, max_tiles, &paths, &first.config, &first.sink, runtime).await?;
 

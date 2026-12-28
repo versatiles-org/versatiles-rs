@@ -180,6 +180,7 @@ impl RuntimeBuilder {
 
 		TilesRuntime {
 			inputs: None,
+			readers: std::num::NonZeroU32::MIN,
 			inner: Arc::new(RuntimeInner {
 				cache_type,
 				ssh_identity: self.ssh_identity,
