@@ -115,6 +115,9 @@ pub struct Tile {
 }
 
 pub async fn run(args: &Tile, runtime: &TilesRuntime) -> Result<()> {
+	// A container with holes looks like a complete one, so a tile that cannot be
+	// made must fail the run.
+	runtime.set_abort_on_error(true);
 	log::info!("mosaic tile from {:?} to {:?}", args.input_image, args.output);
 
 	// Relative to where the command runs, not to the input image.

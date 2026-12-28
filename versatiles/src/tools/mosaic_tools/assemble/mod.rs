@@ -52,6 +52,9 @@ struct AssembleConfig {
 }
 
 pub async fn run(args: &Assemble, runtime: &TilesRuntime) -> Result<()> {
+	// A mosaic with holes looks like a complete one, so a tile that cannot be
+	// read must fail the run.
+	runtime.set_abort_on_error(true);
 	ensure!(args.paths.len() >= 2, "need at least one input and one output path");
 	let (input_args, output) = args.paths.split_at(args.paths.len() - 1);
 	let output = &output[0];
@@ -114,6 +117,48 @@ mod tests {
 
 	fn error(quality: &str, quality_map: Option<&str>) -> String {
 		format!("{:#}", read_quality(quality, quality_map).unwrap_err())
+	}
+
+	/// Unreadable tiles used to be logged only, and the mosaic was published
+	/// without them, with exit code 0.
+	#[tokio::test]
+	async fn a_mosaic_with_unreadable_tiles_is_not_published() -> Result<()> {
+		use versatiles_container::open_tile_sink;
+		use versatiles_core::{Blob, TileCoord, TileJSON};
+
+		let dir = tempfile::TempDir::new()?;
+		let path = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+		let runtime = versatiles::runtime::create_test_runtime();
+		let sink = open_tile_sink(
+			&path("broken.versatiles"),
+			TileFormat::PNG,
+			TileCompression::Uncompressed,
+			&runtime,
+		)
+		.await?;
+		let coord = TileCoord::new(3, 1, 2)?;
+		sink.write_tile(&coord, &Blob::from("no image")).await?;
+		sink.finish(&TileJSON::default(), &runtime).await?;
+		// The operation reports the tile it cannot decode to the runtime.
+		std::fs::write(
+			path("broken.vpl"),
+			"from_container filename=\"broken.versatiles\" | raster_levels brightness=1",
+		)?;
+		std::fs::write(path("out.versatiles"), "the previous mosaic")?;
+
+		let args = Assemble {
+			paths: vec![path("broken.vpl"), path("out.versatiles")],
+			quality: "75".to_owned(),
+			quality_map: None,
+			lossless: false,
+			min_zoom: None,
+			max_zoom: None,
+			max_buffer_size: "1m".to_owned(),
+		};
+		let error = format!("{:#}", run(&args, &runtime).await.unwrap_err());
+		assert!(error.contains("read error(s)"), "got: {error}");
+		assert_eq!(std::fs::read(path("out.versatiles"))?, b"the previous mosaic");
+		Ok(())
 	}
 
 	#[test]

@@ -136,7 +136,7 @@ fn check_writer_options(options: &BTreeMap<String, String>, entry: &WriterEntry,
 /// The marker goes before the extension, for the same reason it does locally:
 /// `tiles.incomplete.versatiles` still names a container that opens.
 #[cfg(feature = "sftp")]
-fn incomplete_remote_path(destination: &str) -> String {
+pub(crate) fn incomplete_remote_path(destination: &str) -> String {
 	match destination.rsplit_once('.') {
 		Some((stem, extension)) if !stem.is_empty() && !stem.ends_with('/') => {
 			format!("{stem}.incomplete.{extension}")

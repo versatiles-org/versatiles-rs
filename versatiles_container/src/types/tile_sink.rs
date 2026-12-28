@@ -207,8 +207,20 @@ impl TileSink for StagedSink {
 				destination,
 			} => {
 				use versatiles_core::io::sftp_utils;
+
+				use super::container_registry::incomplete_remote_path;
+
 				let session = sftp_utils::open_session(&url, identity.as_deref()).await?;
 				let sftp = sftp_utils::open_sftp(&session).await?;
+				if runtime.had_errors() {
+					let incomplete = incomplete_remote_path(&destination);
+					sftp_utils::publish_remote(&sftp, &staging, &incomplete).await?;
+					bail!(
+						"assembly completed with {} read error(s); {destination} was left untouched \
+						 and the incomplete output kept at {incomplete}",
+						runtime.error_count()
+					);
+				}
 				sftp_utils::publish_remote(&sftp, &staging, &destination).await
 			}
 		}
