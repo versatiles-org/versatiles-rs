@@ -28,6 +28,7 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 
 use super::{
 	FileVersion,
+	network_reader::SmallerRangeWontHelp,
 	sftp_utils::{self, RawSftp, SshHandle},
 };
 use crate::{Blob, ByteRange};
@@ -43,6 +44,16 @@ struct OpenFile {
 	/// Its size when it was opened: a reply that ends short of it was cut by
 	/// the server, not by the end of the file.
 	size: u64,
+}
+
+/// A file that a source reads, whichever session it is open on.
+struct RegisteredFile {
+	path: String,
+	/// The version the source opened, and so the only one it may read.
+	version: FileVersion,
+	/// How the file at `path` differed from `version` at the last reconnect,
+	/// if it did.
+	change: Option<String>,
 }
 
 /// Monotonic id for log correlation across pool / connection / read messages.
@@ -140,23 +151,32 @@ impl LiveConnection {
 	}
 }
 
-/// Opens `path` for reading, with its size.
-async fn open_file(sftp: &russh_sftp::client::RawSftpSession, path: &str) -> Result<OpenFile> {
-	use russh_sftp::protocol::{FileAttributes, OpenFlags};
-
-	let size = sftp
+/// The version of the file that is at `path` now.
+async fn version_of(sftp: &russh_sftp::client::RawSftpSession, path: &str) -> Result<FileVersion> {
+	let attrs = sftp
 		.stat(path.to_owned())
 		.await
 		.with_context(|| format!("failed to stat remote file {path:?}"))?
-		.attrs
-		.size
-		.unwrap_or(0);
+		.attrs;
+	Ok(FileVersion {
+		size: attrs.size,
+		etag: None,
+		last_modified: attrs.mtime.map(|seconds| seconds.to_string()),
+	})
+}
+
+/// Opens `path` for reading, with the version it had just before.
+async fn open_file(sftp: &russh_sftp::client::RawSftpSession, path: &str) -> Result<(OpenFile, FileVersion)> {
+	use russh_sftp::protocol::{FileAttributes, OpenFlags};
+
+	let version = version_of(sftp, path).await?;
 	let handle = sftp
 		.open(path.to_owned(), OpenFlags::READ, FileAttributes::default())
 		.await
 		.with_context(|| format!("failed to open remote file {path:?}"))?
 		.handle;
-	Ok(OpenFile { handle, size })
+	let size = version.size.unwrap_or(0);
+	Ok((OpenFile { handle, size }, version))
 }
 
 /// Reads `range` of `file`, asking for no byte outside it.
@@ -234,10 +254,10 @@ struct ConnectionInner {
 	/// The live SSH session, or `None` while a reconnect is in progress or
 	/// after one failed (the next read then triggers a fresh reconnect).
 	live: Option<LiveConnection>,
-	/// Remote path of every registered file, by id. Kept outside `live` so it
+	/// Every registered file, by id. Kept outside `live` so it
 	/// survives reconnects — even failed ones — and stays the durable source
 	/// of truth for re-opening the file handles.
-	registered: HashMap<u64, String>,
+	registered: HashMap<u64, RegisteredFile>,
 	/// Bumped on every successful reconnect. Captured before a read so that
 	/// many sources racing to reconnect the same dropped connection trigger
 	/// just one actual reconnect.
@@ -301,10 +321,17 @@ impl Connection {
 			.live
 			.as_mut()
 			.ok_or_else(|| anyhow!("SFTP connection is not established"))?;
-		let file = open_file(&live.sftp, path).await?;
+		let (file, version) = open_file(&live.sftp, path).await?;
 		let size = file.size;
 		live.files.insert(id, file);
-		inner.registered.insert(id, path.to_owned());
+		inner.registered.insert(
+			id,
+			RegisteredFile {
+				path: path.to_owned(),
+				version,
+				change: None,
+			},
+		);
 		// Saturating would hand out the last id twice; 2^64 opens never happen,
 		// but if they did, this is an error rather than two files sharing an id.
 		inner.next_file_id = id.checked_add(1).context("SFTP file ids are exhausted")?;
@@ -323,16 +350,7 @@ impl Connection {
 			let live = inner.live.as_ref();
 			Arc::clone(&live.ok_or_else(|| anyhow!("SFTP connection is not established"))?.sftp)
 		};
-		let attrs = sftp
-			.stat(path.to_owned())
-			.await
-			.with_context(|| format!("failed to stat remote file {path:?}"))?
-			.attrs;
-		Ok(FileVersion {
-			size: attrs.size,
-			etag: None,
-			last_modified: attrs.mtime.map(|seconds| seconds.to_string()),
-		})
+		version_of(&sftp, path).await
 	}
 
 	/// Drop a file handle once its source is gone. Best-effort.
@@ -364,7 +382,9 @@ impl Connection {
 	///
 	/// # Errors
 	/// Returns an error if the connection is not established, the id is not
-	/// registered, or the read fails.
+	/// registered, or the read fails. If a reconnect found another file at the
+	/// path, the error is marked with [`SmallerRangeWontHelp`], as no retry can
+	/// bring the old file back.
 	pub async fn read_range(&self, id: u64, range: &ByteRange) -> Result<Blob> {
 		// The lock is held to look up the session and the file, but not while
 		// waiting for the server. A stream leaves the futures it buffers
@@ -374,6 +394,12 @@ impl Connection {
 		// for ever (#353). The SFTP channel takes many requests at once.
 		let (sftp, file, mut read_len, generation, idle) = {
 			let inner = self.inner.lock().await;
+			if let Some(change) = inner.registered.get(&id).and_then(|file| file.change.as_ref()) {
+				return Err(
+					anyhow!("the file was replaced since it was opened ({change}), and has to be opened again")
+						.context(SmallerRangeWontHelp),
+				);
+			}
 			let live = inner
 				.live
 				.as_ref()
@@ -428,6 +454,10 @@ impl Connection {
 	/// Rebuild the SSH session and SFTP channel and re-open every registered
 	/// file.
 	///
+	/// The path of a file can lead to another one by now. Reading that with the
+	/// index of the old one would give arbitrary bytes and no error (#360), so
+	/// reads of such a file fail from here on. The other files are not affected.
+	///
 	/// A no-op if another task already reconnected past `seen_generation`,
 	/// so many sources sharing one dropped connection trigger a single
 	/// reconnect rather than one per source.
@@ -455,11 +485,14 @@ impl Connection {
 		let session = sftp_utils::open_session(&self.url, self.identity_file.as_deref()).await?;
 		let sftp = sftp_utils::open_raw_sftp(&session).await?;
 		let mut files = HashMap::with_capacity(inner.registered.len());
-		for (id, path) in &inner.registered {
-			let file = open_file(&sftp.session, path)
-				.await
-				.with_context(|| format!("failed to reopen remote file {path:?}"))?;
-			files.insert(*id, file);
+		for (id, file) in &mut inner.registered {
+			let path = &file.path;
+			let failed = || format!("failed to reopen remote file {path:?}");
+			let (open, _) = open_file(&sftp.session, path).await.with_context(failed)?;
+			// Asked after opening: a file replaced before that shows in it.
+			let version = version_of(&sftp.session, path).await.with_context(failed)?;
+			file.change = file.version.change_to(&version);
+			files.insert(*id, open);
 		}
 		inner.live = Some(LiveConnection::new(session, sftp, files));
 		// Only ever compared for equality, so wrapping keeps it working.

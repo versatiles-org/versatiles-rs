@@ -123,6 +123,10 @@ impl DataReaderSftp {
 			generation = self.connection.generation().await;
 			match self.connection.read_range(self.file_id, range).await {
 				Ok(blob) => return Ok(blob),
+				// The file was replaced, and stays so.
+				Err(e) if e.is::<SmallerRangeWontHelp>() => {
+					return Err(e.context(format!("could not read {range} from '{name}'")));
+				}
 				Err(e) if attempt < max_retries && failed_reads < max_failed_reads => {
 					failed_reads = failed_reads.saturating_add(1);
 					log::warn!("SFTP read {range} from '{name}': {e} ({attempt_label}), will retry");
@@ -251,6 +255,45 @@ mod tests {
 				first.change_to(&later).as_deref(),
 				Some("its size was 100 and is now 120")
 			);
+		}
+
+		/// #360: a reconnect opens the file at the same path again, which can be
+		/// another one by then. Reading on would mix both versions.
+		#[tokio::test(flavor = "current_thread")]
+		#[serial_test::serial]
+		async fn a_file_replaced_before_a_reconnect_is_refused() {
+			async fn reconnect(reader: &DataReaderSftp) {
+				let generation = reader.connection.generation().await;
+				reader.connection.reconnect(generation).await.unwrap();
+			}
+			let range = ByteRange::new(20, 30);
+			let server = TestSftpServer::start().await;
+			server.write_file("/test.bin", &[1; 100]).await;
+			server.write_file("/other.bin", &[3; 100]).await;
+			let reader = DataReaderSftp::open(&server.url("/test.bin"), None).await.unwrap();
+			let other = DataReaderSftp::open(&server.url("/other.bin"), None).await.unwrap();
+			reconnect(&reader).await;
+			assert_eq!(reader.read_range(&range).await.unwrap().as_slice(), [1; 30]);
+
+			server.write_file("/test.bin", &[2; 120]).await;
+			// The second reconnect must not take the new file for the first one.
+			for _ in 0..2 {
+				reconnect(&reader).await;
+				let generation = reader.connection.generation().await;
+				let error = format!("{:#}", reader.read_range(&range).await.unwrap_err());
+				assert!(
+					error.contains("the file was replaced since it was opened (its size was 100 and is now 120)"),
+					"got: {error}"
+				);
+				assert!(error.contains("test.bin"), "got: {error}");
+				// Every retry reconnects first.
+				assert_eq!(reader.connection.generation().await, generation, "it was retried");
+			}
+			// The other files of the connection are not affected.
+			assert_eq!(other.read_range(&range).await.unwrap().as_slice(), [3; 30]);
+
+			let reopened = DataReaderSftp::open(&server.url("/test.bin"), None).await.unwrap();
+			assert_eq!(reopened.read_range(&range).await.unwrap().as_slice(), [2; 30]);
 		}
 
 		#[tokio::test(flavor = "current_thread")]
