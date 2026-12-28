@@ -762,6 +762,8 @@ This includes the VPL file of a pipeline and the files it names. A file that is 
 
 A container on an HTTP(S) server can't be kept open, so requests fail between its replacement and the reload. To avoid that, give each version its own URL, and change the config before the reload.
 
+`versatiles convert` doesn't notice either when a local source is overwritten in place, and would mix both versions. So replace its sources by renaming as well, or wait until it has finished. On a network drive (NFS, SMB) or in a Docker bind mount of a single file, a replaced file may appear late or not at all; mount the folder instead of the file. A source read over HTTP(S) or SFTP gives an error if it turns out to be another version.
+
 **Graceful shutdown:**
 
 On `SIGTERM` (sent by `docker stop`, systemd and Kubernetes) and `SIGINT` (Ctrl+C) the server stops accepting connections, finishes the requests it is answering, and exits. It waits up to 5 seconds for them; a second signal exits at once.
