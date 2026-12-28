@@ -220,6 +220,30 @@ impl TryFrom<&str> for FileLocation {
 	}
 }
 
+/// One or several [`FileLocation`]s, for an argument that takes a list of files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileLocations(Vec<FileLocation>);
+
+impl FileLocations {
+	/// The locations in the order they are written; at least one.
+	pub fn iter(&self) -> std::slice::Iter<'_, FileLocation> {
+		self.0.iter()
+	}
+}
+
+impl TryFrom<&[String]> for FileLocations {
+	type Error = anyhow::Error;
+
+	fn try_from(values: &[String]) -> Result<Self> {
+		ensure!(!values.is_empty(), "at least one file is needed");
+		values
+			.iter()
+			.map(|value| FileLocation::try_from(value.as_str()))
+			.collect::<Result<_>>()
+			.map(Self)
+	}
+}
+
 /// A file `from_geo` can read, on disk or behind a URL, refused here if it
 /// cannot.
 ///
@@ -481,6 +505,24 @@ mod tests {
 	use rstest::rstest;
 
 	use super::*;
+
+	#[test]
+	fn a_list_of_files_needs_one_and_checks_each() {
+		let parse = |values: &[&str]| {
+			let values: Vec<String> = values.iter().map(ToString::to_string).collect();
+			FileLocations::try_from(values.as_slice())
+		};
+		let locations = parse(&["a.json", "https://example.org/b.json"]).unwrap();
+		let written: Vec<String> = locations.iter().map(ToString::to_string).collect();
+		assert_eq!(written, ["a.json", "https://example.org/b.json"]);
+		assert!(parse(&[]).unwrap_err().to_string().contains("at least one"));
+		assert!(
+			parse(&["a.json", "-"])
+				.unwrap_err()
+				.to_string()
+				.contains("standard input")
+		);
+	}
 
 	#[rstest]
 	#[case::relative("data/cities.csv")]

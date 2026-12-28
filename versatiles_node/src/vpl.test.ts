@@ -55,6 +55,18 @@ describe('VPL Builder', () => {
 			expectVpl(vpl, "from_container filename=test.versatiles | vector_filter_layers filter='water,roads' invert=true");
 		});
 
+		it('should take one style or several to reduce to', () => {
+			const source = VPL.fromContainer({ filename: 'test.versatiles' });
+			expectVpl(
+				source.vectorReduceToStyle({ style: 'a.json' }),
+				'from_container filename=test.versatiles | vector_reduce_to_style style=a.json',
+			);
+			expectVpl(
+				source.vectorReduceToStyle({ style: ['a.json', 'b.json'] }),
+				'from_container filename=test.versatiles | vector_reduce_to_style style=[a.json, b.json]',
+			);
+		});
+
 		it('should serialize fromDebug with optional format', () => {
 			expectVpl(VPL.fromDebug(), 'from_debug');
 			expectVpl(VPL.fromDebug({ format: 'png' }), 'from_debug format=png');

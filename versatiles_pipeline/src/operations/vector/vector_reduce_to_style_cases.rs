@@ -46,7 +46,7 @@ type Content = BTreeMap<String, BTreeMap<u64, BTreeSet<String>>>;
 /// One case, parsed and checked for form.
 struct Case {
 	name: String,
-	style: String,
+	styles: Vec<reduce::Style>,
 	source: Vec<String>,
 	tileset_maxzoom: u8,
 	tileset_layers: Option<BTreeSet<String>>,
@@ -144,7 +144,7 @@ fn check(case: &Case) -> Result<Vec<String>> {
 		(None, Expect::Tiles { tile, .. }) => tile.layers.iter().map(|l| l.name.clone()).collect(),
 		(None, Expect::Error(_)) => BTreeSet::new(),
 	};
-	let built = reduce::from_style(&case.style, case.tileset_maxzoom, &case.source, &tileset_layers)
+	let built = reduce::from_styles(&case.styles, case.tileset_maxzoom, &case.source, &tileset_layers)
 		.and_then(|requirement| Runner::from_requirement(&requirement));
 
 	let (tile, runner, zooms, widening) = match (&case.expect, built) {
@@ -321,6 +321,7 @@ fn parse_case(value: &Value) -> Result<Case> {
 		&[
 			"name",
 			"style",
+			"styles",
 			"source",
 			"tileset_maxzoom",
 			"tileset_layers",
@@ -335,7 +336,21 @@ fn parse_case(value: &Value) -> Result<Case> {
 		&format!("case {name:?}"),
 	)?;
 	let parse = || -> Result<Case> {
-		let style = parse_style(object.get("style").context("no `style`")?)?;
+		let styles = match (object.get("style"), object.get("styles")) {
+			(Some(style), None) => std::slice::from_ref(style),
+			(None, Some(Value::Array(styles))) => styles,
+			_ => bail!("a case has either `style` or a list of `styles`"),
+		};
+		let styles = styles
+			.iter()
+			.enumerate()
+			.map(|(index, style)| {
+				Ok(reduce::Style {
+					name: format!("style-{index}"),
+					json: parse_style(style)?,
+				})
+			})
+			.collect::<Result<_>>()?;
 		let source = match object.get("source") {
 			None => Vec::new(),
 			Some(value) => string_list(value).context("`source`")?,
@@ -372,7 +387,7 @@ fn parse_case(value: &Value) -> Result<Case> {
 
 		Ok(Case {
 			name: name.clone(),
-			style,
+			styles,
 			source,
 			tileset_maxzoom,
 			tileset_layers,

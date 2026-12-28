@@ -406,6 +406,88 @@ fn keep_entries(ranges: BTreeMap<ZoomRange, Vec<Option<&JsonValue>>>, maxzoom: u
 		.collect()
 }
 
+/// A style to read, with the name messages call it by.
+#[derive(Debug, Clone)]
+pub struct Style {
+	/// Where it came from.
+	pub name: String,
+	/// The style JSON.
+	pub json: String,
+}
+
+/// What several styles need together from a tileset whose deepest level is `maxzoom`: everything
+/// that at least one of them draws.
+///
+/// The arguments are those of [`from_style`]. The styles may call the tileset's source by different
+/// IDs, so each takes from `sources` the ones it draws.
+///
+/// # Errors
+///
+/// As [`from_style`], for each of the styles: one that draws nothing of the tileset is as likely the
+/// wrong file here, and leaving it out would drop what it was meant to draw. Also if one of
+/// `sources` is in none of the styles, or a style draws none of `sources`.
+pub fn from_styles(
+	styles: &[Style],
+	maxzoom: u8,
+	sources: &[String],
+	tileset_layers: &BTreeSet<String>,
+) -> Result<Requirement> {
+	let mut merged: Option<Requirement> = None;
+	let mut found: BTreeSet<&String> = BTreeSet::new();
+
+	for style in styles {
+		let requirement = (|| {
+			let drawn = drawn_sources(&style.json)?;
+			let own: Vec<String> = sources.iter().filter(|id| drawn.contains(*id)).cloned().collect();
+			found.extend(sources.iter().filter(|id| drawn.contains(*id)));
+			// A style that knows only some of them is fine if others are there to know the rest. If it
+			// knows none, all of them go in, for the message that says what it draws instead.
+			let own = if own.is_empty() || styles.len() == 1 {
+				sources
+			} else {
+				&own
+			};
+			from_style(&style.json, maxzoom, own, tileset_layers)
+		})()
+		.with_context(|| format!("reading style {}", style.name))?;
+		match &mut merged {
+			None => merged = Some(requirement),
+			Some(merged) => merged.merge(requirement),
+		}
+	}
+
+	if let Some(unknown) = sources.iter().find(|id| !found.contains(id)) {
+		bail!("none of the styles draws source-layers from source {unknown:?}");
+	}
+	merged.context("no style was given")
+}
+
+/// The IDs of the sources whose data the style's visible layers draw.
+fn drawn_sources(json: &str) -> Result<BTreeSet<String>> {
+	let value = JsonValue::parse_str(json).context("style is not valid JSON")?;
+	let style = value.as_object().context("style is not a JSON object")?;
+	let layers = style_layers(style)?;
+	let mut ids = BTreeSet::new();
+	for layer in resolve_refs(&layers)? {
+		if layer.string("source-layer")?.is_some() && !is_hidden(&layer) {
+			ids.extend(layer.string("source")?);
+		}
+	}
+	Ok(ids)
+}
+
+/// The entries of the style's `layers`.
+fn style_layers(style: &JsonObject) -> Result<Vec<&JsonObject>> {
+	match style.get("layers") {
+		Some(JsonValue::Array(array)) => array
+			.iter()
+			.map(|item| item.as_object().context("every style layer must be an object"))
+			.collect(),
+		Some(_) => bail!("the style's `layers` is not an array"),
+		None => bail!("the style has no `layers`"),
+	}
+}
+
 /// What a style needs from a tileset whose deepest level is `maxzoom`.
 ///
 /// Only the style layers drawing one tileset count. `sources` names it by the IDs of its style
@@ -435,14 +517,7 @@ pub fn from_style(
 	let value = JsonValue::parse_str(json).context("style is not valid JSON")?;
 	let style = value.as_object().context("style is not a JSON object")?;
 
-	let layers: Vec<&JsonObject> = match style.get("layers") {
-		Some(JsonValue::Array(array)) => array
-			.iter()
-			.map(|item| item.as_object().context("every style layer must be an object"))
-			.collect::<Result<_>>()?,
-		Some(_) => bail!("the style's `layers` is not an array"),
-		None => bail!("the style has no `layers`"),
-	};
+	let layers = style_layers(style)?;
 	let resolved = resolve_refs(&layers)?;
 	let layers: Vec<&JsonObject> = resolved.iter().map(AsRef::as_ref).collect();
 	let layers = select_layers(style, &layers, sources, tileset_layers)?;

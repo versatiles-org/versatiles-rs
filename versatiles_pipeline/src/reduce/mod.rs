@@ -1,4 +1,4 @@
-//! Reducing a tileset to what one style draws.
+//! Reducing a tileset to what one or several styles draw.
 //!
 //! Two halves. [`style`] reads a built MapLibre style and works out which source-layers, properties
 //! and features it actually draws, at which zooms; [`feature_expressions`] turns the features into
@@ -19,6 +19,7 @@
 
 mod cel;
 pub mod ir;
+mod merge;
 mod predicate;
 mod render;
 mod simplify;
@@ -26,4 +27,4 @@ pub mod style;
 
 pub use ir::{KeepEntry, LayerRequirement, Literal, Predicate, Properties, Requirement};
 pub use render::{feature_expressions, layer_names};
-pub use style::from_style;
+pub use style::{Style, from_style, from_styles};

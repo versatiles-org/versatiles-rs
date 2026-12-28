@@ -80,6 +80,23 @@ fn e2e_reduce_drops_unused_translations_and_keeps_what_is_drawn() {
 	assert!(json.contains(r#""name""#), "the name the style does read survives");
 }
 
+/// `neutrino` alone would drop what only `colorful` draws, so the tileset for both has to be the
+/// larger one.
+#[test]
+fn e2e_reduce_to_two_styles_keeps_what_either_draws() {
+	let input = get_testdata("berlin.mbtiles");
+	let colorful = get_testdata("styles/colorful.json");
+	let neutrino = get_testdata("styles/neutrino.json");
+	let size = |styles: &str| {
+		let (_dir, output) = get_temp_output("reduced.versatiles");
+		versatiles_run(&format!("reduce {styles} {input} {}", output.to_str().unwrap()));
+		std::fs::metadata(&output).unwrap().len()
+	};
+	let both = size(&format!("-s {neutrino} -s {colorful}"));
+	assert!(both > size(&format!("-s {neutrino}")));
+	assert!(both >= size(&format!("-s {colorful}")));
+}
+
 #[test]
 fn e2e_reduce_without_an_output_file_fails_clearly() {
 	let style = get_testdata("styles/colorful.json");

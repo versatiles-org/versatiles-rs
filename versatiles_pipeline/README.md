@@ -1211,9 +1211,9 @@ Nothing is created at or below the source's highest level, and nothing from a ti
 
 ## vector_reduce_to_style
 
-Reduces vector tiles to what one MapLibre style actually draws.
+Reduces vector tiles to what one or several MapLibre styles actually draw.
 
-Reads the style, works out which source-layers it draws, which properties it reads and which features it filters to, then drops everything else. A Shortbread tileset reduced to a style that only ever reads `name` loses every `name_*` translation, and a layer drawn as plain geometry loses all of its properties while keeping its shapes.
+Reads each style, works out which source-layers it draws, which properties it reads and which features it filters to, then drops everything else. A Shortbread tileset reduced to a style that only ever reads `name` loses every `name_*` translation, and a layer drawn as plain geometry loses all of its properties while keeping its shapes.
 
 The same reduction can be written by hand as `vector_filter_layers`, one `vector_filter_features` per layer, and `vector_filter_properties`. This does it in one pass instead: chaining twenty operations would decode and re-encode every tile twenty times to touch one layer each time.
 
@@ -1225,7 +1225,9 @@ The same reduction can be written by hand as `vector_filter_layers`, one `vector
 
 A `ref` layer counts with what it takes from the layer it names, as MapLibre resolves it. Hidden style layers (`"visibility": "none"`) count for nothing: a map that shows one at runtime needs a style with it visible for the reduction.
 
-**Which tileset.** Only the style layers drawing this tileset count. A style that draws a single vector tileset uses that one; style sources with the same `url` or `tiles` are one tileset, and naming one names all of them. A style drawing several needs `source`, because nothing in it says which of them this tileset is.
+**Several styles.** The result keeps everything that at least one of them draws, so all of them work with the same tiles. That costs little if the styles differ in their colors or in the language of their labels: the world up to z6, reduced to all VersaTiles themes in five languages, is 3 % larger than reduced to one of them.
+
+**Which tileset.** Only the style layers drawing this tileset count. A style that draws a single vector tileset uses that one; style sources with the same `url` or `tiles` are one tileset, and naming one names all of them. A style drawing several needs `source`, because nothing in it says which of them this tileset is. If several styles call the tileset by different IDs, list all of them.
 
 **The reduction may keep features the style never draws; it never drops one it does.** Anything in the style that cannot be read widens toward keeping:
 
@@ -1234,12 +1236,12 @@ A `ref` layer counts with what it takes from the layer it names, as MapLibre res
 - a feature that passes the filter but draws nothing, such as an icon that resolves to none, is kept, and so is every geometry type, whichever the layer type draws;
 - a property is kept on every feature of its source-layer, not only on the features of the style layer that reads it, and `to-boolean` keeps `""`, `0` and `false`.
 
-What would reduce the tileset to nothing is refused instead: a style that draws none of the tileset's layers, several tilesets without `source`, or only hidden layers.
+What would reduce the tileset to nothing is refused instead, for each style: one that draws none of the tileset's layers, several tilesets without `source`, or only hidden layers.
 
 ### Parameters
 
-- **`style`: path or URL (required)** - Path or URL of the MapLibre style JSON the tileset should be reduced to.
-- _`source`: [String,...] (optional)_ - IDs of the style sources this tileset is. Defaults to the style's only vector tileset.
+- **`style`: path or URL | [path or URL,...] (required)** - Path or URL of the MapLibre style JSON the tileset should be reduced to, or a list of them.
+- _`source`: [String,...] (optional)_ - IDs of the style sources this tileset is. Defaults to each style's only vector tileset.
 
 ---
 

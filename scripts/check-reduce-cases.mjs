@@ -88,7 +88,11 @@ for (const file of readdirSync(casesDir)
       skipped["draws-nothing"]++;
       continue;
     }
-    if (JSON.stringify(testCase.style).includes('"global-state"')) {
+    if (
+      JSON.stringify(testCase.styles ?? testCase.style).includes(
+        '"global-state"',
+      )
+    ) {
       skipped["global-state"]++;
       continue;
     }
@@ -103,7 +107,15 @@ for (const file of readdirSync(casesDir)
       );
       let actual;
       try {
-        actual = maplibreDraws(testCase, zoom);
+        // With several styles, what at least one of them draws.
+        const styles = testCase.styles ?? [testCase.style];
+        actual = [
+          ...new Set(
+            styles.flatMap((style) =>
+              maplibreDraws({ ...testCase, style }, zoom),
+            ),
+          ),
+        ];
       } catch (error) {
         skipped["refused by MapLibre"]++;
         refused.push(`${where}: ${error.message}`);

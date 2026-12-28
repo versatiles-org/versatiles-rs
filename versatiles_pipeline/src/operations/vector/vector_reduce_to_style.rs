@@ -8,19 +8,19 @@ use versatiles_geometry::vector_tile::VectorTile;
 
 use crate::{
 	PipelineFactory,
-	helpers::location::FileLocation,
+	helpers::location::FileLocations,
 	operations::{
 		transform::{AsTileTransform, VectorTransform},
 		vector::vector_filter_features,
 	},
-	reduce::{self, Properties, from_style},
+	reduce::{self, Properties, Style, from_styles},
 	vpl::VPLNode,
 };
 
 #[derive(versatiles_derive::VPLDecode, Clone, Debug)]
-/// Reduces vector tiles to what one MapLibre style actually draws.
+/// Reduces vector tiles to what one or several MapLibre styles actually draw.
 ///
-/// Reads the style, works out which source-layers it draws, which properties it
+/// Reads each style, works out which source-layers it draws, which properties it
 /// reads and which features it filters to, then drops everything else. A
 /// Shortbread tileset reduced to a style that only ever reads `name` loses every
 /// `name_*` translation, and a layer drawn as plain geometry loses all of its
@@ -49,11 +49,18 @@ use crate::{
 /// a map that shows one at runtime needs a style with it visible for the
 /// reduction.
 ///
+/// **Several styles.** The result keeps everything that at least one of them
+/// draws, so all of them work with the same tiles. That costs little if the
+/// styles differ in their colors or in the language of their labels: the world up
+/// to z6, reduced to all VersaTiles themes in five languages, is 3 % larger than
+/// reduced to one of them.
+///
 /// **Which tileset.** Only the style layers drawing this tileset count. A style
 /// that draws a single vector tileset uses that one; style sources with the same
 /// `url` or `tiles` are one tileset, and naming one names all of them. A style
 /// drawing several needs `source`, because nothing in it says which of them this
-/// tileset is.
+/// tileset is. If several styles call the tileset by different IDs, list all of
+/// them.
 ///
 /// **The reduction may keep features the style never draws; it never drops one
 /// it does.** Anything in the style that cannot be read widens toward keeping:
@@ -71,25 +78,25 @@ use crate::{
 ///   features of the style layer that reads it, and `to-boolean` keeps `""`,
 ///   `0` and `false`.
 ///
-/// What would reduce the tileset to nothing is refused instead: a style that
+/// What would reduce the tileset to nothing is refused instead, for each style: one that
 /// draws none of the tileset's layers, several tilesets without `source`, or
 /// only hidden layers.
 struct Args {
-	/// Path or URL of the MapLibre style JSON the tileset should be reduced to.
+	/// Path or URL of the MapLibre style JSON the tileset should be reduced to, or a list of them.
 	#[vpl(accepts = "json")]
-	style: FileLocation,
-	/// IDs of the style sources this tileset is. Defaults to the style's only vector tileset.
+	style: FileLocations,
+	/// IDs of the style sources this tileset is. Defaults to each style's only vector tileset.
 	source: Option<Vec<String>>,
 }
 
-/// Everything a style asks of a tileset, compiled once and applied per tile.
+/// Everything the styles ask of a tileset, compiled once and applied per tile.
 ///
 /// The three stages are the three operations a hand-written reduction would chain, collapsed into
 /// one pass over the decoded tile. Collapsing them is not only about the decode/encode cost: a
 /// chain of twenty nested sources also nests twenty async stream adapters, and on a Windows main
 /// thread — 1 MB of stack, against 8 on Linux — a realistic style overflowed it.
 struct Runner {
-	/// Source-layers the style draws. Everything else goes.
+	/// Source-layers the styles draw. Everything else goes.
 	layers: HashSet<String>,
 	/// One compiled predicate per layer that needs one, reusing `vector_filter_features`' runner so
 	/// there is a single implementation of what an expression means.
@@ -187,11 +194,17 @@ impl Runner {
 	) -> Result<AsTileTransform<Runner>> {
 		let args = Args::from_vpl_node(&vpl_node)?;
 
-		let json = args
-			.style
-			.read_to_string(factory)
-			.await
-			.with_context(|| format!("reading 'style' from {}", args.style))?;
+		let mut styles = Vec::new();
+		for style in args.style.iter() {
+			let json = style
+				.read_to_string(factory)
+				.await
+				.with_context(|| format!("reading 'style' from {style}"))?;
+			styles.push(Style {
+				name: style.to_string(),
+				json,
+			});
+		}
 
 		// The source's own pyramid is the only thing that knows how deep the tiles go, and an
 		// unclamped requirement is the one output that can silently destroy data — see the module
@@ -206,13 +219,12 @@ impl Runner {
 		// draws none of them. A tileset that lists none leaves both to the style.
 		let tileset_layers: BTreeSet<String> = source.tilejson().vector_layers.0.keys().cloned().collect();
 
-		let requirement = from_style(
-			&json,
+		let requirement = from_styles(
+			&styles,
 			maxzoom,
 			args.source.as_deref().unwrap_or_default(),
 			&tileset_layers,
-		)
-		.with_context(|| format!("reading style {}", args.style))?;
+		)?;
 
 		Ok(AsTileTransform(Runner::from_requirement(&requirement)?))
 	}
@@ -372,6 +384,40 @@ mod tests {
 				.keys()
 				.collect::<Vec<_>>(),
 			["char", "index"]
+		);
+		Ok(())
+	}
+
+	#[tokio::test]
+	async fn several_styles_keep_what_each_of_them_draws() -> Result<()> {
+		let dir = tempfile::tempdir().unwrap();
+		let file = |name: &str, json: &str| {
+			let path = dir.path().join(name);
+			std::fs::write(&path, json).unwrap();
+			path.to_str().unwrap().replace('\\', "\\\\")
+		};
+		let a = file(
+			"a.json",
+			r#"{"layers":[{"id":"a","source-layer":"debug_x","paint":{"fill-color":["get","char"]}}]}"#,
+		);
+		let b = file("b.json", r#"{"layers":[{"id":"b","source-layer":"debug_y"}]}"#);
+		let build = async |styles: &str| {
+			PipelineFactory::new_dummy()
+				.operation_from_vpl(&format!(
+					"from_debug format=mvt | vector_reduce_to_style style={styles}"
+				))
+				.await
+		};
+
+		let operation = build(&format!("[\"{a}\",\"{b}\"]")).await?;
+		let layers: Vec<&String> = operation.tilejson().vector_layers.0.keys().collect();
+		assert_eq!(layers, ["debug_x", "debug_y"]);
+
+		let wrong = file("wrong.json", r#"{"layers":[{"id":"c","source-layer":"other"}]}"#);
+		let error = format!("{:#}", build(&format!("[\"{a}\",\"{wrong}\"]")).await.unwrap_err());
+		assert!(
+			error.contains("wrong.json") && error.contains("draws none"),
+			"got: {error}"
 		);
 		Ok(())
 	}

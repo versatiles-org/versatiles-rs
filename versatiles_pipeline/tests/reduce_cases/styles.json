@@ -1,0 +1,479 @@
+[
+  {
+    "name": "two styles in different languages keep both translations and no other",
+    "styles": [
+      [
+        {
+          "type": "symbol",
+          "source-layer": "places",
+          "filter": ["==", ["get", "kind"], "city"],
+          "layout": {
+            "text-field": ["coalesce", ["get", "name_de"], ["get", "name"]]
+          }
+        }
+      ],
+      [
+        {
+          "type": "symbol",
+          "source-layer": "places",
+          "filter": ["==", ["get", "kind"], "city"],
+          "layout": {
+            "text-field": ["coalesce", ["get", "name_fr"], ["get", "name"]]
+          }
+        }
+      ]
+    ],
+    "zoom": 10,
+    "tile": {
+      "places": [
+        {
+          "id": 1,
+          "kind": "city",
+          "name": "Wien",
+          "name_de": "Wien",
+          "name_fr": "Vienne",
+          "name_es": "Viena"
+        },
+        {
+          "id": 2,
+          "kind": "hamlet",
+          "name": "Au"
+        }
+      ]
+    },
+    "drawn": {
+      "places": {
+        "1": ["kind", "name", "name_de", "name_fr"]
+      }
+    },
+    "kept": {
+      "places": {
+        "1": ["kind", "name", "name_de", "name_fr"]
+      }
+    }
+  },
+  {
+    "name": "two styles keep the layers and features of either",
+    "styles": [
+      [
+        {
+          "type": "fill",
+          "source-layer": "water",
+          "filter": ["==", "kind", "lake"]
+        }
+      ],
+      [
+        {
+          "type": "fill",
+          "source-layer": "water",
+          "filter": ["==", "kind", "river"]
+        },
+        {
+          "type": "line",
+          "source-layer": "streets"
+        }
+      ]
+    ],
+    "zoom": 14,
+    "tile": {
+      "water": [
+        {
+          "id": 1,
+          "$geometry": "Polygon",
+          "kind": "lake"
+        },
+        {
+          "id": 2,
+          "$geometry": "Polygon",
+          "kind": "river"
+        },
+        {
+          "id": 3,
+          "$geometry": "Polygon",
+          "kind": "dock"
+        }
+      ],
+      "streets": [
+        {
+          "id": 1,
+          "$geometry": "LineString",
+          "kind": "path"
+        }
+      ],
+      "pois": [
+        {
+          "id": 1,
+          "amenity": "bench"
+        }
+      ]
+    },
+    "drawn": {
+      "water": {
+        "1": ["kind"],
+        "2": ["kind"]
+      },
+      "streets": {
+        "1": []
+      }
+    },
+    "kept": {
+      "water": {
+        "1": ["kind"],
+        "2": ["kind"]
+      },
+      "streets": {
+        "1": []
+      }
+    },
+    "fields": {
+      "water": ["kind"],
+      "streets": []
+    }
+  },
+  {
+    "name": "a style's filter still reads its property on features another style keeps",
+    "styles": [
+      [
+        {
+          "type": "line",
+          "source-layer": "streets",
+          "filter": ["!has", "tunnel"]
+        }
+      ],
+      [
+        {
+          "type": "line",
+          "source-layer": "streets",
+          "filter": ["==", "kind", "rail"]
+        }
+      ]
+    ],
+    "zoom": 14,
+    "tile": {
+      "streets": [
+        {
+          "id": 1,
+          "$geometry": "LineString",
+          "kind": "road"
+        },
+        {
+          "id": 2,
+          "$geometry": "LineString",
+          "kind": "rail",
+          "tunnel": true
+        },
+        {
+          "id": 3,
+          "$geometry": "LineString",
+          "kind": "road",
+          "tunnel": true
+        }
+      ]
+    },
+    "drawn": {
+      "streets": {
+        "1": ["kind"],
+        "2": ["kind", "tunnel"]
+      }
+    },
+    "kept": {
+      "streets": {
+        "1": ["kind"],
+        "2": ["kind", "tunnel"]
+      }
+    }
+  },
+  {
+    "name": "two styles drawing a layer at different zooms keep it at the zooms of either",
+    "styles": [
+      [
+        {
+          "type": "fill",
+          "source-layer": "water",
+          "filter": ["==", "kind", "lake"],
+          "maxzoom": 5.5
+        }
+      ],
+      [
+        {
+          "type": "fill",
+          "source-layer": "water",
+          "filter": ["==", "kind", "river"],
+          "minzoom": 12
+        }
+      ]
+    ],
+    "zoom": [5, 9, 13],
+    "tile": {
+      "water": [
+        {
+          "id": 1,
+          "$geometry": "Polygon",
+          "kind": "lake"
+        },
+        {
+          "id": 2,
+          "$geometry": "Polygon",
+          "kind": "river"
+        }
+      ]
+    },
+    "drawn": {
+      "5": {
+        "water": {
+          "1": ["kind"]
+        }
+      },
+      "9": {},
+      "13": {
+        "water": {
+          "2": ["kind"]
+        }
+      }
+    },
+    "kept": {
+      "5": {
+        "water": {
+          "1": ["kind"]
+        }
+      },
+      "9": {},
+      "13": {
+        "water": {
+          "2": ["kind"]
+        }
+      }
+    }
+  },
+  {
+    "name": "a property that two styles read at different zooms stays in between",
+    "styles": [
+      [
+        {
+          "type": "symbol",
+          "source-layer": "places",
+          "maxzoom": 5.5,
+          "layout": {
+            "text-field": ["get", "name"]
+          }
+        }
+      ],
+      [
+        {
+          "type": "symbol",
+          "source-layer": "places",
+          "minzoom": 12,
+          "layout": {
+            "text-field": ["get", "name"]
+          }
+        }
+      ],
+      [
+        {
+          "type": "circle",
+          "source-layer": "places"
+        }
+      ]
+    ],
+    "zoom": 9,
+    "tile": {
+      "places": [
+        {
+          "id": 1,
+          "name": "Wien",
+          "kind": "city"
+        }
+      ]
+    },
+    "drawn": {
+      "places": {
+        "1": []
+      }
+    },
+    "kept": {
+      "places": {
+        "1": ["name"]
+      }
+    },
+    "widening": {
+      "kind": "property-zoom-span",
+      "why": "One zoom range per property spans the gap between the two styles that read `name`."
+    }
+  },
+  {
+    "name": "styles may call the tileset by different source IDs",
+    "styles": [
+      {
+        "sources": {
+          "osm": {
+            "type": "vector"
+          }
+        },
+        "layers": [
+          {
+            "source": "osm",
+            "source-layer": "water",
+            "type": "fill"
+          }
+        ]
+      },
+      {
+        "sources": {
+          "base": {
+            "type": "vector"
+          },
+          "overlay": {
+            "type": "vector"
+          }
+        },
+        "layers": [
+          {
+            "source": "base",
+            "source-layer": "streets"
+          },
+          {
+            "source": "overlay",
+            "source-layer": "routes"
+          }
+        ]
+      }
+    ],
+    "source": ["osm", "base"],
+    "zoom": 14,
+    "tile": {
+      "water": [
+        {
+          "id": 1,
+          "$geometry": "Polygon"
+        }
+      ],
+      "streets": [
+        {
+          "id": 1,
+          "$geometry": "LineString"
+        }
+      ],
+      "routes": [
+        {
+          "id": 1,
+          "$geometry": "LineString"
+        }
+      ]
+    },
+    "drawn": {
+      "water": {
+        "1": []
+      },
+      "streets": {
+        "1": []
+      }
+    },
+    "kept": {
+      "water": {
+        "1": []
+      },
+      "streets": {
+        "1": []
+      }
+    }
+  },
+  {
+    "name": "a source that none of several styles draws is refused",
+    "styles": [
+      {
+        "sources": {
+          "osm": {
+            "type": "vector"
+          }
+        },
+        "layers": [
+          {
+            "source": "osm",
+            "source-layer": "water"
+          }
+        ]
+      },
+      {
+        "sources": {
+          "osm": {
+            "type": "vector"
+          }
+        },
+        "layers": [
+          {
+            "source": "osm",
+            "source-layer": "streets"
+          }
+        ]
+      }
+    ],
+    "source": ["osm", "typo"],
+    "error": "none of the styles draws source-layers from source \"typo\""
+  },
+  {
+    "name": "a style that draws none of the named sources is refused by name",
+    "styles": [
+      {
+        "sources": {
+          "osm": {
+            "type": "vector"
+          }
+        },
+        "layers": [
+          {
+            "source": "osm",
+            "source-layer": "water"
+          }
+        ]
+      },
+      {
+        "sources": {
+          "base": {
+            "type": "vector"
+          }
+        },
+        "layers": [
+          {
+            "source": "base",
+            "source-layer": "streets"
+          }
+        ]
+      }
+    ],
+    "source": ["osm"],
+    "error": "reading style style-1: no style layer draws source-layers from source \"osm\""
+  },
+  {
+    "name": "one style that draws nothing of the tileset is refused by name",
+    "styles": [
+      {
+        "sources": {
+          "osm": {
+            "type": "vector"
+          }
+        },
+        "layers": [
+          {
+            "source": "osm",
+            "source-layer": "water"
+          }
+        ]
+      },
+      {
+        "sources": {
+          "osm": {
+            "type": "vector"
+          }
+        },
+        "layers": [
+          {
+            "source": "osm",
+            "source-layer": "routes"
+          }
+        ]
+      }
+    ],
+    "tileset_layers": ["water"],
+    "error": "reading style style-1: the style draws none of this tileset's layers"
+  }
+]

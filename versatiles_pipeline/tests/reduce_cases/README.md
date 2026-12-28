@@ -44,6 +44,7 @@ and how many keep more than is drawn, by reason.
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `name`            | Unique across all files.                                                                                                                                        |
 | `style`           | An array of style layers, or a whole style object when `sources` matter. A layer without `id` gets one.                                                         |
+| `styles`          | Instead of `style`: a list of them, reduced to together. `drawn` is then what at least one of them draws.                                                       |
 | `source`          | Optional: the operation's `source` argument, a list of IDs.                                                                                                     |
 | `tileset_maxzoom` | Optional: the tileset's deepest zoom. Defaults to 14.                                                                                                           |
 | `tileset_layers`  | Optional: the layer names the TileJSON lists. Defaults to the layers of `tile`.                                                                                 |

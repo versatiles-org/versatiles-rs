@@ -499,7 +499,7 @@ versatiles export area tiles.versatiles --bbox 13.39,52.515,13.41,52.525 --zoom 
 
 #### reduce - Strip a Tileset to What a Style Draws
 
-A tileset carries every layer, property and feature any style might ask for. A map that ships **one** style needs far less than that. The VersaTiles `colorful` style reads `name` and no `name_*` at all, so every translation in a Shortbread tileset can go; several layers are drawn as plain geometry and need no properties whatsoever.
+A tileset carries every layer, property and feature any style might ask for. A map that ships one style, or a few, needs far less than that. The VersaTiles `colorful` style reads `name` and no `name_*` at all, so every translation in a Shortbread tileset can go; several layers are drawn as plain geometry and need no properties whatsoever.
 
 `reduce` reads a MapLibre style, works out what it actually draws, and renders a VPL pipeline that keeps only that.
 
@@ -513,11 +513,21 @@ versatiles reduce --style colorful.json tiles.versatiles reduced.versatiles
 
 | Option          | Description                                                                                     | Example                          |
 | --------------- | ----------------------------------------------------------------------------------------------- | -------------------------------- |
-| `--style`, `-s` | MapLibre style JSON to reduce the tileset to (required)                                         | `-s colorful.json`               |
+| `--style`, `-s` | MapLibre style JSON to reduce the tileset to (required). Repeatable                             | `-s colorful.json`               |
 | `--source`      | ID of the style source the tileset is; required if the style draws several tilesets. Repeatable | `--source versatiles-shortbread` |
 | `--print`       | Print the rendered VPL pipeline and exit, touching no tiles                                     | `--print`                        |
 
 Only the style layers drawing the tileset count. A style that draws one vector tileset needs nothing more; style sources with the same `url` or `tiles` are one tileset, even under different IDs. A style that draws several, say a basemap and an overlay, is refused until `--source` names the one the tileset is, and so is a style that draws none of the tileset's layers: both would otherwise strip the tileset of what the map shows. Hidden style layers (`"visibility": "none"`) count for nothing; a map that shows one at runtime needs a style with it visible for the reduction.
+
+**Several styles:**
+
+A server that offers several themes or languages needs tiles that work for all of them. Repeat `--style`, and the result keeps everything that at least one of the styles draws:
+
+```sh
+versatiles reduce -s colorful.de.json -s colorful.fr.json -s gray.de.json tiles.versatiles reduced.versatiles
+```
+
+If the styles call the tileset's source by different IDs, repeat `--source` with all of them.
 
 **Seeing the pipeline before running it:**
 

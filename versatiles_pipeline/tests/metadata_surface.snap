@@ -258,7 +258,7 @@ vector_overzoom.level_max: Option<ZoomLevel> | optional | bounds=[0,30] int
 vector_overzoom.buffer: Option<u32> | optional | default=80 | bounds=[0,4294967295] int
 
 vector_reduce_to_style [transform]
-vector_reduce_to_style.style: FileLocation | required | accepts=suggested[json]
+vector_reduce_to_style.style: FileLocations | required | accepts=suggested[json]
 vector_reduce_to_style.source: Option<Vec<String>> | optional
 
 vector_rename_layer [transform]

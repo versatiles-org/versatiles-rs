@@ -83,6 +83,7 @@ const PATH_TYPES: &[(&str, PathKind)] = &[
 	("Option<FilePath>", PathKind::Undeclared),
 	("FileLocation", PathKind::Undeclared),
 	("Option<FileLocation>", PathKind::Undeclared),
+	("FileLocations", PathKind::Undeclared),
 	("ContainerLocation", PathKind::Undeclared),
 	("Option<ContainerLocation>", PathKind::Undeclared),
 	("GeoDataLocation", PathKind::Stated("GeoDataLocation")),
@@ -509,6 +510,19 @@ const TYPE_MAPPINGS: &[TypeMapping] = &[
 		is_enum: false,
 		has_bounds: false,
 		parsed_from: ParsedFrom::Str,
+	},
+	// One or several files. A type of its own rather than a `Vec`, so that `check`
+	// refuses a value that is no location, as it does for `FileLocation`.
+	TypeMapping {
+		pattern: "FileLocations",
+		display_name: "path or URL | [path or URL,...]",
+		method_name: "property_parsed_required",
+		is_required: true,
+		generic_param: Some("FileLocations"),
+		generic_param2: None,
+		is_enum: false,
+		has_bounds: false,
+		parsed_from: ParsedFrom::Values,
 	},
 	TypeMapping {
 		pattern: "HttpUrl",

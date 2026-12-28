@@ -1,6 +1,6 @@
-//! `versatiles reduce` — strip a tileset down to what one style draws.
+//! `versatiles reduce` — strip a tileset down to what one or several styles draw.
 //!
-//! Takes a MapLibre style, renders the VPL pipeline that reduces a tileset to it, and either prints
+//! Takes MapLibre styles, renders the VPL pipeline that reduces a tileset to them, and either prints
 //! that pipeline or runs it.
 //!
 //! The work itself belongs to the `vector_reduce_to_style` operation, not here: reading the style
@@ -37,11 +37,12 @@ pub struct Subcommand {
 	output_file: Option<String>,
 
 	/// MapLibre style JSON file the tileset should be reduced to.
-	#[arg(long, short = 's', value_name = "file", verbatim_doc_comment)]
-	style: PathBuf,
+	/// Can be repeated, to keep everything that at least one of the styles draws.
+	#[arg(long, short = 's', value_name = "file", required = true, verbatim_doc_comment)]
+	style: Vec<PathBuf>,
 
 	/// ID of the style's source that the input tileset is, e.g. "versatiles-shortbread".
-	/// Required when the style draws more than one vector tileset. Can be repeated.
+	/// Required when a style draws more than one vector tileset. Can be repeated.
 	#[arg(long, value_name = "id", verbatim_doc_comment)]
 	source: Vec<String>,
 
@@ -105,12 +106,18 @@ pub async fn run(arguments: &Subcommand, runtime: &TilesRuntime) -> Result<()> {
 /// and it is why a style that does not parse is reported by the run rather than by the print.
 #[context("Failed to build the reduction pipeline")]
 fn build_pipeline(arguments: &Subcommand) -> Result<VPLPipeline> {
-	let style = arguments
+	let styles = arguments
 		.style
-		.to_str()
-		.ok_or_else(|| anyhow::anyhow!("the style path is not valid UTF-8: {:?}", arguments.style))?;
+		.iter()
+		.map(|style| {
+			style
+				.to_str()
+				.map(ToString::to_string)
+				.ok_or_else(|| anyhow::anyhow!("the style path is not valid UTF-8: {}", style.display()))
+		})
+		.collect::<Result<_>>()?;
 
-	let mut reduce = vec![("style", vec![style.to_string()])];
+	let mut reduce = vec![("style", styles)];
 	if !arguments.source.is_empty() {
 		reduce.push(("source", arguments.source.clone()));
 	}
@@ -154,7 +161,7 @@ mod tests {
 		let arguments = Subcommand {
 			input_file: input.to_string(),
 			output_file: None,
-			style: PathBuf::from(style),
+			style: vec![PathBuf::from(style)],
 			source: source.iter().map(ToString::to_string).collect(),
 			print: true,
 		};
@@ -196,6 +203,17 @@ mod tests {
 		let two = pipeline_with_source("in.versatiles", &style, &["map", "labels"]);
 		assert!(two.contains("source=[map, labels]"), "got: {two}");
 		assert!(versatiles_pipeline::vpl::parse_vpl(&two).is_ok(), "got: {two}");
+	}
+
+	#[test]
+	fn several_styles_become_a_list() {
+		use clap::Parser;
+		let cli = crate::Cli::try_parse_from(["versatiles", "reduce", "-s", "a.json", "-s", "b.json", "in.versatiles"]);
+		let crate::Commands::Reduce(arguments) = cli.unwrap().command else {
+			panic!("not a reduce command");
+		};
+		let text = build_pipeline(&arguments).unwrap().to_string();
+		assert!(text.contains("style=[a.json, b.json]"), "got: {text}");
 	}
 
 	#[test]

@@ -131,7 +131,7 @@ fn rust_type_to_ts(field: &VPLFieldMeta) -> String {
 		// takes one value or several (`filter=ocean` as well as
 		// `filter=["a","b"]`), so the single string is part of the type rather
 		// than a shorthand a consumer has to wrap.
-		"Vec<String>" | "Option<Vec<String>>" => "string | string[]",
+		"Vec<String>" | "Option<Vec<String>>" | "FileLocations" => "string | string[]",
 
 		"[f64;3]" | "Option<[f64;3]>" | "[u8;3]" | "Option<[u8;3]>" | "Option<GeoCenter>" => "[number, number, number]",
 		"Vec<VPLPipeline>" => "VPL[]",
