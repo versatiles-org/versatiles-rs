@@ -55,21 +55,14 @@ use crate::{
 const PNG_EFFORT: u8 = 60;
 
 #[derive(versatiles_derive::VPLDecode, Clone, Debug)]
-/// Generates elevation or satellite-like tiles of an invented, Earth-sized planet.
+/// Generates satellite-like or elevation tiles of an invented, Earth-sized planet.
 ///
 /// The planet has continents, a sea floor, mountain ranges and hills, computed
 /// from fractal noise when a tile is requested. It needs no data and covers the
 /// whole world at every zoom level. The same `seed` always gives the same planet
 /// within a version of VersaTiles; a new version may change it.
 ///
-/// By default, the tiles contain heights, for terrain or for the `dem_*`
-/// operations:
-///
-/// ```vpl
-/// from_planet seed=60 | dem_hillshade ramp=default
-/// ```
-///
-/// With `output=rgb`, they show the same planet from above, sunlit from the
+/// By default, the tiles show the planet from above, sunlit from the
 /// north-west. Its colours follow from a climate: it is colder towards the poles
 /// and higher up, wet at the equator, dry around 30°, inside of continents and
 /// behind mountains. Temperature and moisture decide what grows, from tundra and
@@ -78,7 +71,14 @@ const PNG_EFFORT: u8 = 60;
 /// hard and faces the wind, and beaches where it is soft or sheltered.
 ///
 /// ```vpl
-/// from_planet seed=60 output=rgb
+/// from_planet seed=60
+/// ```
+///
+/// With `output=dem`, they contain the heights of the same planet, for terrain or
+/// for the `dem_*` operations:
+///
+/// ```vpl
+/// from_planet seed=60 output=dem | dem_hillshade ramp=default
 /// ```
 ///
 /// Every zoom level can be generated, so set the highest one when converting to
@@ -87,7 +87,7 @@ const PNG_EFFORT: u8 = 60;
 /// Set `rivers=true` to add rivers and lakes, with their valleys, to both outputs:
 ///
 /// ```vpl
-/// from_planet seed=60 output=rgb rivers=true
+/// from_planet seed=60 rivers=true
 /// ```
 ///
 /// A river depends on all the land upstream, so the water of the whole planet is
@@ -103,14 +103,14 @@ const PNG_EFFORT: u8 = 60;
 /// differ a little.
 ///
 /// ```vpl
-/// from_planet output=rgb fast=true
+/// from_planet fast=true
 /// ```
 struct Args {
 	/// Number that selects the planet. Defaults to `60`.
 	#[vpl(default = "60")]
 	seed: Option<u32>,
-	/// What the tiles show, heights or colours. Defaults to `dem`.
-	#[vpl(default = "dem")]
+	/// What the tiles show, colours or heights. Defaults to `rgb`.
+	#[vpl(default = "rgb")]
 	output: Option<PlanetOutput>,
 	/// How elevation is packed into the RGB channels, for `output=dem`. Defaults to `mapbox`.
 	#[vpl(default = "mapbox")]
@@ -418,7 +418,7 @@ struct Operation {
 impl Operation {
 	async fn from_vpl_node(vpl_node: &VPLNode) -> Result<Self> {
 		let args = Args::from_vpl_node(vpl_node)?;
-		let (style, tile_schema) = match args.output.unwrap_or(PlanetOutput::Dem) {
+		let (style, tile_schema) = match args.output.unwrap_or(PlanetOutput::Rgb) {
 			PlanetOutput::Dem => {
 				let encoding = args.encoding.unwrap_or(DemEncoding::Mapbox);
 				(Style::Heights(encoding), to_tile_schema(encoding))
@@ -426,7 +426,7 @@ impl Operation {
 			PlanetOutput::Rgb => {
 				ensure!(
 					args.encoding.is_none(),
-					"'encoding' is for heights and has no meaning with 'output=rgb'; remove one of them"
+					"'encoding' is for heights, but the output is 'rgb', the default; add 'output=dem' or remove 'encoding'"
 				);
 				(Style::Colors, TileSchema::RasterRGB)
 			}
@@ -800,12 +800,13 @@ mod tests {
 		let tile = op.tile(&TileCoord::new(3, 1, 2)?).await?.unwrap();
 		assert_eq!(tile.format_quality(), None);
 
-		let error = factory
-			.operation_from_vpl("from_planet output=rgb encoding=mapbox")
-			.await
-			.err()
-			.unwrap();
-		assert!(format!("{error:?}").contains("has no meaning with 'output=rgb'"));
+		for vpl in ["from_planet output=rgb encoding=mapbox", "from_planet encoding=mapbox"] {
+			let error = factory.operation_from_vpl(vpl).await.err().unwrap();
+			assert!(
+				format!("{error:?}").contains("add 'output=dem' or remove 'encoding'"),
+				"{vpl}"
+			);
+		}
 		Ok(())
 	}
 
@@ -921,14 +922,15 @@ mod tests {
 	async fn builds_from_vpl() -> Result<()> {
 		let factory = PipelineFactory::new_dummy();
 		for (vpl, size, schema) in [
-			("from_planet", 512, TileSchema::RasterDEMMapbox),
+			("from_planet output=dem", 512, TileSchema::RasterDEMMapbox),
 			(
-				"from_planet seed=42 encoding=terrarium tile_size=256",
+				"from_planet seed=42 output=dem encoding=terrarium tile_size=256",
 				256,
 				TileSchema::RasterDEMTerrarium,
 			),
-			("from_planet fast=true", 512, TileSchema::RasterDEMMapbox),
+			("from_planet output=dem fast=true", 512, TileSchema::RasterDEMMapbox),
 			("from_planet output=rgb fast=true", 512, TileSchema::RasterRGB),
+			("from_planet fast=true", 512, TileSchema::RasterRGB),
 		] {
 			let op = factory.operation_from_vpl(vpl).await?;
 			let is_dem = schema != TileSchema::RasterRGB;

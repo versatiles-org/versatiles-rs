@@ -403,20 +403,20 @@ The sources to merge, all of which must provide vector tiles.
 
 ## from_planet
 
-Generates elevation or satellite-like tiles of an invented, Earth-sized planet.
+Generates satellite-like or elevation tiles of an invented, Earth-sized planet.
 
 The planet has continents, a sea floor, mountain ranges and hills, computed from fractal noise when a tile is requested. It needs no data and covers the whole world at every zoom level. The same `seed` always gives the same planet within a version of VersaTiles; a new version may change it.
 
-By default, the tiles contain heights, for terrain or for the `dem_*` operations:
+By default, the tiles show the planet from above, sunlit from the north-west. Its colours follow from a climate: it is colder towards the poles and higher up, wet at the equator, dry around 30°, inside of continents and behind mountains. Temperature and moisture decide what grows, from tundra and taiga over savanna and dunes to rainforest. Where it is steep or bare, the rock shows, such as red sandstone or dark basalt. Coasts are cliffs where the rock is hard and faces the wind, and beaches where it is soft or sheltered.
 
 ```vpl
-from_planet seed=60 | dem_hillshade ramp=default
+from_planet seed=60
 ```
 
-With `output=rgb`, they show the same planet from above, sunlit from the north-west. Its colours follow from a climate: it is colder towards the poles and higher up, wet at the equator, dry around 30°, inside of continents and behind mountains. Temperature and moisture decide what grows, from tundra and taiga over savanna and dunes to rainforest. Where it is steep or bare, the rock shows, such as red sandstone or dark basalt. Coasts are cliffs where the rock is hard and faces the wind, and beaches where it is soft or sheltered.
+With `output=dem`, they contain the heights of the same planet, for terrain or for the `dem_*` operations:
 
 ```vpl
-from_planet seed=60 output=rgb
+from_planet seed=60 output=dem | dem_hillshade ramp=default
 ```
 
 Every zoom level can be generated, so set the highest one when converting to a file, for example with `filter level_max=6`.
@@ -424,7 +424,7 @@ Every zoom level can be generated, so set the highest one when converting to a f
 Set `rivers=true` to add rivers and lakes, with their valleys, to both outputs:
 
 ```vpl
-from_planet seed=60 output=rgb rivers=true
+from_planet seed=60 rivers=true
 ```
 
 A river depends on all the land upstream, so the water of the whole planet is computed once at startup. That takes about 35 seconds of processor time, spread over all cores, and up to 400 MB of memory for each `seed`. Operations with the same `seed` share the result.
@@ -434,13 +434,13 @@ Set it for all outputs of a planet or for none, or the heights will not match th
 To test a server or a frontend, `fast=true` draws a sketch of the same planet several times as fast. It has fewer details and no single trees, and its heights differ a little.
 
 ```vpl
-from_planet output=rgb fast=true
+from_planet fast=true
 ```
 
 ### Parameters
 
 - _`seed`: u32 (optional)_ - Number that selects the planet. Defaults to `60`.
-- _`output`: PlanetOutput (optional)_ - Values: `dem`, `rgb`. What the tiles show, heights or colours. Defaults to `dem`.
+- _`output`: PlanetOutput (optional)_ - Values: `dem`, `rgb`. What the tiles show, colours or heights. Defaults to `rgb`.
 - _`encoding`: DemEncoding (optional)_ - Values: `mapbox`, `terrarium`. How elevation is packed into the RGB channels, for `output=dem`. Defaults to `mapbox`.
 - _`tile_size`: TileSize (optional)_ - Values: `256`, `512`. Tile size in pixels. Defaults to `512`.
 - _`rivers`: bool (optional)_ - Adds rivers and lakes, which costs time at startup and memory. Defaults to `false`.

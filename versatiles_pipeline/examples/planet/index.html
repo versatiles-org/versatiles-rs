@@ -5,7 +5,7 @@
 
 	versatiles serve \
 		-s '[/planet]versatiles_pipeline/examples/planet' -s frontend-dev.br.tar.gz \
-		'[planet-60,vpl](from_planet seed=60 output=rgb)' '[planet-60-dem,vpl](from_planet seed=60)'
+		'[planet-60,vpl](from_planet seed=60)' '[planet-60-dem,vpl](from_planet seed=60 output=dem)'
 
 	Add `rivers=true` to all of them for rivers and lakes. Then open http://localhost:8080/planet/
 -->
@@ -263,7 +263,7 @@
 			const COLOR_MAX_ZOOM = 19;
 			const TILE_SIZE = 512;
 
-			// Colours of the sea by depth, as `from_planet output=rgb` draws it.
+			// Colours of the sea by depth, as `from_planet` draws it.
 			const SEA = [
 				[6000, '#0a2145'],
 				[2000, '#10305a'],
@@ -540,8 +540,8 @@
 					'versatiles serve \\',
 					"  -s '[/planet]versatiles_pipeline/examples/planet' \\",
 					'  -s frontend-dev.br.tar.gz \\',
-					"  '[planet-60,vpl](from_planet seed=60 output=rgb)' \\",
-					"  '[planet-60-dem,vpl](from_planet seed=60)'",
+					"  '[planet-60,vpl](from_planet seed=60)' \\",
+					"  '[planet-60-dem,vpl](from_planet seed=60 output=dem)'",
 				].join('\n');
 				notice.append(text, command);
 				notice.hidden = false;
