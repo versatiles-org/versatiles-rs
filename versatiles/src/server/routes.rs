@@ -297,17 +297,21 @@ mod tests {
 
 	/// The longest path `http::Uri` accepts, in one-byte segments: about a
 	/// second while the lookup was quadratic (#287), in debug and release
-	/// builds alike, and 1.5 ms now. The bound is far from both.
+	/// builds alike, and 1.5 ms now. The bound is far from both. The fastest of
+	/// a few requests counts, since a busy machine can pause any single one.
 	#[tokio::test]
 	async fn longest_path_is_answered_quickly() {
 		let app = app_with_sources(&["cheese"]);
 		let path = format!("/tiles/{}", "a/".repeat((65_534 - "/tiles/".len()) / 2));
 
-		let start = std::time::Instant::now();
-		let (status, _) = get_body_text(app, &path).await;
-		let elapsed = start.elapsed();
+		let mut fastest = std::time::Duration::MAX;
+		for _ in 0..5 {
+			let start = std::time::Instant::now();
+			let (status, _) = get_body_text(app.clone(), &path).await;
+			fastest = fastest.min(start.elapsed());
+			assert_eq!(status, StatusCode::NOT_FOUND);
+		}
 
-		assert_eq!(status, StatusCode::NOT_FOUND);
-		assert!(elapsed < std::time::Duration::from_millis(100), "took {elapsed:?}");
+		assert!(fastest < std::time::Duration::from_millis(100), "took {fastest:?}");
 	}
 }
