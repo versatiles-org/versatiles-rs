@@ -711,7 +711,8 @@ release binaries don't have this feature, because it adds a JavaScript engine.
 ```sh
 versatiles serve --styles-base-url https://maps.example.org \
   -s frontend.br.tar "[osm-vector]osm.versatiles"
-# e.g. /styles/colorful.de.json, and the list at /styles/index.json
+# e.g. /assets/styles/colorful/style.json, the same in German as de.json,
+# and the list at /assets/styles/index.json
 ```
 
 [CONFIG.md](versatiles/CONFIG.md#styles) describes how to choose the styles.

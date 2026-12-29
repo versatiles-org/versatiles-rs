@@ -41,11 +41,16 @@ styles:
 
 This is enough for:
 
-- `/styles/{theme}.{language}.json`, such as `/styles/colorful.de.json`, from the tile source `osm-vector`
-- `/styles/satellite.{language}.json`, from the tile sources `satellite-raster` and `osm-vector`
-- `/styles/index.json`, the list of styles with their themes and languages (not with `disable_api`)
+| URL                                        | Style                                       | Tile sources                     |
+| ------------------------------------------ | ------------------------------------------- | -------------------------------- |
+| `/assets/styles/{theme}/style.json`        | a theme, such as `colorful`, in local names | `osm-vector`                     |
+| `/assets/styles/{theme}/{language}.json`   | the same in one language, such as `de`      | `osm-vector`                     |
+| `/assets/styles/satellite/style.json`      | satellite images with labels in local names | `satellite-raster`, `osm-vector` |
+| `/assets/styles/satellite/{language}.json` | the same in one language                    | `satellite-raster`, `osm-vector` |
+| `/assets/styles/satellite/nooverlay.json`  | only the satellite images                   | `satellite-raster`               |
+| `/assets/styles/index.json`                | the list of styles (not with `disable_api`) |                                  |
 
-`local` is the language for local names. The languages are those in the tiles, and only their exact codes work: an app picks one from the list. The query of a URL is ignored.
+These are the URLs of the [frontend specification](https://docs.versatiles.org/compendium/specification_frontend.html), which also describes the list. The languages are those in the tiles, and only their exact codes work: an app picks one from the list. The query of a URL is ignored.
 
 `list` replaces these styles with your own:
 
@@ -56,14 +61,17 @@ styles:
     - name: print
       builder: osm
       options: { theme: gray, text: { language: de } }
-    - name: "{theme}.{language}"
+    - name: "{theme}/{language}"
       builder: osm
       languages: [local, en, de]
 ```
 
-- `name` is the URL, `/styles/{name}.json`. Without placeholders it is exactly one style. An entry can't set in `options` what a placeholder sets.
+- `name` decides the URL. `print` is the style `/assets/styles/print/style.json`, and `print/dark` is the file `dark.json` in the same folder. `{theme}/{language}` has a `style.json` for every theme and a file for each of its languages. An entry can't set in `options` what a placeholder sets.
+- `languages` limits `{language}`. `local` stands for local names and is the `style.json`. Without it, that is the first language.
 - `options` are passed to the builder `osm` or `satellite` unchanged. A mistake there is found when the style is first requested: the answer is 500, and the reason is in the log.
 - Tile sources are found by the names `osm-vector`, `satellite-raster`, `landcover-vector`, `contour-vector`, `bathymetry-vector` and `elevation-raster`. An alias is enough. For another name, set `options: { urls: { osm: /tiles/NAME/tiles.json } }`. A style whose main tiles are missing isn't offered, and the log says why.
 - Fonts and icons come from `/assets/glyphs/` and `/assets/sprites/`, which a bundle of [versatiles-frontend](https://github.com/versatiles-org/versatiles-frontend) has. Add one as a static source.
 
-Styles are built when they are requested, not at the start, and kept in a cache of at most 16 MB. Other files below `/styles/` still come from the static sources, but a style wins over a file with the same name.
+Styles are built when they are requested, not at the start, and kept in a cache of at most 16 MB. Other files below `/assets/styles/` still come from the static sources, but a style wins over a file with the same path, and so does the list: it has only the styles that the server builds. If it builds none, a static `index.json` is served.
+
+Every style is also available as `/styles/{name}.json`, as in version 5.21, where `{language}` can be `local`: `/styles/colorful.de.json` is `/assets/styles/colorful/de.json`. `/styles/index.json` lists the entries with these URLs.

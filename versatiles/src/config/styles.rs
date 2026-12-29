@@ -5,10 +5,10 @@
 //! styles:
 //!   base_url: https://maps.example.org
 //!   list:
-//!     - name: "{theme}.{language}"
+//!     - name: "{theme}/{language}"
 //!       builder: osm
 //!       options: { layers: { pois: { minZoom: 14 } } }
-//!     - name: "satellite.{language}"
+//!     - name: "satellite/{language}"
 //!       builder: satellite
 //! ```
 //!
@@ -38,7 +38,7 @@ pub struct StylesConfig {
 
 /// An entry of `styles.list`: one style, or one per theme and language.
 ///
-/// - `name` — The style's URL, `/styles/{name}.json`, with the placeholders
+/// - `name` — The style's URL below `/assets/styles/`, with the placeholders
 ///   `{theme}` and `{language}` for what the client chooses.
 /// - `builder` — Which builder of `@versatiles/style` makes it.
 /// - `options` — The builder's options, passed on unchanged.
@@ -46,7 +46,9 @@ pub struct StylesConfig {
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct StyleConfig {
-	/// The style's URL, `/styles/{name}.json`, with optional placeholders.
+	/// The style's URL, with optional placeholders: `print` is
+	/// `/assets/styles/print/style.json`, and `{theme}/{language}` is
+	/// `/assets/styles/{theme}/{language}.json`.
 	pub name: String,
 
 	/// The builder of `@versatiles/style` that makes the style.
@@ -92,17 +94,23 @@ impl fmt::Display for StyleBuilder {
 
 impl StylesConfig {
 	/// The styles offered without a `list`: every theme and the satellite map,
-	/// each in every language.
+	/// each in every language, and the satellite images alone.
 	#[must_use]
 	pub fn default_list() -> Vec<StyleConfig> {
+		let only_images = serde_yaml_ng::Mapping::from_iter([("osmOverlay".into(), false.into())]);
 		[
-			("{theme}.{language}", StyleBuilder::Osm),
-			("satellite.{language}", StyleBuilder::Satellite),
+			("{theme}.{language}", StyleBuilder::Osm, serde_yaml_ng::Mapping::new()),
+			(
+				"satellite.{language}",
+				StyleBuilder::Satellite,
+				serde_yaml_ng::Mapping::new(),
+			),
+			("satellite/nooverlay", StyleBuilder::Satellite, only_images),
 		]
-		.map(|(name, builder)| StyleConfig {
+		.map(|(name, builder, options)| StyleConfig {
 			name: name.to_owned(),
 			builder,
-			options: serde_yaml_ng::Mapping::new(),
+			options,
 			themes: None,
 			languages: None,
 		})

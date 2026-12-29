@@ -105,9 +105,10 @@ pub struct Subcommand {
 
 	/// Public URL of this server, e.g. "https://maps.example.org"
 	///
-	/// Offers MapLibre styles with absolute URLs at /styles/, built on request:
-	/// "/styles/{theme}.{language}.json" and "/styles/satellite.{language}.json",
-	/// listed in /styles/index.json. "local" is the language for local names.
+	/// Offers MapLibre styles with absolute URLs, built on request:
+	/// "/assets/styles/{theme}/style.json" and "/assets/styles/satellite/style.json",
+	/// with a file such as "de.json" for every language in the tiles. They are
+	/// listed in "/assets/styles/index.json".
 	/// The tile sources have to be named like ours: "osm-vector",
 	/// "satellite-raster". To choose the styles, use `styles` in the config
 	/// file; this option then replaces its `base_url`.

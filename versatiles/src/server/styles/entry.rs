@@ -12,6 +12,9 @@ use crate::config::{StyleBuilder, StyleConfig};
 /// The language that stands for each feature's own name, in the library too.
 const LOCAL: &str = "local";
 
+/// The file that every style has in its folder.
+pub const STYLE: &str = "style";
+
 /// The public URL of the server.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BaseUrl {
@@ -98,6 +101,46 @@ enum Part {
 	Text(String),
 	Theme,
 	Language,
+	/// The file of a language in the folder of a style: `style` for the main
+	/// language, and the code for every other one.
+	LanguageFile,
+}
+
+impl Part {
+	fn as_str(&self) -> &str {
+		match self {
+			Part::Text(text) => text,
+			Part::Theme => "{theme}",
+			Part::Language | Part::LanguageFile => "{language}",
+		}
+	}
+}
+
+/// Where a style is requested.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+	/// `/assets/styles/{id}/{file}.json`, as our frontend specification has it.
+	Folder,
+	/// `/styles/{name}.json`, the only one in 5.21.
+	Name,
+}
+
+impl Place {
+	pub fn prefix(self) -> &'static str {
+		match self {
+			Place::Folder => "/assets/styles/",
+			Place::Name => "/styles/",
+		}
+	}
+}
+
+/// What an entry adds to the folder of a style.
+pub struct Folder {
+	pub id: String,
+	/// Whether it has the `style.json`, which every listed style needs.
+	pub has_style: bool,
+	pub languages: Vec<String>,
+	pub variant: Option<String>,
 }
 
 /// A checked entry of `styles.list`.
@@ -105,7 +148,10 @@ enum Part {
 pub struct Entry {
 	pub name: String,
 	pub builder: StyleBuilder,
+	/// The name, split up.
 	parts: Vec<Part>,
+	/// The same style as `{id}/{file}`.
+	folder_parts: Vec<Part>,
 	options: Map<String, Value>,
 	/// What `{theme}` may stand for. Empty without that placeholder.
 	pub themes: Vec<String>,
@@ -174,6 +220,7 @@ impl Entry {
 		Ok(Entry {
 			name: config.name.clone(),
 			builder: config.builder,
+			folder_parts: folder_parts(&parts),
 			parts,
 			options,
 			themes,
@@ -210,16 +257,30 @@ impl Entry {
 
 	/// Whether `name` could be one of this entry's styles, before looking at
 	/// the tiles. Cheap, so that it can turn away what is not a style at all.
-	pub fn could_match(&self, name: &str) -> bool {
-		let Some(Part::Text(text)) = self.parts.first() else {
+	pub fn could_match(&self, place: Place, name: &str) -> bool {
+		let Some(Part::Text(text)) = self.parts(place).first() else {
 			return true;
 		};
 		name.starts_with(text)
 	}
 
 	/// What `name` chooses, if it is one of this entry's styles.
-	pub fn matches(&self, name: &str, languages: &[String]) -> Option<Choice> {
-		self.match_parts(&self.parts, name, languages)
+	pub fn matches(&self, place: Place, name: &str, languages: &[String]) -> Option<Choice> {
+		self.match_parts(self.parts(place), name, languages)
+	}
+
+	fn parts(&self, place: Place) -> &[Part] {
+		match place {
+			Place::Folder => &self.folder_parts,
+			Place::Name => &self.parts,
+		}
+	}
+
+	/// The entry's URL, with its placeholders. The main language has the file
+	/// `style.json` instead of `{language}.json`.
+	pub fn path(&self, place: Place) -> String {
+		let name: String = self.parts(place).iter().map(Part::as_str).collect();
+		format!("{}{name}.json", place.prefix())
 	}
 
 	fn match_parts(&self, parts: &[Part], name: &str, languages: &[String]) -> Option<Choice> {
@@ -240,7 +301,63 @@ impl Entry {
 			Part::Text(text) => self.match_parts(others, name.strip_prefix(text.as_str())?, languages),
 			Part::Theme => try_all(&self.themes, |choice, value| choice.theme = Some(value)),
 			Part::Language => try_all(languages, |choice, value| choice.language = Some(value)),
+			// Always the last part.
+			Part::LanguageFile => {
+				let language = if name == STYLE {
+					main_language(languages)?
+				} else {
+					languages
+						.iter()
+						.find(|language| *language == name && *language != LOCAL)?
+				};
+				Some(Choice {
+					theme: None,
+					language: Some(language.clone()),
+				})
+			}
 		}
+	}
+
+	/// What the entry has below `/assets/styles/`.
+	pub fn folders(&self, languages: &[String]) -> Vec<Folder> {
+		let (parts, per_language) = match self.folder_parts.split_last() {
+			Some((Part::LanguageFile, parts)) => (parts, true),
+			_ => (self.folder_parts.as_slice(), false),
+		};
+		let mut paths = vec![String::new()];
+		for part in parts {
+			let values: Vec<&str> = match part {
+				Part::Text(text) => vec![text],
+				Part::Theme => self.themes.iter().map(String::as_str).collect(),
+				Part::Language | Part::LanguageFile => languages.iter().map(String::as_str).collect(),
+			};
+			paths = paths
+				.iter()
+				.flat_map(|path| values.iter().map(move |value| format!("{path}{value}")))
+				.collect();
+		}
+		paths
+			.iter()
+			.filter_map(|path| path.rsplit_once('/'))
+			.map(|(id, file)| Folder {
+				id: id.to_owned(),
+				has_style: if per_language {
+					!languages.is_empty()
+				} else {
+					file == STYLE
+				},
+				languages: if per_language {
+					languages
+						.iter()
+						.filter(|language| *language != LOCAL)
+						.cloned()
+						.collect()
+				} else {
+					Vec::new()
+				},
+				variant: (!per_language && file != STYLE).then(|| file.to_owned()),
+			})
+			.collect()
 	}
 
 	/// Finds the entry's tiles on the server. `tile_json` gives the TileJSON of
@@ -395,6 +512,37 @@ fn source_name<'a>(url: &'a str, base: &BaseUrl) -> Option<&'a str> {
 		.strip_suffix("/tiles.json")
 }
 
+/// The language of `style.json`: local names, or else the first one.
+fn main_language(languages: &[String]) -> Option<&String> {
+	languages
+		.iter()
+		.find(|language| *language == LOCAL)
+		.or(languages.first())
+}
+
+/// Turns a name into `{id}/{file}`.
+///
+/// - `print` is the style `print/style`.
+/// - `satellite/nooverlay` already is a file in a folder.
+/// - `{theme}.{language}` and `{theme}/{language}` have a file per language.
+fn folder_parts(name: &[Part]) -> Vec<Part> {
+	let mut parts = name.to_vec();
+	if let [before @ .., Part::Text(text), Part::Language] = name
+		&& let Some(id) = text.strip_suffix(['.', '/', '-', '_'])
+		&& !(id.is_empty() && before.is_empty())
+	{
+		parts = before.to_vec();
+		parts.push(Part::Text(format!("{id}/")));
+		parts.push(Part::LanguageFile);
+	} else if !name
+		.iter()
+		.any(|part| matches!(part, Part::Text(text) if text.contains('/')))
+	{
+		parts.push(Part::Text(format!("/{STYLE}")));
+	}
+	parts
+}
+
 /// Splits a name into text and placeholders.
 fn parse_name(name: &str) -> Result<Vec<Part>> {
 	let mut parts: Vec<Part> = Vec::new();
@@ -521,7 +669,7 @@ mod tests {
 		let languages = tiles(&entry, &base(), &["osm-vector"]).languages;
 		assert_eq!(languages, ["local", "de", "zh-Hant"]);
 		let choice = entry
-			.matches(name, &languages)
+			.matches(Place::Name, name, &languages)
 			.map(|c| (c.theme.unwrap(), c.language.unwrap()));
 		assert_eq!(choice, expected.map(|(t, l)| (t.to_owned(), l.to_owned())));
 	}
@@ -530,12 +678,12 @@ mod tests {
 	fn names_can_have_folders_and_no_placeholders() {
 		let languages = ["de".to_owned()];
 		let folder = entry("{ name: 'v1/{language}/{theme}-map', builder: osm }");
-		let choice = folder.matches("v1/de/gray-dark-map", &languages).unwrap();
+		let choice = folder.matches(Place::Name, "v1/de/gray-dark-map", &languages).unwrap();
 		assert_eq!(choice.theme.as_deref(), Some("gray-dark"));
 
 		let fixed = entry("{ name: print, builder: osm }");
-		assert_eq!(fixed.matches("print", &[]), Some(Choice::default()));
-		assert_eq!(fixed.matches("print2", &[]), None);
+		assert_eq!(fixed.matches(Place::Name, "print", &[]), Some(Choice::default()));
+		assert_eq!(fixed.matches(Place::Name, "print2", &[]), None);
 	}
 
 	#[rstest]
@@ -579,8 +727,8 @@ mod tests {
 		let entry = entry("{ name: '{theme}.{language}', builder: osm, themes: [gray], languages: [de, fr] }");
 		let languages = tiles(&entry, &base(), &["osm-vector"]).languages;
 		assert_eq!(languages, ["de"], "fr is not in the tiles, local not in the list");
-		assert!(entry.matches("gray.de", &languages).is_some());
-		assert!(entry.matches("colorful.de", &languages).is_none());
+		assert!(entry.matches(Place::Name, "gray.de", &languages).is_some());
+		assert!(entry.matches(Place::Name, "colorful.de", &languages).is_none());
 	}
 
 	#[test]

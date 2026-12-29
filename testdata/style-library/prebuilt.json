@@ -1,0 +1,278 @@
+{
+	"index": [
+		{
+			"id": "colorful",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel"
+			]
+		},
+		{
+			"id": "colorful-terrain",
+			"languages": [
+				"de",
+				"en"
+			]
+		},
+		{
+			"id": "colorful-dark",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel"
+			]
+		},
+		{
+			"id": "colorful-dark-terrain",
+			"languages": [
+				"de",
+				"en"
+			]
+		},
+		{
+			"id": "natural",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel"
+			]
+		},
+		{
+			"id": "natural-terrain",
+			"languages": [
+				"de",
+				"en"
+			]
+		},
+		{
+			"id": "natural-dark",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel"
+			]
+		},
+		{
+			"id": "natural-dark-terrain",
+			"languages": [
+				"de",
+				"en"
+			]
+		},
+		{
+			"id": "muted",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel"
+			]
+		},
+		{
+			"id": "muted-terrain",
+			"languages": [
+				"de",
+				"en"
+			]
+		},
+		{
+			"id": "muted-dark",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel"
+			]
+		},
+		{
+			"id": "muted-dark-terrain",
+			"languages": [
+				"de",
+				"en"
+			]
+		},
+		{
+			"id": "gray",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel"
+			]
+		},
+		{
+			"id": "gray-terrain",
+			"languages": [
+				"de",
+				"en"
+			]
+		},
+		{
+			"id": "gray-dark",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel"
+			]
+		},
+		{
+			"id": "gray-dark-terrain",
+			"languages": [
+				"de",
+				"en"
+			]
+		},
+		{
+			"id": "toner",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel"
+			]
+		},
+		{
+			"id": "toner-terrain",
+			"languages": [
+				"de",
+				"en"
+			]
+		},
+		{
+			"id": "toner-dark",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel"
+			]
+		},
+		{
+			"id": "toner-dark-terrain",
+			"languages": [
+				"de",
+				"en"
+			]
+		},
+		{
+			"id": "satellite",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel",
+				"nooverlay"
+			]
+		},
+		{
+			"id": "terrain",
+			"languages": [
+				"de",
+				"en"
+			],
+			"variants": [
+				"nolabel",
+				"nooverlay"
+			]
+		}
+	],
+	"styles": {
+		"colorful/style": "a76e7bf41ca6ca09",
+		"colorful/de": "f2e04604e3997cc1",
+		"colorful/en": "d0cbba67bd391b25",
+		"colorful/nolabel": "97084359b62fbc57",
+		"colorful-terrain/style": "a76e7bf41ca6ca09",
+		"colorful-terrain/de": "f2e04604e3997cc1",
+		"colorful-terrain/en": "d0cbba67bd391b25",
+		"colorful-dark/style": "2b373ac9b6db3a61",
+		"colorful-dark/de": "4b2efee8be4884bb",
+		"colorful-dark/en": "12c1da120d82aacb",
+		"colorful-dark/nolabel": "df6124277dfb6fcd",
+		"colorful-dark-terrain/style": "2b373ac9b6db3a61",
+		"colorful-dark-terrain/de": "4b2efee8be4884bb",
+		"colorful-dark-terrain/en": "12c1da120d82aacb",
+		"natural/style": "1d26173a7b2c35f5",
+		"natural/de": "f0f084bb61f20987",
+		"natural/en": "c3e39684ccbca83b",
+		"natural/nolabel": "20e738dbde012c3b",
+		"natural-terrain/style": "1d26173a7b2c35f5",
+		"natural-terrain/de": "f0f084bb61f20987",
+		"natural-terrain/en": "c3e39684ccbca83b",
+		"natural-dark/style": "6078ace262a93f25",
+		"natural-dark/de": "e11b0e4c9048d4a7",
+		"natural-dark/en": "3b0c26429880f3df",
+		"natural-dark/nolabel": "2070b41e4cdd9a81",
+		"natural-dark-terrain/style": "6078ace262a93f25",
+		"natural-dark-terrain/de": "e11b0e4c9048d4a7",
+		"natural-dark-terrain/en": "3b0c26429880f3df",
+		"muted/style": "9377e257267a8457",
+		"muted/de": "f721bc380b5b21cb",
+		"muted/en": "663981a9bee338b7",
+		"muted/nolabel": "484785ba8e5fa547",
+		"muted-terrain/style": "9377e257267a8457",
+		"muted-terrain/de": "f721bc380b5b21cb",
+		"muted-terrain/en": "663981a9bee338b7",
+		"muted-dark/style": "f9b4b098ae972275",
+		"muted-dark/de": "8d2e360fe8e18df9",
+		"muted-dark/en": "b8868b24b75c4f05",
+		"muted-dark/nolabel": "db85abc81a0fb84b",
+		"muted-dark-terrain/style": "f9b4b098ae972275",
+		"muted-dark-terrain/de": "8d2e360fe8e18df9",
+		"muted-dark-terrain/en": "b8868b24b75c4f05",
+		"gray/style": "660cde64c0a57c0e",
+		"gray/de": "4158d22067f5442e",
+		"gray/en": "9be0c5069560a232",
+		"gray/nolabel": "684faa9df32925db",
+		"gray-terrain/style": "660cde64c0a57c0e",
+		"gray-terrain/de": "4158d22067f5442e",
+		"gray-terrain/en": "9be0c5069560a232",
+		"gray-dark/style": "5795aa59187afa21",
+		"gray-dark/de": "0f6059063b943f61",
+		"gray-dark/en": "1a02c61d6fa8546d",
+		"gray-dark/nolabel": "052f8c5ab65cdda5",
+		"gray-dark-terrain/style": "5795aa59187afa21",
+		"gray-dark-terrain/de": "0f6059063b943f61",
+		"gray-dark-terrain/en": "1a02c61d6fa8546d",
+		"toner/style": "1a6e129481a3e4f7",
+		"toner/de": "8e7fe42db1d329ef",
+		"toner/en": "fc50c40ca89e2917",
+		"toner/nolabel": "c26ec11721d8db7e",
+		"toner-terrain/style": "1a6e129481a3e4f7",
+		"toner-terrain/de": "8e7fe42db1d329ef",
+		"toner-terrain/en": "fc50c40ca89e2917",
+		"toner-dark/style": "955d8d2e353b00e7",
+		"toner-dark/de": "27b0b17ab55a9e79",
+		"toner-dark/en": "38d391dcb1926ef9",
+		"toner-dark/nolabel": "d7a844f29f5c4ecf",
+		"toner-dark-terrain/style": "955d8d2e353b00e7",
+		"toner-dark-terrain/de": "27b0b17ab55a9e79",
+		"toner-dark-terrain/en": "38d391dcb1926ef9",
+		"satellite/style": "bef39c98702f5e7b",
+		"satellite/de": "463cc0d172fcbbf7",
+		"satellite/en": "e96b0008e7f3f80f",
+		"satellite/nolabel": "7d2df8ee2acd24b7",
+		"satellite/nooverlay": "abb2f63ddc8f4047",
+		"terrain/style": "bef39c98702f5e7b",
+		"terrain/de": "463cc0d172fcbbf7",
+		"terrain/en": "e96b0008e7f3f80f",
+		"terrain/nolabel": "7d2df8ee2acd24b7",
+		"terrain/nooverlay": "abb2f63ddc8f4047"
+	}
+}

@@ -7,8 +7,9 @@
 #   ./scripts/update-style-library.sh v9.2.0   # a certain release
 #
 # Downloads the browser bundle from the GitHub release of versatiles-style and
-# replaces the files in versatiles/src/server/styles/library/, and what Node.js
-# builds with it, which the tests compare with (needs Node.js). Run
+# replaces the files in versatiles/src/server/styles/library/, and what the tests
+# compare with: what Node.js builds with it (needs Node.js), and the prebuilt
+# styles of the same release. Run
 # `cargo test -p versatiles --features styles styles` afterwards.
 #
 # `options` in the server config are passed to this library unchanged, so its
@@ -34,7 +35,7 @@ if [ -n "$old" ] && [ "${old%%.*}" != "${new%%.*}" ]; then
 fi
 
 temp=$(mktemp -d)
-trap 'rm -f "$temp/style.tar.gz" "$temp/versatiles-style.js"; rmdir "$temp"' EXIT
+trap 'rm -f "$temp/style.tar.gz" "$temp/styles.tar.gz" "$temp/versatiles-style.js"; rmdir "$temp"' EXIT
 
 curl -fsSL -o "$temp/style.tar.gz" "$repo/releases/download/$tag/versatiles-style.tar.gz"
 member=$(tar -tzf "$temp/style.tar.gz" | grep -E '(^|/)versatiles-style\.js$')
@@ -45,5 +46,6 @@ test -s "$temp/versatiles-style.js"
 sed '/^\/\/# sourceMappingURL=/d' "$temp/versatiles-style.js" >versatiles-style.js
 curl -fsSL -o LICENSE "https://raw.githubusercontent.com/versatiles-org/versatiles-style/$tag/LICENSE.md"
 echo "$new" >VERSION
-node ../../../../../scripts/build-style-references.mjs
+curl -fsSL -o "$temp/styles.tar.gz" "$repo/releases/download/$tag/styles.tar.gz"
+node ../../../../../scripts/build-style-references.mjs "$temp/styles.tar.gz"
 echo "@versatiles/style: ${old:-none} -> $new"

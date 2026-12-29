@@ -118,15 +118,16 @@ pub struct Config {
   base_url: https://maps.example.org
 
   # Optional list of styles
-  # Defaults to `{theme}.{language}` with the builder `osm`, and
-  # `satellite.{language}` with the builder `satellite`
+  # Defaults to every theme and the satellite map, each in every language,
+  # and the satellite images alone
   list:
-    - # URL of the style: `/styles/{name}.json`
+    - # URL of the style: `print` is `/assets/styles/print/style.json`
       # The client chooses what is a placeholder: `{theme}` is any theme of the
-      # builder, `{language}` any language in the tiles, or `local` for local
-      # names, as in `/styles/colorful.de.json`.
+      # builder, `{language}` any language in the tiles. Local names are the
+      # `style.json`, so this is `/assets/styles/colorful/style.json`, with
+      # `de.json` in the same folder for German.
       # The first entry that matches a request is used.
-      name: "{theme}.{language}"
+      name: "{theme}/{language}"
 
       # Builder: `osm`, or `satellite` for imagery with labels
       builder: osm
@@ -362,7 +363,7 @@ mod tests {
 				styles: Some(StylesConfig {
 					base_url: Some("https://maps.example.org".to_string()),
 					list: Some(vec![StyleConfig {
-						name: "{theme}.{language}".to_string(),
+						name: "{theme}/{language}".to_string(),
 						builder: StyleBuilder::Osm,
 						options: serde_yaml_ng::from_str("layers: { pois: { minZoom: 14 } }").unwrap(),
 						themes: Some(vec!["colorful".to_string(), "gray-dark".to_string()]),
