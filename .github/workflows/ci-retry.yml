@@ -1,19 +1,29 @@
 name: CI Retry
 
 # Runs the failed jobs of a CI run or a release smoke test again if GitHub had
-# no runner for them; the script says when exactly. GitHub reads this trigger from the default branch
-# only, so a change here takes effect once it is on `main`.
+# no runner for them; the script says when exactly. GitHub reads both triggers
+# from the default branch only, so a change here takes effect once it is on `main`.
+#
+# The smoke test starts this workflow itself, as its last job. `workflow_run`
+# would miss it: the release workflow starts the smoke test with `github.token`,
+# and GitHub lets no run started that way trigger another, except by dispatch.
 on:
   workflow_run:
-    workflows: [CI, Release smoke test]
+    workflows: [CI]
     types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "ID of the run whose failed jobs may run again"
+        required: true
+        type: string
 
 permissions: {}
 
 jobs:
   retry:
     name: "Retry jobs without a runner"
-    if: github.event.workflow_run.conclusion == 'failure'
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -28,8 +38,24 @@ jobs:
           ref: main
           persist-credentials: false
 
+      # The job that started this one is part of the run, and only a completed
+      # run can be run again.
+      - name: Wait for the run to complete
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id }}
+        run: |
+          for _ in {1..18}; do
+            status=$(gh run view "$RUN_ID" --repo "$GITHUB_REPOSITORY" --json status --jq .status || true)
+            [ "$status" = completed ] && exit 0
+            sleep 10
+          done
+          echo "::error::Run $RUN_ID did not complete within three minutes"
+          exit 1
+
       - name: Run lost jobs again
         env:
           GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
         run: ./scripts/ci-retry-lost-runners.sh "$RUN_ID"

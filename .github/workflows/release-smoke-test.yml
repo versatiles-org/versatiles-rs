@@ -145,3 +145,22 @@ jobs:
             npm install --no-audit --no-fund "@versatiles/versatiles-rs@$VERSION"
             node /repo/scripts/smoke-test-npm.mjs "$VERSION" /repo/testdata
           '
+
+  # GitHub sometimes has no macOS runner. `ci-retry.yml` runs such jobs again,
+  # and leaves the run alone if a job failed for any other reason. That file
+  # says why it has to be started from here.
+  retry:
+    name: "Start the retry"
+    needs: [verify, cli, npm]
+    # Asks for "success" rather than against "failure", like "CI Success" in
+    # `ci.yml`: a job without a runner is not always a failure.
+    if: ${{ always() && (needs.verify.result != 'success' || needs.cli.result != 'success' || needs.npm.result != 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write # starts the workflow
+    steps:
+      - name: Start the retry workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci-retry.yml --repo "$GITHUB_REPOSITORY" --ref main -f run_id="$GITHUB_RUN_ID"
