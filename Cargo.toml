@@ -228,7 +228,7 @@ overflow-checks = true
 [workspace.dependencies]
 # Core dependencies
 anyhow = { version = "1.0.105", default-features = false, features = ["std"] }
-async-trait = { version = "0.1.92", default-features = false }
+async-trait = { version = "0.1.95", default-features = false }
 byteorder = { version = "1.5.1", default-features = false, features = ["std"] }
 csv = { version = "1.4.0", default-features = false }
 enumset = { version = "1.1.15", default-features = false }
@@ -245,7 +245,7 @@ regex = { version = "1.13.2", default-features = false, features = [
 ] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
-tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync"] }
+tokio = { version = "1.55.1", features = ["rt-multi-thread", "sync"] }
 
 # CLI dependencies
 clap = { version = "4.6.10", features = ["default", "derive", "wrap_help"] }
@@ -269,7 +269,7 @@ axum = { version = "0.8.9", default-features = false }
 # instead of buffered whole: `Response::bytes()` allocates whatever the peer
 # sends, and a peer answering a small range request with a huge body is exactly
 # the case worth refusing.
-reqwest = { version = "0.13.5", default-features = false, features = [
+reqwest = { version = "0.13.6", default-features = false, features = [
 	"default-tls",
 	"stream",
 ] }

@@ -42,7 +42,7 @@ env_logger = { workspace = true, optional = true }
 futures.workspace = true
 glob = { version = "0.3", default-features = false, optional = true }
 hyper = { version = "1.13.1", default-features = false, optional = true }
-hyper-util = { version = "0.1.22", default-features = false, optional = true, features = [
+hyper-util = { version = "0.1.23", default-features = false, optional = true, features = [
 	"server-auto",
 	"server-graceful",
 	"service",
