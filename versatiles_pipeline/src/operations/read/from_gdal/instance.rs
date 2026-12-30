@@ -9,7 +9,7 @@ use gdal::{
 use versatiles_core::GeoBBox;
 use versatiles_derive::context;
 
-use super::{geographic_for, get_spatial_ref, missing_grid};
+use super::{geographic_for, get_spatial_ref, grids::ensure_grids};
 
 #[derive(Debug)]
 pub struct Instance {
@@ -108,19 +108,12 @@ impl Instance {
 		Ok(bboxes)
 	}
 
-	/// Warns if PROJ lacks the file for the most accurate conversion of the
-	/// dataset's centre.
-	pub fn warn_about_missing_grid(&self) -> Result<()> {
-		let srs = self.spatial_ref()?;
+	/// Makes sure that PROJ has the files for the most accurate conversion of the
+	/// dataset's centre. Call it before anything that converts coordinates.
+	pub fn ensure_grids(&self) -> Result<()> {
 		let (width, height) = self.dataset.raster_size();
 		let (x, y) = self.geo_transform()?.apply(width as f64 / 2.0, height as f64 / 2.0);
-		if let Some(grid) = missing_grid(&srs, x, y) {
-			log::warn!(
-				"the tiles can be off by some metres: PROJ lacks the file {grid} for the most accurate conversion from {}. \
-				 Install it, for example with `projsync --file {grid}`",
-				srs.name().unwrap_or_else(|| "this coordinate system".to_string())
-			);
-		}
+		ensure_grids(&self.spatial_ref()?, x, y);
 		Ok(())
 	}
 

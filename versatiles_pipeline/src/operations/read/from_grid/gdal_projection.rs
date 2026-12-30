@@ -18,7 +18,10 @@ use gdal::spatial_ref::CoordTransform;
 use geo_types::{Coord, coord};
 
 use super::projection::Projection;
-use crate::operations::read::from_gdal::spatial_ref::{get_spatial_ref, web_mercator_for};
+use crate::operations::read::from_gdal::{
+	grids::ensure_grids_for_area,
+	spatial_ref::{get_spatial_ref, web_mercator_for},
+};
 
 /// A projection backed by GDAL's transformation machinery.
 ///
@@ -33,6 +36,7 @@ pub struct GdalProjection {
 impl GdalProjection {
 	/// Fails here rather than on the first tile if GDAL cannot use the code.
 	pub fn new(epsg: u32) -> Result<Self> {
+		ensure_grids_for_area(&get_spatial_ref(epsg)?);
 		Transforms::build(epsg)?;
 		Ok(Self { epsg })
 	}
