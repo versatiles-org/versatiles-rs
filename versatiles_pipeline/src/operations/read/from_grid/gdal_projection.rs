@@ -18,10 +18,7 @@ use gdal::spatial_ref::CoordTransform;
 use geo_types::{Coord, coord};
 
 use super::projection::Projection;
-use crate::operations::read::from_gdal::spatial_ref::get_spatial_ref;
-
-/// Web mercator: the space tiles are cut in.
-const MERCATOR_EPSG: u32 = 3857;
+use crate::operations::read::from_gdal::spatial_ref::{get_spatial_ref, web_mercator_for};
 
 /// A projection backed by GDAL's transformation machinery.
 ///
@@ -97,7 +94,7 @@ struct Transforms {
 impl Transforms {
 	fn build(epsg: u32) -> Result<Self> {
 		let source = get_spatial_ref(epsg)?;
-		let mercator = get_spatial_ref(MERCATOR_EPSG)?;
+		let mercator = web_mercator_for(&source)?;
 		Ok(Self {
 			to_mercator: CoordTransform::new(&source, &mercator)
 				.map_err(|e| anyhow::anyhow!("EPSG:{epsg} cannot be transformed to web mercator: {e}"))?,

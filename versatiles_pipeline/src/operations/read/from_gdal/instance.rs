@@ -9,7 +9,7 @@ use gdal::{
 use versatiles_core::GeoBBox;
 use versatiles_derive::context;
 
-use super::get_spatial_ref;
+use super::{geographic_for, get_spatial_ref, missing_grid};
 
 #[derive(Debug)]
 pub struct Instance {
@@ -84,8 +84,8 @@ impl Instance {
 		log::trace!("size: {width}x{height}");
 		log::trace!("spatial reference: {:?}", spatial_ref.to_pretty_wkt());
 
-		let coord_transform = CoordTransform::new(&spatial_ref, &get_spatial_ref(4326)?)
-			.context("Failed to create coordinate transform to EPSG:4326")?;
+		let coord_transform = CoordTransform::new(&spatial_ref, &geographic_for(&spatial_ref)?)
+			.context("Failed to create coordinate transform to longitude and latitude")?;
 
 		// The envelope of all four corners, since any of them can be the outermost
 		// one when the raster is rotated or skewed.
@@ -106,6 +106,22 @@ impl Instance {
 		let bboxes = split_at_antimeridian(bounds);
 		log::trace!("bounding boxes: {bboxes:?}");
 		Ok(bboxes)
+	}
+
+	/// Warns if PROJ lacks the file for the most accurate conversion of the
+	/// dataset's centre.
+	pub fn warn_about_missing_grid(&self) -> Result<()> {
+		let srs = self.spatial_ref()?;
+		let (width, height) = self.dataset.raster_size();
+		let (x, y) = self.geo_transform()?.apply(width as f64 / 2.0, height as f64 / 2.0);
+		if let Some(grid) = missing_grid(&srs, x, y) {
+			log::warn!(
+				"the tiles can be off by some metres: PROJ lacks the file {grid} for the most accurate conversion from {}. \
+				 Install it, for example with `projsync --file {grid}`",
+				srs.name().unwrap_or_else(|| "this coordinate system".to_string())
+			);
+		}
+		Ok(())
 	}
 
 	/// Estimate the dataset's native pixel size **in meters/pixel (EPSG:3857)**.

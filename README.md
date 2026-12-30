@@ -1143,6 +1143,8 @@ So a single client can still use up the shared limits. On a server that is reach
 
 `versatiles` supports GDAL since v1.0.0. However, this is still experimental.
 
+For older national coordinate systems, such as those of Great Britain, Austria and the Netherlands, PROJ needs [grid files](https://proj.org/resource_files.html) to place the images accurately. Many GDAL packages lack them. `versatiles` warns about a missing file; install it with `projsync --file <name>`.
+
 ECW images (version 2) can be read in these builds too, although GDAL itself needs a proprietary SDK for them.
 
 ### Building with GDAL support

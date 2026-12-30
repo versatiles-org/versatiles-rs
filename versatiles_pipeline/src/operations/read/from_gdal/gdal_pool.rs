@@ -126,6 +126,7 @@ impl GdalPool {
 		let instance = Instance::new(dataset);
 		let bboxes = instance.bboxes()?;
 		let pixel_size = instance.pixel_size()?;
+		instance.warn_about_missing_grid()?;
 		log::trace!("Dataset pixel_size (m/px): {pixel_size:.6}");
 		log::trace!("Dataset bboxes (EPSG:4326): {bboxes:?}");
 

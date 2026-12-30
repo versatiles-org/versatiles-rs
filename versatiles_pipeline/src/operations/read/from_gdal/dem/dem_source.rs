@@ -7,7 +7,7 @@ use versatiles_core::{CancelToken, GeoBBox};
 use versatiles_derive::context;
 
 use super::{
-	Cutline, GdalPool, GeoreferenceOverride, Instance, ResampleAlg, get_spatial_ref, stop_warp_when_cancelled,
+	Cutline, GdalPool, GeoreferenceOverride, Instance, ResampleAlg, stop_warp_when_cancelled, web_mercator_for,
 };
 /// DEM encoding format.
 ///
@@ -49,7 +49,7 @@ fn reproject_to_float_dataset(
 	let mut dst_ds = driver
 		.create_with_band_type::<f32, _>("mem", width, height, 2)
 		.context("Failed to create Float32 in-memory dataset")?;
-	dst_ds.set_spatial_ref(&get_spatial_ref(3857)?)?;
+	dst_ds.set_spatial_ref(&web_mercator_for(&instance.dataset().spatial_ref()?)?)?;
 
 	let geo_transform: GeoTransform = [
 		bbox_mer[0],
@@ -312,7 +312,7 @@ mod tests {
 	use gdal::DriverManager;
 	use rstest::rstest;
 
-	use super::{super::get_spatial_ref, *};
+	use super::{super::super::get_spatial_ref, *};
 
 	struct DemDatasetFactory {
 		geotransform: [f64; 6],

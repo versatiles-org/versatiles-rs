@@ -16,7 +16,7 @@ use gdal_pool::GdalPool;
 use georef::{CrsExtent, GeoreferenceOverride, RasterTransform};
 use instance::Instance;
 use resample::ResampleAlg;
-use spatial_ref::get_spatial_ref;
+use spatial_ref::{geographic_for, get_spatial_ref, missing_grid, web_mercator_for};
 use versatiles_core::{GeoBBox, TilePyramid};
 use warp_cancel::stop_warp_when_cancelled;
 

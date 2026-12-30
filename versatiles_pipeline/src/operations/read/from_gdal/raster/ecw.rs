@@ -14,7 +14,7 @@ use versatiles_core::{GeoBBox, utils::float_to_int};
 use versatiles_derive::context;
 use versatiles_ecw::{Area, Ecw, Raster};
 
-use super::{GeoreferenceOverride, get_spatial_ref};
+use super::{GeoreferenceOverride, get_spatial_ref, web_mercator_for};
 
 /// The band that masks areas without data in files with five bands.
 const MASK_BAND: usize = 5;
@@ -58,7 +58,7 @@ impl Needed {
 			(target[3] - target[1]) / height as f64,
 		];
 		let to_pixels = image.geo_transform()?.invert()?;
-		let transform = CoordTransform::new(&get_spatial_ref(3857)?, &image.spatial_ref()?)?;
+		let transform = CoordTransform::new(&web_mercator_for(&image.spatial_ref()?)?, &image.spatial_ref()?)?;
 		let project = |x: f64, y: f64| {
 			let (mut x, mut y) = ([x], [y]);
 			transform.transform_coords(&mut x, &mut y, &mut []).ok()?;

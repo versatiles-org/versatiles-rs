@@ -361,7 +361,7 @@ mod tests {
 		let mut ds = driver
 			.create_with_band_type::<f32, _>(path.to_str().unwrap(), size, size, 1)
 			.unwrap();
-		ds.set_spatial_ref(&super::super::get_spatial_ref(4326).unwrap())
+		ds.set_spatial_ref(&crate::operations::read::from_gdal::get_spatial_ref(4326).unwrap())
 			.unwrap();
 		ds.set_geo_transform(&[
 			bbox.x_min,

@@ -8,7 +8,7 @@ use gdal::{
 };
 use versatiles_core::GeoBBox;
 
-use super::get_spatial_ref;
+use super::{geographic_for, get_spatial_ref};
 
 /// A cutline polygon that clips GDAL warp output.
 ///
@@ -52,8 +52,11 @@ impl Cutline {
 		let env = geom_wgs84.envelope();
 		let bbox_wgs84 = GeoBBox::new_normalized(env.MinX, env.MinY, env.MaxX, env.MaxY);
 
-		// Transform to the source dataset's SRS, then to its pixels, and export as WKT
-		let geom_src = geom.transform_to(source_srs)?;
+		// Transform to the source dataset's SRS, on the same way as its pixels, then
+		// to its pixels, and export as WKT
+		let mut geom_src = geom_wgs84;
+		geom_src.set_spatial_ref(geographic_for(source_srs)?);
+		let geom_src = geom_src.transform_to(source_srs)?;
 		let to_pixels = source_geo_transform
 			.invert()
 			.context("the geotransform of the dataset can't be inverted")?;

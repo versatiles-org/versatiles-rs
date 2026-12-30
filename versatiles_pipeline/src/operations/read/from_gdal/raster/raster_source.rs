@@ -9,7 +9,7 @@ use versatiles_image::traits::DynamicImageTraitConvert;
 
 use super::{
 	BandMapping, BandMappingItem, Cutline, EcwSource, GdalPool, GeoreferenceOverride, ResampleAlg,
-	stop_warp_when_cancelled,
+	stop_warp_when_cancelled, web_mercator_for,
 };
 
 /// Reproject the source dataset into an 8-bit in-memory dataset in EPSG:3857.
@@ -46,6 +46,7 @@ fn reproject_to_dataset(
 		(bbox_mer[1] - bbox_mer[3]) / height as f64, // pixel height (negative for north-up)
 	];
 	dst_ds.set_geo_transform(&geo_transform)?;
+	dst_ds.set_spatial_ref(&web_mercator_for(&source.spatial_ref()?)?)?;
 
 	let h_src_ds = source.c_dataset();
 	let h_dst_ds = dst_ds.c_dataset();

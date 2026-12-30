@@ -47,6 +47,13 @@ use crate::{
 /// all the data it covers, while `raster_overview` builds each tile from the
 /// four above it.
 ///
+/// ### Accuracy
+///
+/// Many older national coordinate systems, such as the British National Grid,
+/// need a grid file for an accurate conversion. Without it, the tiles can be off
+/// by some metres. GDAL packages often lack these files, so a warning names the
+/// missing one; `projsync --file <name>` downloads it.
+///
 /// ### ECW images
 ///
 /// GDAL itself reads ECW only with a proprietary SDK, so VersaTiles decodes
