@@ -1394,6 +1394,7 @@ We welcome contributions! Please:
 - **/versatiles_container/** - Handles tile containers (`*.versatiles`, `*.mbtiles`, `*.pmtiles`, etc.)
 - **/versatiles_core/** - Core data types and utilities
 - **/versatiles_derive/** - Derive macros for the library
+- **/versatiles_ecw/** - Reads ECW images
 - **/versatiles_geometry/** - Handles geometric data (OSM, GeoJSON, vector tiles, etc.)
 - **/versatiles_image/** - Manages image data (PNG, JPEG, WEBP)
 - **/versatiles_pipeline/** - VersaTiles Pipeline for efficient tile processing

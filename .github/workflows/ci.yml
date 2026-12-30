@@ -973,7 +973,7 @@ jobs:
           set -euo pipefail
           host=$(rustc +nightly -vV | sed -n 's|^host: ||p')
           echo "fuzzing for $host"
-          for target in vector_tile vpl pmtiles_container versatiles_container mbtiles_container tar_container image_decode server_request; do
+          for target in vector_tile vpl pmtiles_container versatiles_container mbtiles_container tar_container image_decode ecw server_request; do
             echo "::group::$target"
             # The cached corpus first: libFuzzer writes new inputs to the first
             # directory. Committed seeds, where a target has them, are read too.

@@ -12,6 +12,7 @@ packages=(
   "versatiles_container"
   "versatiles_core"
   "versatiles_derive"
+  "versatiles_ecw"
   "versatiles_geometry"
   "versatiles_image"
   "versatiles_node"

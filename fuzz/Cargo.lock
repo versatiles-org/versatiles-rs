@@ -3465,6 +3465,7 @@ dependencies = [
  "versatiles",
  "versatiles_container",
  "versatiles_core",
+ "versatiles_ecw",
  "versatiles_geometry",
  "versatiles_image",
  "versatiles_pipeline",
@@ -3538,6 +3539,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.12",
+]
+
+[[package]]
+name = "versatiles_ecw"
+version = "5.21.1"
+dependencies = [
+ "anyhow",
 ]
 
 [[package]]

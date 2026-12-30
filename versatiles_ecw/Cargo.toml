@@ -1,0 +1,23 @@
+[package]
+name = "versatiles_ecw"
+authors.workspace = true
+categories.workspace = true
+description = "Reads areas of ECW images at any of their resolutions, in pure Rust."
+edition.workspace = true
+exclude.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+license.workspace = true
+# Nothing uses this crate yet. Remove this once `versatiles_pipeline` does, and
+# add the crate to the list in `.github/workflows/release.yml`.
+publish = false
+readme = "README.md"
+repository.workspace = true
+rust-version.workspace = true
+version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true

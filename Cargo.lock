@@ -6170,6 +6170,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "versatiles_ecw"
+version = "5.21.1"
+dependencies = [
+ "anyhow",
+]
+
+[[package]]
 name = "versatiles_geometry"
 version = "5.21.1"
 dependencies = [

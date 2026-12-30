@@ -19,6 +19,7 @@ tokio = { version = "1", features = ["rt", "rt-multi-thread"] }
 versatiles = { path = "../versatiles", default-features = false, features = ["server"] }
 versatiles_container = { path = "../versatiles_container" }
 versatiles_core = { path = "../versatiles_core" }
+versatiles_ecw = { path = "../versatiles_ecw" }
 versatiles_geometry = { path = "../versatiles_geometry" }
 versatiles_image = { path = "../versatiles_image" }
 versatiles_pipeline = { path = "../versatiles_pipeline" }
@@ -84,6 +85,13 @@ bench = false
 [[bin]]
 name = "tar_container"
 path = "fuzz_targets/tar_container.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ecw"
+path = "fuzz_targets/ecw.rs"
 test = false
 doc = false
 bench = false

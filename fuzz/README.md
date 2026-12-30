@@ -43,6 +43,7 @@ Targets:
 | `mbtiles_container`    | an `.mbtiles` file, likewise       |
 | `tar_container`        | a `.tar` of tiles, likewise        |
 | `image_decode`         | a WebP, PNG or JPEG raster tile    |
+| `ecw`                  | an ECW image, all resolutions      |
 | `server_request`       | a request path and its headers     |
 
 A time-boxed run, which is what a scheduled job wants:

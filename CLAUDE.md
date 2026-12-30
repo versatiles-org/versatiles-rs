@@ -9,6 +9,7 @@ Dependencies point upward: each crate uses only crates above it.
 | Crate                  | Role                                                                      |
 | ---------------------- | ------------------------------------------------------------------------- |
 | `versatiles_derive`    | Proc macros, including the `VPLDecode` derive that generates the VPL docs |
+| `versatiles_ecw`       | Reads ECW images. Not published until the pipeline uses it                |
 | `versatiles_core`      | Tile types, I/O (file, HTTP, SFTP), compression, JSON                     |
 | `versatiles_geometry`  | Vector tiles, GeoJSON and geometry. `mlt` feature for MapLibre Tiles      |
 | `versatiles_image`     | Raster formats and image traits                                           |
