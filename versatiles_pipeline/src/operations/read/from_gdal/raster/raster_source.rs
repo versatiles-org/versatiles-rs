@@ -292,12 +292,10 @@ impl RasterSource {
 				let band_mapping = band_mapping2;
 				let mut buf = vec![0u8; width * height * channel_count];
 
-				// Read color bands
-				for BandMappingItem {
-					channel_index,
-					band_index,
-				} in band_mapping.iter()
-				{
+				// Read color bands. The reprojected image has them in the order of the
+				// channels, not under their numbers in the source.
+				for BandMappingItem { channel_index, .. } in band_mapping.iter() {
+					let band_index = channel_index + 1;
 					let band = dst.rasterband(band_index)?.read_band_as::<u8>()?;
 					let data = band.data();
 					ensure!(

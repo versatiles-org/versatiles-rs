@@ -800,6 +800,31 @@ mod tests {
 		Ok(())
 	}
 
+	/// `bands` names bands of the source. The colours were read back under these
+	/// numbers from the reprojected image, where they are numbered anew, so
+	/// `3,2,1` changed nothing.
+	#[rstest::rstest]
+	#[case("3,2,1", [2, 1, 0])]
+	#[case("2,3,1", [1, 2, 0])]
+	#[case("2,2,2", [1, 1, 1])]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn bands_are_drawn_in_the_given_order(#[case] bands: &str, #[case] order: [usize; 3]) -> Result<()> {
+		let mut images = Vec::new();
+		for bands in ["1,2,3", bands] {
+			let source = PipelineFactory::new_dummy()
+				.operation_from_vpl(&format!(
+					"from_gdal_raster filename='../testdata/gradient.tif' tile_size=256 level_max=0 bands='{bands}'"
+				))
+				.await?;
+			let tile = source.tile(&TileCoord::new(0, 0, 0)?).await?.expect("a tile");
+			images.push(tile.into_image()?);
+		}
+		for (rgb, pixel) in images[0].iter_pixels().zip(images[1].iter_pixels()) {
+			assert_eq!(pixel, [rgb[order[0]], rgb[order[1]], rgb[order[2]], rgb[3]]);
+		}
+		Ok(())
+	}
+
 	#[tokio::test(flavor = "multi_thread")]
 	async fn test_build_with_invalid_bands_arg_errors() {
 		let result = Operation::new(
