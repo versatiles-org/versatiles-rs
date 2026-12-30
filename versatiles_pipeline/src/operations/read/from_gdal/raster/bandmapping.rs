@@ -79,6 +79,14 @@ impl BandMapping {
 		})
 	}
 
+	/// Use a band of the source as its transparency.
+	pub fn with_src_alpha(self, band_index: usize) -> Self {
+		Self {
+			src_alpha_band: Some(band_index),
+			..self
+		}
+	}
+
 	/// Analyze the color interpretations of `dataset` bands and infer a mapping.
 	///
 	/// # Errors

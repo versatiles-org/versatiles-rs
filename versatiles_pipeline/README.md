@@ -252,7 +252,7 @@ GDAL itself reads ECW only with a proprietary SDK, so VersaTiles decodes version
 from_gdal_raster filename="lyon.ecw" crs=3946 | raster_overview
 ```
 
-Unless `bands` is set, the first three bands are used as red, green and blue. A fourth is usually near infrared, which `bands="4,1,2"` shows as red.
+Unless `bands` is set, the first three bands are used as red, green and blue. A fourth is usually near infrared, which `bands="4,1,2"` shows as red. If a fifth band is a mask for areas without data, these become transparent.
 
 ### Placing an unreferenced raster
 

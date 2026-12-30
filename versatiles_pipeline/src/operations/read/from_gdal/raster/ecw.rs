@@ -16,12 +16,16 @@ use versatiles_ecw::{Area, Ecw, Raster};
 
 use super::{GeoreferenceOverride, get_spatial_ref};
 
+/// The band that masks areas without data in files with five bands.
+const MASK_BAND: usize = 5;
+
 /// Number of steps in which a requested area is projected onto the image.
 const STEPS: u32 = 16;
 
 /// An opened ECW file, of which the first raster is used.
 pub struct EcwSource {
 	ecw: Ecw,
+	mask_band: Option<usize>,
 }
 
 /// A decoded part of the image.
@@ -97,6 +101,46 @@ impl Needed {
 	}
 }
 
+/// Finds out whether the fifth band is a mask.
+///
+/// Nothing in the file says so, and it could be any other band, so the pixels
+/// of a small version of the image decide.
+#[context("Failed to read the fifth band of the ECW image")]
+fn find_mask(raster: &Raster) -> Result<Option<usize>> {
+	if raster.bands() != MASK_BAND {
+		return Ok(None);
+	}
+	let is_small = |reduction: &usize| raster.size(*reduction).is_some_and(|size| size.0.max(size.1) <= 1024);
+	let reduction = (0..=raster.max_reduction())
+		.find(is_small)
+		.unwrap_or(raster.max_reduction());
+	let (width, height) = raster.size(reduction).context("the resolution is missing")?;
+	let area = Area {
+		x: 0,
+		y: 0,
+		width,
+		height,
+	};
+	let pixels = raster.read(reduction, area, &[1, 2, 3, MASK_BAND])?;
+	Ok(looks_like_a_mask(&pixels).then_some(MASK_BAND))
+}
+
+/// Whether the fourth of four interleaved bands is a mask for the others: nearly
+/// everywhere 0 or 255, and 0 only where the others are black. The exceptions
+/// are for lossy compression, which blurs the edges.
+fn looks_like_a_mask(pixels: &[u8]) -> bool {
+	let (pixels, _) = pixels.as_chunks::<4>();
+	let exceptions = pixels
+		.iter()
+		.filter(|[red, green, blue, mask]| match mask {
+			0..32 => *red.max(green).max(blue) >= 32,
+			32..224 => true,
+			224.. => false,
+		})
+		.count();
+	exceptions * 10 <= pixels.len()
+}
+
 impl EcwSource {
 	/// Opens `path` if it is an ECW file that this crate should decode.
 	///
@@ -114,7 +158,8 @@ impl EcwSource {
 						ecw.rasters().len()
 					);
 				}
-				Ok(Some(EcwSource { ecw }))
+				let mask_band = find_mask(&ecw.rasters()[0])?;
+				Ok(Some(EcwSource { ecw, mask_band }))
 			}
 			Err(error) if Dataset::open(path).is_ok() => {
 				log::debug!("GDAL reads {path:?}, because of: {error:#}");
@@ -126,6 +171,11 @@ impl EcwSource {
 
 	fn raster(&self) -> &Raster {
 		&self.ecw.rasters()[0]
+	}
+
+	/// The band that is 0 where the image has no data, and 255 elsewhere.
+	pub fn mask_band(&self) -> Option<usize> {
+		self.mask_band
 	}
 
 	/// The bands to use unless some are selected. A fourth band is near infrared,
@@ -228,7 +278,8 @@ impl EcwSource {
 			width: columns,
 			height: rows,
 		};
-		let pixels = raster.read(reduction, area, bands)?;
+		let bands: Vec<usize> = bands.iter().copied().chain(self.mask_band).collect();
+		let pixels = raster.read(reduction, area, &bands)?;
 		let size = (columns as usize, rows as usize);
 		let mut dataset = DriverManager::get_driver_by_name("MEM")?.create_with_band_type::<u8, _>(
 			"",
@@ -237,7 +288,14 @@ impl EcwSource {
 			raster.bands(),
 		)?;
 		for (i, &band) in bands.iter().enumerate() {
-			let values = pixels.iter().skip(i).step_by(bands.len()).copied().collect();
+			let mut values: Vec<u8> = pixels.iter().skip(i).step_by(bands.len()).copied().collect();
+			if self.mask_band == Some(band) && i + 1 == bands.len() {
+				// Lossy compression leaves values such as 253, which would make tiles
+				// inside the image translucent.
+				for value in &mut values {
+					*value = if *value < 128 { 0 } else { 255 };
+				}
+			}
 			dataset
 				.rasterband(band)?
 				.write((0, 0), size, &mut Buffer::new(size, values))?;
@@ -362,6 +420,49 @@ mod tests {
 		))
 		.await?;
 		assert_cut_at_19_degrees(&*source).await
+	}
+
+	/// `masked.ecw` has 128 × 128 pixels of 10 km in EPSG:3857, from 0° east and
+	/// 0° north on. The left half is black and masked, the right half has the
+	/// colours 200, 100, 50, and 150 as near infrared.
+	#[rstest]
+	#[case("", [200, 100, 50])]
+	#[case("bands='4,1,2'", [150, 200, 100])]
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_fifth_band_masks_the_image(#[case] bands: &str, #[case] color: [u8; 3]) -> Result<()> {
+		let source = PipelineFactory::new_dummy()
+			.operation_from_vpl(&format!(
+				"from_gdal_raster filename='../testdata/masked.ecw' tile_size=256 level_min=4 level_max=4 {bands}"
+			))
+			.await?;
+		// 9.8 km per pixel, so the tile covers about the whole image.
+		let coord = TileCoord::new(4, 8, 8)?;
+		let image = source
+			.tile(&coord)
+			.await?
+			.expect("the image lies in this tile")
+			.into_image()?;
+		let image_pixel = 9783.94 / PIXEL_METERS;
+		for (i, pixel) in image.iter_pixels().enumerate() {
+			let x = ((i % 256) as f64 + 0.5) * image_pixel;
+			let y = ((i / 256) as f64 + 0.5) * image_pixel;
+			if (66.0..126.0).contains(&x) && y < 126.0 {
+				assert_eq!(pixel, [color[0], color[1], color[2], 255], "at {x}, {y}");
+			} else if !(62.0..130.0).contains(&x) || y > 130.0 {
+				assert_eq!(pixel[3], 0, "at {x}, {y}");
+			}
+		}
+		Ok(())
+	}
+
+	#[rstest]
+	#[case::mask(&[[90, 80, 70, 255], [0, 0, 0, 0]], true)]
+	#[case::compressed_mask(&[[90, 80, 70, 251], [3, 0, 4, 6]], true)]
+	#[case::everything_is_valid(&[[90, 80, 70, 255], [0, 0, 0, 255]], true)]
+	#[case::another_colour(&[[90, 80, 70, 100], [0, 0, 0, 0]], false)]
+	#[case::it_would_hide_colours(&[[90, 80, 70, 0], [0, 0, 0, 0]], false)]
+	fn recognises_a_mask(#[case] pixels: &[[u8; 4]], #[case] expected: bool) {
+		assert_eq!(looks_like_a_mask(pixels.as_flattened()), expected);
 	}
 
 	#[tokio::test(flavor = "multi_thread")]

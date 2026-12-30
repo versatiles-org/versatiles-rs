@@ -159,7 +159,16 @@ impl RasterSource {
 			Arc::new(move || georeference.open(&path))
 		};
 		let source = Self::new_with_factory(factory, reuse_limit, concurrency_limit, cutline_path, bands, nodata).await?;
-		Ok(RasterSource { ecw, ..source })
+		let mask = ecw.as_ref().and_then(|ecw| ecw.mask_band());
+		let band_mapping = match mask {
+			Some(mask) => Arc::new(BandMapping::clone(&source.band_mapping).with_src_alpha(mask)),
+			None => source.band_mapping,
+		};
+		Ok(RasterSource {
+			band_mapping,
+			ecw,
+			..source
+		})
 	}
 
 	/// Create a `RasterSource` from a factory that opens a fresh GDAL `Dataset` on demand.

@@ -59,7 +59,8 @@ use crate::{
 /// ```
 ///
 /// Unless `bands` is set, the first three bands are used as red, green and blue.
-/// A fourth is usually near infrared, which `bands="4,1,2"` shows as red.
+/// A fourth is usually near infrared, which `bands="4,1,2"` shows as red. If a
+/// fifth band is a mask for areas without data, these become transparent.
 ///
 /// ### Placing an unreferenced raster
 ///
