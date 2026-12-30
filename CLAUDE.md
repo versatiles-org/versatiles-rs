@@ -95,6 +95,15 @@ UPDATE_METADATA_SNAPSHOT=1 cargo test -p versatiles_pipeline --features codegen,
 - Every public item needs a doc comment. Follow `DOCSTYLE.md`, and `versatiles_pipeline/DOCSTYLE.md` for VPL text, which `tests/docs_style.rs` partly enforces.
 - `versatiles_node` keeps up with the Rust side. A new CLI flag or option, or a new public function a Node app could use (such as `set_http_password`), gets its Node counterpart in the same change, with a Vitest test and a line in `versatiles_node/README.md`, whenever that is easy. Don't wait for someone to ask. Leave one out only for a reason, and give it in the release notes. VPL changes reach Node through codegen and need nothing extra.
 
+## Disk space
+
+`target/` grows with every combination of features, profile and dependency versions: it once reached 177 GB in about a week. A full `check.sh` needs about 28 GB.
+
+- **When to check:** `check.sh` does it at the start. Run `./scripts/clean-target.py` yourself before a build in a new configuration (release, coverage, another target or toolchain) and after `upgrade-deps.sh`. It takes seconds.
+- **When to clean up:** the script decides. It deletes what has been unused for 3 days, or for 1 day if `target/` exceeds 60 GB or the disk has less than 50 GB free.
+- **When to delete everything:** if the script recommends `cargo clean`, run it without asking, once no build is running. The next full check then takes about 10 minutes longer.
+- Put extra build folders (`CARGO_TARGET_DIR`) in the scratchpad, not in `target/`, and delete them when the task is done.
+
 ## Pitfalls
 
 - Bare `cargo fmt` gives wrong results: `imports_granularity` and `group_imports` only work as `--config` flags, so use the `fmt-all` and `fmt-check` aliases from `.cargo/config.toml`.

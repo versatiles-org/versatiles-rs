@@ -61,7 +61,7 @@ Run any of them as `./scripts/<name>` from anywhere in the repository.
 | `sync-version.sh`                          | Validate and optionally sync the version between `Cargo.toml` and `package.json`         |
 | `upgrade-deps.sh`                          | Upgrade the Rust, fuzz and npm dependencies and the copy of `@versatiles/style`          |
 | `audit-unused-deps.sh`                     | Find unused dependencies in the workspace with `cargo machete`                           |
-| [`clean-target.sh`](#clean-targetsh)       | Reclaim disk space in `target/` without discarding what you are still building           |
+| [`clean-target.py`](#clean-targetpy)       | Reclaim disk space in `target/` without deleting what is still in use                    |
 
 ## Analysis & Profiling
 
@@ -186,16 +186,19 @@ Invoke-WebRequest -Uri "https://github.com/versatiles-org/versatiles-rs/releases
 The script pushes `dev`, waits for CI, fast-forwards `main` and pushes the tag
 itself; there is nothing left to push afterwards. See [RELEASING.md](../RELEASING.md).
 
-### `clean-target.sh`
+### `clean-target.py`
 
 ```sh
-./scripts/clean-target.sh        # keep anything used in the last 14 days
-./scripts/clean-target.sh 30     # ...or a period of your choosing
-./scripts/clean-target.sh --all  # remove target/ entirely (cargo clean)
+./scripts/clean-target.py            # clean up if the last cleanup was 3 days ago or more
+./scripts/clean-target.py --days 0   # delete all that is unused since the last cleanup
+./scripts/clean-target.py --dry-run  # show what would be deleted
 ```
 
-Requires [`cargo-sweep`](https://github.com/holmgr/cargo-sweep) for the age-based pass:
-`cargo install cargo-sweep`.
+Each cleanup marks all build files, and Cargo removes the mark from those it uses.
+The next one deletes what still has it, so the first cleanup frees nothing.
+`check.sh` starts with this script. If `target/` has more than 60 GB or the disk
+less than 50 GB free, one day is enough, and if that doesn't help, the script
+recommends `cargo clean`.
 
 ### `analyze-binary-size.sh`
 
