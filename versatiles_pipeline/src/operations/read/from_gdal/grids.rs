@@ -22,7 +22,7 @@ use gdal::spatial_ref::{CoordTransform, SpatialRef};
 use reqwest::Client;
 use versatiles_core::io::{build_http_client, user_agent};
 
-use super::spatial_ref::{geographic_for, missing_grid};
+use super::spatial_ref::{geographic_for, goes_through_etrs89, missing_grid};
 
 /// The server that PROJ and `projsync` use.
 const SERVER: &str = "https://cdn.proj.org";
@@ -37,7 +37,12 @@ static FAILED: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 /// Makes sure that PROJ has the files for the most accurate conversion of the
 /// point `x`, `y` from `source` to Web Mercator. Downloads them if necessary,
-/// and warns if that fails.
+/// and warns if they are still missing.
+///
+/// Only files for the older European systems are downloaded. Elsewhere, a more
+/// accurate conversion on paper may not be one for the images: a file in the USA
+/// can say NAD83 but mean a later version of it, and the grids for the original
+/// one move it by up to 2 m.
 ///
 /// Call it before the first conversion. It blocks during a download.
 pub fn ensure_grids(source: &SpatialRef, x: f64, y: f64) {
@@ -57,7 +62,7 @@ pub fn ensure_grids(source: &SpatialRef, x: f64, y: f64) {
 		let result = if downloaded.contains(&grid) {
 			Err(anyhow::anyhow!("PROJ doesn't find the downloaded file"))
 		} else {
-			fetch(&grid, folder.as_deref())
+			fetch(source, &grid, folder.as_deref())
 		};
 		if let Err(error) = result {
 			log::warn!(
@@ -89,7 +94,11 @@ pub fn ensure_grids_for_area(source: &SpatialRef) {
 	}
 }
 
-fn fetch(grid: &str, folder: Option<&Path>) -> Result<()> {
+fn fetch(source: &SpatialRef, grid: &str, folder: Option<&Path>) -> Result<()> {
+	ensure!(
+		goes_through_etrs89(source),
+		"files are only downloaded for European coordinate systems"
+	);
 	// Tests must neither depend on the network nor change the user's folder.
 	ensure!(!cfg!(test), "tests don't download");
 	ensure!(
@@ -297,6 +306,23 @@ mod tests {
 	#[case(Some("0"), false)]
 	fn proj_network_turns_downloads_off(#[case] setting: Option<&str>, #[case] allowed: bool) {
 		assert_eq!(downloads_allowed(setting), allowed);
+	}
+
+	/// In tests, European systems only fail at the step after this one.
+	#[rstest]
+	#[case::austria(31256, true)]
+	#[case::great_britain(27700, true)]
+	#[case::new_york(26918, false)]
+	#[case::hawaii(26904, false)]
+	fn downloads_only_for_european_systems(#[case] epsg: u32, #[case] european: bool) -> Result<()> {
+		let error = fetch(&super::super::get_spatial_ref(epsg)?, "a.tif", None).unwrap_err();
+		let expected = if european {
+			"tests don't download"
+		} else {
+			"only downloaded for European"
+		};
+		assert!(error.to_string().contains(expected), "{error}");
+		Ok(())
 	}
 
 	#[test]

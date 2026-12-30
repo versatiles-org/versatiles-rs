@@ -51,10 +51,10 @@ use crate::{
 ///
 /// Many older national coordinate systems, such as the British National Grid,
 /// need a grid file for an accurate conversion. Without it, the tiles can be off
-/// by some metres. GDAL packages often lack these files, so VersaTiles downloads
-/// the missing one from `cdn.proj.org` once and keeps it in PROJ's user folder.
-/// If that fails, a warning names the file. `PROJ_NETWORK=OFF` turns the
-/// downloads off.
+/// by some metres. GDAL packages often lack these files, so for European
+/// systems, VersaTiles downloads the missing one from `cdn.proj.org` once and
+/// keeps it in PROJ's user folder. Elsewhere, or if that fails, a warning names
+/// the file. `PROJ_NETWORK=OFF` turns the downloads off.
 ///
 /// ### ECW images
 ///

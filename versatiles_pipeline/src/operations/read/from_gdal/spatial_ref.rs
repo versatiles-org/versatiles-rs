@@ -74,7 +74,7 @@ fn mercator_on_etrs89() -> Result<SpatialRef> {
 /// PROJ doesn't consider them when it is asked for WGS 84, and takes less
 /// accurate ones that lead there directly: in Austria, they are off by up to
 /// 0.9 m. ETRS89 and WGS 84 are then taken as equal, as is common for maps.
-fn goes_through_etrs89(source: &SpatialRef) -> bool {
+pub fn goes_through_etrs89(source: &SpatialRef) -> bool {
 	/// Lisbon 1890 and FD54 of the Faroe Islands: the only ones for which EPSG
 	/// has a better conversion to WGS 84 than to ETRS89.
 	const EXCEPTIONS: [i32; 2] = [4666, 4741];
