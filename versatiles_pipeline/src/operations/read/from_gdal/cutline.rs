@@ -77,6 +77,15 @@ impl Cutline {
 	pub fn wkt_in_source_pixels(&self) -> &str {
 		&self.wkt_in_source_pixels
 	}
+
+	/// The same for a dataset that holds a part of the source, whose pixel and
+	/// line coordinates result from `from_source_pixels`.
+	pub fn wkt_in_window_pixels(&self, from_source_pixels: &GeoTransform) -> Result<String> {
+		let geom = Geometry::from_wkt(&self.wkt_in_source_pixels)?;
+		polygons_in_pixels(&geom, from_source_pixels)?
+			.wkt()
+			.context("failed to export cutline geometry to WKT")
+	}
 }
 
 /// Returns `geom`, a polygon or multipolygon, with every vertex moved by

@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{borrow::Cow, path::Path, sync::Arc};
 
 use anyhow::{Result, ensure};
 use gdal::{Dataset, GeoTransform};
@@ -8,7 +8,7 @@ use versatiles_derive::context;
 use versatiles_image::traits::DynamicImageTraitConvert;
 
 use super::{
-	BandMapping, BandMappingItem, Cutline, GdalPool, GeoreferenceOverride, Instance, ResampleAlg,
+	BandMapping, BandMappingItem, Cutline, EcwSource, GdalPool, GeoreferenceOverride, ResampleAlg,
 	stop_warp_when_cancelled,
 };
 
@@ -19,12 +19,12 @@ use super::{
 )]
 #[context("Failed to reproject GDAL dataset to target bbox ({bbox:?}) and size {width}x{height}")]
 fn reproject_to_dataset(
-	instance: &Instance,
+	source: &Dataset,
 	width: usize,
 	height: usize,
 	bbox: &GeoBBox,
 	band_mapping: &Arc<BandMapping>,
-	cutline: Option<&Cutline>,
+	cutline_wkt: Option<&str>,
 	nodata: &[f64],
 ) -> Result<Dataset> {
 	log::trace!("reproject_image started for size={width}x{height}");
@@ -47,16 +47,14 @@ fn reproject_to_dataset(
 	];
 	dst_ds.set_geo_transform(&geo_transform)?;
 
-	let h_src_ds = instance.dataset().c_dataset();
+	let h_src_ds = source.c_dataset();
 	let h_dst_ds = dst_ds.c_dataset();
 
 	let width_i32 = i32::try_from(width)?;
 	let height_i32 = i32::try_from(height)?;
 
 	// Made before the warp options, so that no error can leave them undestroyed.
-	let cutline_wkt = cutline
-		.map(|cutline| std::ffi::CString::new(cutline.wkt_in_source_pixels()))
-		.transpose()?;
+	let cutline_wkt = cutline_wkt.map(std::ffi::CString::new).transpose()?;
 
 	unsafe {
 		use gdal_sys::{
@@ -135,6 +133,8 @@ pub struct RasterSource {
 	/// Additional nodata value sets applied as post-warp alpha masking.
 	/// Each inner Vec has one u8 per color band.
 	extra_nodata: Vec<Vec<u8>>,
+	/// Holds the pixels if the dataset in the pool only describes an ECW image.
+	ecw: Option<Arc<EcwSource>>,
 }
 
 impl RasterSource {
@@ -149,18 +149,17 @@ impl RasterSource {
 		nodata: Option<Vec<Vec<f64>>>,
 		georeference: GeoreferenceOverride,
 	) -> Result<RasterSource> {
-		let path = filename.to_path_buf();
-		let factory: Arc<dyn Fn() -> Result<gdal::Dataset> + Send + Sync + 'static> =
-			Arc::new(move || georeference.open(&path));
-		Self::new_with_factory(
-			factory,
-			reuse_limit,
-			concurrency_limit,
-			cutline_path,
-			explicit_bands,
-			nodata,
-		)
-		.await
+		let ecw = EcwSource::open(filename)?.map(Arc::new);
+		let mut bands = explicit_bands;
+		let factory: Arc<dyn Fn() -> Result<gdal::Dataset> + Send + Sync + 'static> = if let Some(ecw) = ecw.clone() {
+			ecw.check_bands(bands.get_or_insert_with(|| ecw.default_bands()))?;
+			Arc::new(move || ecw.describe(&georeference))
+		} else {
+			let path = filename.to_path_buf();
+			Arc::new(move || georeference.open(&path))
+		};
+		let source = Self::new_with_factory(factory, reuse_limit, concurrency_limit, cutline_path, bands, nodata).await?;
+		Ok(RasterSource { ecw, ..source })
 	}
 
 	/// Create a `RasterSource` from a factory that opens a fresh GDAL `Dataset` on demand.
@@ -253,6 +252,7 @@ impl RasterSource {
 			cutline,
 			nodata: effective_nodata,
 			extra_nodata,
+			ecw: None,
 		})
 	}
 
@@ -262,6 +262,8 @@ impl RasterSource {
 		let cutline = self.cutline.clone();
 		let nodata = self.nodata.clone();
 		let extra_nodata = self.extra_nodata.clone();
+		let ecw = self.ecw.clone();
+		let image_bboxes = if ecw.is_some() { self.bboxes().to_vec() } else { vec![] };
 
 		// Opening a dataset can take a long time, and nothing stops it once
 		// started, so ask before. The token is captured here because the warp
@@ -279,13 +281,34 @@ impl RasterSource {
 		let bbox = *bbox;
 		let image = versatiles_core::stage::spawn_blocking(move || {
 			cancel.sync_scope(|| -> Result<Option<DynamicImage>> {
+				let window = if let Some(ecw) = ecw {
+					let bands: Vec<usize> = band_mapping.iter().map(|item| item.band_index).collect();
+					let window = ecw.window(instance.dataset(), &image_bboxes, &bbox, (width, height), &bands)?;
+					let Some(window) = window else { return Ok(None) };
+					Some(window)
+				} else {
+					None
+				};
+				let (source, cutline_wkt) = match (&window, &cutline) {
+					(Some(window), Some(cutline)) => (
+						&window.dataset,
+						Some(Cow::Owned(cutline.wkt_in_window_pixels(&window.from_image_pixels)?)),
+					),
+					(Some(window), None) => (&window.dataset, None),
+					(None, cutline) => (
+						instance.dataset(),
+						cutline
+							.as_ref()
+							.map(|cutline| Cow::Borrowed(cutline.wkt_in_source_pixels())),
+					),
+				};
 				let dst = reproject_to_dataset(
-					&instance,
+					source,
 					width,
 					height,
 					&bbox,
 					&band_mapping,
-					cutline.as_ref(),
+					cutline_wkt.as_deref(),
 					&nodata,
 				)?;
 				// Instance automatically returned to pool when `instance` is dropped

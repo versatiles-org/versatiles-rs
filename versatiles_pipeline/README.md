@@ -244,6 +244,16 @@ from_gdal_raster filename="orthophoto.tif" | raster_overview
 
 That is far cheaper than lowering `level_min`. GDAL reads the source at full resolution for every tile it renders, so a low-zoom tile costs as much as all the data it covers, while `raster_overview` builds each tile from the four above it.
 
+### ECW images
+
+GDAL itself reads ECW only with a proprietary SDK, so VersaTiles decodes version 2 of the format on its own. For version 3, GDAL still needs the SDK. Many ECW files name their projection without an EPSG code; these need `crs`, while the position comes from the file:
+
+```vpl
+from_gdal_raster filename="lyon.ecw" crs=3946 | raster_overview
+```
+
+Unless `bands` is set, the first three bands are used as red, green and blue. A fourth is usually near infrared, which `bands="4,1,2"` shows as red.
+
 ### Placing an unreferenced raster
 
 A scanned map or a plain image export carries no georeferencing, and GDAL cannot place it at all. `crs` supplies the coordinate system and one of `bounds` or `geo_transform` supplies the position; `crs` on its own is not enough, because a coordinate system says nothing about where the pixels sit.

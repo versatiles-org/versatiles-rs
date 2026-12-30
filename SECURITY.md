@@ -38,7 +38,7 @@ gh attestation verify --owner versatiles-org versatiles-<platform>.tar.gz
 
 In scope:
 
-- The `versatiles` CLI and library crates (`versatiles_core`, `versatiles_container`, `versatiles_pipeline`, `versatiles_geometry`, `versatiles_image`).
+- The `versatiles` CLI and library crates (`versatiles_core`, `versatiles_container`, `versatiles_pipeline`, `versatiles_geometry`, `versatiles_image`, `versatiles_ecw`).
 - The HTTP tile server (`versatiles serve`).
 - The Node.js bindings (`versatiles_node`).
 - Container readers and writers handling untrusted input (`.versatiles`, `.pmtiles`, `.mbtiles`, `.tar`, directory).

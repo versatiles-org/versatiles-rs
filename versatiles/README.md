@@ -70,6 +70,7 @@ VersaTiles is built from several focused crates that can be used independently:
 - [`versatiles_geometry`](https://crates.io/crates/versatiles_geometry): Geometric data structures (GeoJSON, MVT)
 - [`versatiles_image`](https://crates.io/crates/versatiles_image): Image processing (PNG, JPEG, WEBP, AVIF)
 - [`versatiles_pipeline`](https://crates.io/crates/versatiles_pipeline): Tile processing pipelines (VPL language)
+- [`versatiles_ecw`](https://crates.io/crates/versatiles_ecw): Reads ECW images
 - [`versatiles_derive`](https://crates.io/crates/versatiles_derive): Procedural macros (internal use)
 
 ## Documentation

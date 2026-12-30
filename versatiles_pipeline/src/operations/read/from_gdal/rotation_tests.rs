@@ -16,7 +16,7 @@ const WORLD: f64 = 20_037_508.342_789_244;
 const TILE_SIZE: usize = 512;
 /// One tile at zoom 3.
 const TILE_METERS: f64 = WORLD / 4.0;
-/// The width of `gradient.tif`, whose red value is the column and whose green
+/// The width of `gradient.tif` and `gradient.ecw`, whose red value is the column and whose green
 /// value is the row of a pixel.
 const RASTER_SIZE: f64 = 256.0;
 
@@ -69,12 +69,17 @@ impl Axes {
 async fn a_raster_is_drawn_where_its_transform_puts_it(
 	#[case] column: [f64; 2],
 	#[case] row: [f64; 2],
-	#[values("from_gdal_raster", "from_gdal_dem")] operation: &str,
+	#[values(
+		("from_gdal_raster", "gradient.tif"),
+		("from_gdal_raster", "gradient.ecw"),
+		("from_gdal_dem", "gradient.tif")
+	)]
+	(operation, file): (&str, &str),
 ) -> Result<()> {
 	let axes = Axes::new(column, row);
 	let source = PipelineFactory::new_dummy()
 		.operation_from_vpl(&format!(
-			"{operation} filename='../testdata/gradient.tif' crs=3857 {} tile_size={TILE_SIZE} level_min=3 level_max=3",
+			"{operation} filename='../testdata/{file}' crs=3857 {} tile_size={TILE_SIZE} level_min=3 level_max=3",
 			axes.geo_transform()
 		))
 		.await?;

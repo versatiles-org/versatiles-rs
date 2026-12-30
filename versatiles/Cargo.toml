@@ -179,5 +179,8 @@ overflow-checks = true
 [profile.release.package.versatiles_container]
 overflow-checks = true
 
+[profile.release.package.versatiles_ecw]
+overflow-checks = true
+
 [profile.release.package.versatiles_geometry]
 overflow-checks = true

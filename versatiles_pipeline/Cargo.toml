@@ -46,6 +46,7 @@ tokio.workspace = true
 versatiles_container.workspace = true
 versatiles_core.workspace = true
 versatiles_derive.workspace = true
+versatiles_ecw = { workspace = true, optional = true }
 versatiles_geometry.workspace = true
 versatiles_image.workspace = true
 h3o = { version = "0.12.0", features = ["geo"] }
@@ -70,7 +71,7 @@ versatiles_image = { workspace = true, features = ["test"] }
 [features]
 default = []
 codegen = []
-gdal = ["dep:gdal", "dep:gdal-sys", "dep:deadpool"]
+gdal = ["dep:gdal", "dep:gdal-sys", "dep:deadpool", "dep:versatiles_ecw"]
 mlt = ["versatiles_container/mlt"]
 bindgen = ["gdal/bindgen"]
 

@@ -224,6 +224,9 @@ overflow-checks = true
 [profile.release.package.versatiles_container]
 overflow-checks = true
 
+[profile.release.package.versatiles_ecw]
+overflow-checks = true
+
 [profile.release.package.versatiles_geometry]
 overflow-checks = true
 
@@ -316,6 +319,7 @@ versatiles = { version = "5.21.1", path = "versatiles", default-features = false
 versatiles_container = { version = "5.21.1", path = "versatiles_container", default-features = false }
 versatiles_core = { version = "5.21.1", path = "versatiles_core", default-features = false }
 versatiles_derive = { version = "5.21.1", path = "versatiles_derive", default-features = false }
+versatiles_ecw = { version = "5.21.1", path = "versatiles_ecw", default-features = false }
 versatiles_geometry = { version = "5.21.1", path = "versatiles_geometry", default-features = false }
 versatiles_image = { version = "5.21.1", path = "versatiles_image", default-features = false }
 versatiles_pipeline = { version = "5.21.1", path = "versatiles_pipeline", default-features = false }

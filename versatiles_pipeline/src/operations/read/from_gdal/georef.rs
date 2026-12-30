@@ -187,6 +187,11 @@ impl GeoreferenceOverride {
 		Ok(dataset)
 	}
 
+	/// Whether the override replaces the coordinate system.
+	pub fn has_crs(&self) -> bool {
+		self.crs.is_some()
+	}
+
 	/// Whether the override has anything to impose.
 	fn is_empty(&self) -> bool {
 		self.crs.is_none() && self.placement.is_none()
@@ -194,10 +199,10 @@ impl GeoreferenceOverride {
 
 	/// Imposes the override on a freshly opened dataset.
 	///
-	/// Private because it is only half the job: PAM has to be suppressed before
-	/// the dataset is opened, which is what [`open`](Self::open) is for.
+	/// This is only half the job for a dataset from a file: PAM has to be
+	/// suppressed before it is opened, which is what [`open`](Self::open) is for.
 	#[context("Failed to apply the georeferencing override")]
-	fn apply(&self, dataset: &mut Dataset) -> Result<()> {
+	pub fn apply(&self, dataset: &mut Dataset) -> Result<()> {
 		if let Some(epsg) = self.crs {
 			let srs = get_spatial_ref(epsg)?;
 			dataset

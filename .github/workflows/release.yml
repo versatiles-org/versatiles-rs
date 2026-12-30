@@ -1071,6 +1071,7 @@ jobs:
           # Publish in dependency order (derived from Cargo.toml dependencies)
           crates=(
             "versatiles_derive"
+            "versatiles_ecw"
             "versatiles_core"
             "versatiles_geometry"
             "versatiles_image"

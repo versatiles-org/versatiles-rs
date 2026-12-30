@@ -1143,6 +1143,8 @@ So a single client can still use up the shared limits. On a server that is reach
 
 `versatiles` supports GDAL since v1.0.0. However, this is still experimental.
 
+ECW images (version 2) can be read in these builds too, although GDAL itself needs a proprietary SDK for them.
+
 ### Building with GDAL support
 
 If you require GDAL support:
@@ -1429,6 +1431,7 @@ flowchart TB
     versatiles_pipeline --> versatiles_container
     versatiles_pipeline --> versatiles_core
     versatiles_pipeline --> versatiles_derive
+    versatiles_pipeline --> versatiles_ecw
     versatiles_pipeline --> versatiles_geometry
     versatiles_pipeline --> versatiles_image
 ```

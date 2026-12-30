@@ -23,5 +23,6 @@ The Rust crates are documented on docs.rs:
 | [`versatiles_pipeline`](https://docs.rs/versatiles_pipeline)   | VPL parser and operations                                 |
 | [`versatiles_geometry`](https://docs.rs/versatiles_geometry)   | Vector tiles, GeoJSON and geometry                        |
 | [`versatiles_image`](https://docs.rs/versatiles_image)         | Raster tile formats and image processing                  |
+| [`versatiles_ecw`](https://docs.rs/versatiles_ecw)             | Reading ECW images                                        |
 | [`versatiles_core`](https://docs.rs/versatiles_core)           | Tile types, file and network access, compression and JSON |
 | [`versatiles_derive`](https://docs.rs/versatiles_derive)       | Macros used by the other crates                           |
