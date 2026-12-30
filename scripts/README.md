@@ -59,7 +59,7 @@ Run any of them as `./scripts/<name>` from anywhere in the repository.
 | ------------------------------------------ | ---------------------------------------------------------------------------------------- |
 | [`release-package.sh`](#release-packagesh) | Interactively create a versioned release by bumping the version, tagging, and committing |
 | `sync-version.sh`                          | Validate and optionally sync the version between `Cargo.toml` and `package.json`         |
-| `upgrade-deps.sh`                          | Update Rust dependencies to their latest compatible versions                             |
+| `upgrade-deps.sh`                          | Upgrade the Rust, fuzz and npm dependencies and the copy of `@versatiles/style`          |
 | `audit-unused-deps.sh`                     | Find unused dependencies in the workspace with `cargo machete`                           |
 | [`clean-target.sh`](#clean-targetsh)       | Reclaim disk space in `target/` without discarding what you are still building           |
 

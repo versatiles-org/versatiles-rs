@@ -27,3 +27,8 @@ echo "Upgrade NPM dependencies"
 cd versatiles_node
 npm install
 npm run upgrade
+
+# Last, because it fails on a new major version, which has to wait for ours.
+# Afterwards: cargo test -p versatiles --features styles styles
+echo "Upgrade the style library"
+../scripts/update-style-library.sh
